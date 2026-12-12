@@ -5,8 +5,8 @@ moves into `docs/` with dn-18g.1. Follow them; this file adds only what is ours.
 
 This repository and its ledger are public. Everything an agent writes here (code, commits,
 PR text, bead notes and comments) is published, so none of it may name an employer, an
-internal project or an internal tracker ID. The pre-push audit below enforces this until the
-leak lint (dn-18g.14) replaces it.
+internal project or an internal tracker ID. The pre-push audit below enforces this with
+`doneness leak`, which needs a `doneness` with the `leak` command on `PATH`.
 
 - **Gate:** `make check` (format and `go mod tidy` diffs, `golangci-lint run`,
   `go test -race ./...`; read-only). It needs `golangci-lint` v2 on `PATH`, the version
@@ -22,9 +22,9 @@ leak lint (dn-18g.14) replaces it.
   **Open the MR with:** a push and then `gh pr create`.
   **MR body:** the bead ID and title, what changed and why, and how each acceptance
   criterion was verified.
-  **Pre-push audit:** `git diff origin/main...HEAD | grep '^+' | grep -ciEf ~/.config/doneness/denylist`,
-  which passes with exit code 1 (no added line matches the private denylist). Exit 0 is a
-  leak and exit 2 means the denylist is missing; both stop the push.
+  **Pre-push audit:** `doneness leak commits origin/main..HEAD`, which passes with exit
+  code 0: no commit message or added line on the branch matches the private denylist.
+  Exit 1 is a leak and exit 2 a setup error; both stop the push.
 - **Host:** github
 - **Carve-outs:** changes to `.github/workflows/`, `CLAUDE.md`, `docs/agent-protocol.md`,
   `skills/`, `internal/gate/` (the done-gate and its Stop hook) and any Claude Code hook or
