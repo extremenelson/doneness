@@ -1,0 +1,449 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// leakList is a denylist file: line 2 is "acme".
+func leakList(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "denylist")
+	if err := os.WriteFile(p, []byte("# private\nacme\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func exitOf(err error) int {
+	if err == nil {
+		return 0
+	}
+	var ec exitCode
+	if errors.As(err, &ec) {
+		return int(ec)
+	}
+	return -1
+}
+
+// ledgerBd is a fake bd whose ledger holds a leak in dn-1's notes, with
+// auto-push off.
+func ledgerBd(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	if strings.Join(args, " ") == "export --all" {
+		return []byte(`{"_type":"issue","id":"dn-1","notes":"ok\nfiled for Acme"}` + "\n"), nil
+	}
+	return cleanBd(ctx, dir, args...)
+}
+
+func TestLeakHookGuardsLedgerPush(t *testing.T) {
+	list := leakList(t)
+	payload := func(cmd string) string {
+		return fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":%q}}`, t.TempDir(), cmd)
+	}
+
+	// A ledger push with a leak in the ledger is blocked, naming the bead.
+	var stderr bytes.Buffer
+	err := leakMain([]string{"--denylist", list, "hook"}, strings.NewReader(payload("bd dolt push")), &stderr, ledgerBd)
+	if exitOf(err) != 2 {
+		t.Fatalf("guarded push: exit %d, want 2 (block)\n%s", exitOf(err), &stderr)
+	}
+	if !strings.Contains(stderr.String(), "dn-1 notes:2: matches denylist line 2") {
+		t.Fatalf("block reason does not name the bead and line:\n%s", &stderr)
+	}
+	if strings.Contains(strings.ToLower(stderr.String()), "acme") {
+		t.Fatalf("block reason prints the matched text:\n%s", &stderr)
+	}
+
+	if strings.Contains(stderr.String(), `"bd dolt push"`) {
+		t.Fatalf("block reason echoes the command, which may hold the text:\n%s", &stderr)
+	}
+
+	// A command that runs no bd passes without reading the denylist at
+	// all: a path to a directory would be a setup error if it were read.
+	stderr.Reset()
+	err = leakMain([]string{"--denylist", t.TempDir(), "hook"}, strings.NewReader(payload("git status")), &stderr, ledgerBd)
+	if exitOf(err) != 0 || stderr.Len() != 0 {
+		t.Fatalf("unguarded command: exit %d, stderr %q", exitOf(err), &stderr)
+	}
+
+	// Other bd commands pass while auto-push is off, without a scan.
+	err = leakMain([]string{"--denylist", list, "hook"}, strings.NewReader(payload("bd ready")), &stderr, ledgerBd)
+	if exitOf(err) != 0 {
+		t.Fatalf("bd ready: exit %d\n%s", exitOf(err), &stderr)
+	}
+
+	// A clean ledger lets the push through.
+	err = leakMain([]string{"--denylist", list, "hook"}, strings.NewReader(payload("bops sync")), &stderr, cleanBd)
+	if exitOf(err) != 0 {
+		t.Fatalf("clean ledger: exit %d\n%s", exitOf(err), &stderr)
+	}
+}
+
+// TestLeakHookScansTheLedgerItPushes: `cd <dir> &&` and -C move the
+// ledger, and the scan must follow.
+func TestLeakHookScansTheLedgerItPushes(t *testing.T) {
+	list := leakList(t)
+	cwd, other := t.TempDir(), t.TempDir()
+	for _, cmd := range []string{"cd " + other + " && bd dolt push", "bd -C " + other + " dolt push"} {
+		var scanned []string
+		bd := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+			if args[0] == "export" {
+				scanned = append(scanned, dir)
+			}
+			return cleanBd(ctx, dir, args...)
+		}
+		p := fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":%q}}`, cwd, cmd)
+		var stderr bytes.Buffer
+		if err := leakMain([]string{"--denylist", list, "hook"}, strings.NewReader(p), &stderr, bd); exitOf(err) != 0 {
+			t.Fatalf("%s: exit %d\n%s", cmd, exitOf(err), &stderr)
+		}
+		if len(scanned) != 1 || scanned[0] != other {
+			t.Fatalf("%s: scanned %q, want %q", cmd, scanned, other)
+		}
+	}
+}
+
+// TestLeakHookAutoPush: while bd auto-pushes, every bd command is blocked,
+// except the bd config command that turns it off, and commands outside a
+// ledger.
+func TestLeakHookAutoPush(t *testing.T) {
+	list := leakList(t)
+	on := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "config get dolt.auto-push --json" {
+			return []byte(`{"value":""}`), nil
+		}
+		return cleanBd(ctx, dir, args...)
+	}
+	noLedger := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if args[0] == "where" {
+			return []byte(`{"error":"no_beads_directory"}`), errors.New("exit status 1")
+		}
+		return cleanBd(ctx, dir, args...)
+	}
+	cases := []struct {
+		cmd  string
+		bd   func(context.Context, string, ...string) ([]byte, error)
+		exit int
+	}{
+		{`bd create "x" -p 1`, on, 2},
+		{"bd dolt push", on, 2},
+		{"bd config set dolt.auto-push false", on, 0},
+		{"bd ready", noLedger, 0},
+		{"bd ready", cleanBd, 0},
+	}
+	for _, c := range cases {
+		p := fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":%q}}`, t.TempDir(), c.cmd)
+		var stderr bytes.Buffer
+		if got := exitOf(leakMain([]string{"--denylist", list, "hook"}, strings.NewReader(p), &stderr, c.bd)); got != c.exit {
+			t.Errorf("%s: exit %d, want %d\n%s", c.cmd, got, c.exit, &stderr)
+		}
+	}
+}
+
+// TestLeakHookFailureModes: a malformed payload passes (it must not block
+// every Bash call); a ledger that cannot be scanned blocks; no denylist
+// warns once and passes; an empty denylist warns and passes.
+func TestLeakHookFailureModes(t *testing.T) {
+	push := fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"bd dolt push"}}`, t.TempDir())
+	broken := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if args[0] == "export" {
+			return nil, errors.New("bd export: database is broken")
+		}
+		return cleanBd(ctx, dir, args...)
+	}
+	empty := filepath.Join(t.TempDir(), "denylist")
+	if err := os.WriteFile(empty, []byte("# nothing yet\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, list, payload string
+		bd                  func(context.Context, string, ...string) ([]byte, error)
+		exit                int
+		stderr              string
+	}{
+		{"malformed payload", leakList(t), "{", cleanBd, 0, "reading hook payload"},
+		{"bd fails", leakList(t), push, broken, 2, "could not scan the ledger"},
+		{"no denylist", filepath.Join(t.TempDir(), "absent"), push, ledgerBd, 0, "warning: no denylist"},
+		{"empty denylist", empty, push, ledgerBd, 0, "has no patterns"},
+	}
+	for _, c := range cases {
+		var stderr bytes.Buffer
+		got := exitOf(leakMain([]string{"--denylist", c.list, "hook"}, strings.NewReader(c.payload), &stderr, c.bd))
+		if got != c.exit || !strings.Contains(stderr.String(), c.stderr) {
+			t.Errorf("%s: exit %d, want %d; stderr must hold %q:\n%s", c.name, got, c.exit, c.stderr, &stderr)
+		}
+		if n := strings.Count(stderr.String(), "warning:"); n > 1 {
+			t.Errorf("%s: %d warnings, want at most one", c.name, n)
+		}
+	}
+}
+
+func TestLeakNoDenylistWarnsOnceAndPasses(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "absent")
+	var stderr bytes.Buffer
+	err := leakMain([]string{"--denylist", missing, "beads"}, strings.NewReader(""), &stderr, ledgerBd)
+	if exitOf(err) != 0 {
+		t.Fatalf("exit %d, want 0", exitOf(err))
+	}
+	if n := strings.Count(stderr.String(), "warning:"); n != 1 {
+		t.Fatalf("want exactly one warning, got %d:\n%s", n, &stderr)
+	}
+}
+
+func TestLeakUsageErrors(t *testing.T) {
+	for _, args := range [][]string{{}, {"nope"}, {"files", "x"}, {"commits"}, {"pre-push"}} {
+		var stderr bytes.Buffer
+		if got := exitOf(leakMain(args, strings.NewReader(""), &stderr, ledgerBd)); got != 2 {
+			t.Errorf("leak %q: exit %d, want 2", args, got)
+		}
+	}
+}
+
+func TestLeakPrePushEndToEnd(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the doneness binary")
+	}
+	isolateGit(t)
+	list := leakList(t)
+	bin := filepath.Join(t.TempDir(), "doneness")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	gitOut(t, t.TempDir(), "init", "-q", "--bare", remote)
+	repo, _ := filepath.EvalSymlinks(t.TempDir())
+	gitOut(t, repo, "init", "-q", "-b", "main")
+	gitOut(t, repo, "remote", "add", "origin", remote)
+	hook := fmt.Sprintf("#!/bin/sh\nexec %q leak --denylist %q pre-push \"$@\"\n", bin, list)
+	if err := os.WriteFile(filepath.Join(repo, ".git", "hooks", "pre-push"), []byte(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	push := func() (string, error) {
+		out, err := exec.Command("git", "-C", repo, "push", "-q", "origin", "main").CombinedOutput()
+		return string(out), err
+	}
+
+	write("README.md", "hello\n")
+	gitOut(t, repo, "add", "-A")
+	gitOut(t, repo, "commit", "-q", "-m", "init")
+	if out, err := push(); err != nil {
+		t.Fatalf("clean push refused: %v\n%s", err, out)
+	}
+
+	write("notes.md", "one\nfor ACME\n")
+	gitOut(t, repo, "add", "-A")
+	gitOut(t, repo, "commit", "-q", "-m", "add notes")
+	out, err := push()
+	if err == nil {
+		t.Fatalf("push with a leak was allowed:\n%s", out)
+	}
+	if !strings.Contains(out, "notes.md:2: matches denylist line 2") {
+		t.Fatalf("refusal does not name the file and line:\n%s", out)
+	}
+
+	// Removing the leak in a later commit does not help: the push would
+	// still publish the commit that added it.
+	write("notes.md", "one\n")
+	gitOut(t, repo, "commit", "-q", "-am", "remove it")
+	if out, err := push(); err == nil {
+		t.Fatalf("push of history holding a leak was allowed:\n%s", out)
+	}
+}
+
+// TestLeakHookChainedWriteIsBlocked: a write chained before the push would
+// land after the scan, so the push must run on its own.
+func TestLeakHookChainedWriteIsBlocked(t *testing.T) {
+	list := leakList(t)
+	cmd := `bd update dn-1 --notes "x" && bd dolt push`
+	p := fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":%q}}`, t.TempDir(), cmd)
+	var stderr bytes.Buffer
+	err := leakMain([]string{"--denylist", list, "hook"}, strings.NewReader(p), &stderr, cleanBd)
+	if exitOf(err) != 2 {
+		t.Fatalf("chained push: exit %d, want 2 (block)\n%s", exitOf(err), &stderr)
+	}
+	if !strings.Contains(stderr.String(), "on its own") {
+		t.Fatalf("block reason does not say to run the push on its own:\n%s", &stderr)
+	}
+}
+
+// cleanBd is a fake bd for a clean ledger with auto-push off.
+func cleanBd(_ context.Context, _ string, args ...string) ([]byte, error) {
+	switch strings.Join(args, " ") {
+	case "export --all":
+		return []byte(`{"_type":"issue","id":"dn-1","notes":"fine"}` + "\n"), nil
+	case "history dn-1 --json":
+		return []byte(`[]`), nil
+	case "where --json":
+		return []byte(`{"path":"/x/.beads"}`), nil
+	case "config get dolt.auto-push --json":
+		return []byte(`{"key":"dolt.auto-push","value":"false"}`), nil
+	case "config get dolt.local-only --json":
+		return []byte(`{"key":"dolt.local-only","value":""}`), nil
+	}
+	return nil, fmt.Errorf("unexpected bd %v", args)
+}
+
+// TestSettingsHookSkipsAnOldDoneness: the committed PreToolUse command runs
+// on every Bash call, so a doneness without the leak command, or none at
+// all, must not block anything.
+func TestSettingsHookSkipsAnOldDoneness(t *testing.T) {
+	raw, err := os.ReadFile(".claude/settings.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s struct {
+		Hooks struct {
+			PreToolUse []struct {
+				Hooks []struct {
+					Command string
+					Timeout int
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatal(err)
+	}
+	h := s.Hooks.PreToolUse[0].Hooks[0]
+	// The hook blocks when its own budget runs out; Claude Code must not kill
+	// it first, which would let the command run.
+	if time.Duration(h.Timeout)*time.Second < hookBudget+30*time.Second {
+		t.Errorf("hook timeout %d s does not leave room past hookBudget %v: a slow scan would be killed and the push let through", h.Timeout, hookBudget)
+	}
+
+	stub := t.TempDir()
+	old := "#!/bin/sh\necho 'doneness: unknown command' >&2\nexit 2\n"
+	if err := os.WriteFile(filepath.Join(stub, "doneness"), []byte(old), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{"old doneness": stub + ":/usr/bin:/bin", "no doneness": "/usr/bin:/bin"} {
+		cmd := exec.Command("/bin/sh", "-c", h.Command)
+		cmd.Env = append(os.Environ(), "PATH="+path)
+		cmd.Stdin = strings.NewReader(`{"tool_name":"Bash","cwd":"/tmp","tool_input":{"command":"ls"}}`)
+		out, err := cmd.CombinedOutput()
+		if code := cmd.ProcessState.ExitCode(); code != 0 {
+			t.Errorf("%s: exit %d (%v), want 0: it would block every Bash call\n%s", name, code, err, out)
+		}
+	}
+	if testing.Short() {
+		return
+	}
+	// A current doneness runs the hook itself, which reads the payload from
+	// the same stdin and blocks a push of a leaking ledger.
+	bin := t.TempDir()
+	if out, err := exec.Command("go", "build", "-o", filepath.Join(bin, "doneness"), ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	fakeBd := `#!/bin/sh
+case "$*" in
+  "where --json") echo '{"path":"x"}' ;;
+  "config get dolt.auto-push --json") echo '{"value":"false"}' ;;
+  "config get dolt.local-only --json") echo '{"value":""}' ;;
+  "export --all") printf '%s\n' '{"_type":"issue","id":"dn-1","notes":"ok\nfor Acme"}' ;;
+  "history dn-1 --json") echo '[]' ;;
+  *) echo "unexpected bd $*" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(fakeBd), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", "-c", h.Command)
+	cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin", "DONENESS_DENYLIST="+leakList(t))
+	cmd.Stdin = strings.NewReader(fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"bd dolt push"}}`, t.TempDir()))
+	out, _ := cmd.CombinedOutput()
+	if code := cmd.ProcessState.ExitCode(); code != 2 || !strings.Contains(string(out), "dn-1 notes:2: matches denylist line 2") {
+		t.Fatalf("current doneness: exit %d, want 2 naming dn-1 notes:2\n%s", code, out)
+	}
+}
+
+// TestLeakHookFollowsTheLedgerABdCommandWrites: a bd write in another
+// directory is checked for auto-push there, not in the hook's cwd.
+func TestLeakHookFollowsTheLedgerABdCommandWrites(t *testing.T) {
+	list := leakList(t)
+	cwd, other := t.TempDir(), t.TempDir()
+	bd := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if dir == other && strings.Join(args, " ") == "config get dolt.auto-push --json" {
+			return []byte(`{"value":""}`), nil // auto-push on over there
+		}
+		return cleanBd(ctx, dir, args...)
+	}
+	for _, cmd := range []string{"cd " + other + " && bd create x", "bd -C " + other + " update dn-1 --notes y", "bd --db /x/db create y"} {
+		p := fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":%q}}`, cwd, cmd)
+		var stderr bytes.Buffer
+		if got := exitOf(leakMain([]string{"--denylist", list, "hook"}, strings.NewReader(p), &stderr, bd)); got != 2 {
+			t.Errorf("%s: exit %d, want 2\n%s", cmd, got, &stderr)
+		}
+	}
+}
+
+// TestLeakHookNeverEchoesTheCommand: the command may hold the very text
+// the denylist forbids.
+func TestLeakHookNeverEchoesTheCommand(t *testing.T) {
+	cmd := `bd update dn-1 --notes "for Acme" && bd dolt push`
+	p := fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":%q}}`, t.TempDir(), cmd)
+	var stderr bytes.Buffer
+	if got := exitOf(leakMain([]string{"--denylist", leakList(t), "hook"}, strings.NewReader(p), &stderr, cleanBd)); got != 2 {
+		t.Fatalf("exit %d, want 2", got)
+	}
+	if strings.Contains(strings.ToLower(stderr.String()), "acme") {
+		t.Fatalf("block message echoes the command:\n%s", &stderr)
+	}
+}
+
+// TestLeakHookScansABopsWrite: a bops write publishes, so it is scanned,
+// and its own text too, which bops writes before it pushes.
+func TestLeakHookScansABopsWrite(t *testing.T) {
+	list := leakList(t)
+	payload := func(cmd string) string {
+		return fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":%q}}`, t.TempDir(), cmd)
+	}
+	var stderr bytes.Buffer
+	if err := leakMain([]string{"--denylist", list, "hook"}, strings.NewReader(payload("bops claim dn-1")), &stderr, ledgerBd); exitOf(err) != 2 {
+		t.Fatalf("bops claim over a leaking ledger: exit %d, want 2\n%s", exitOf(err), &stderr)
+	}
+	stderr.Reset()
+	err := leakMain([]string{"--denylist", list, "hook"}, strings.NewReader(payload("bops note dn-1 'filed for Acme'")), &stderr, cleanBd)
+	if exitOf(err) != 2 || !strings.Contains(stderr.String(), "(the command)") {
+		t.Fatalf("bops note holding a leak: exit %d, want 2 naming the command\n%s", exitOf(err), &stderr)
+	}
+	if strings.Contains(strings.ToLower(stderr.String()), "acme") {
+		t.Fatalf("block reason prints the matched text:\n%s", &stderr)
+	}
+	stderr.Reset()
+	if err := leakMain([]string{"--denylist", list, "hook"}, strings.NewReader(payload("bops claim dn-1")), &stderr, cleanBd); exitOf(err) != 0 {
+		t.Fatalf("bops claim over a clean ledger: exit %d, want 0\n%s", exitOf(err), &stderr)
+	}
+}
+
+// An empty ref list means another program in a chained hook read git's
+// stdin first: pre-push says so rather than passing in silence.
+func TestLeakPrePushWarnsOnEmptyStdin(t *testing.T) {
+	isolateGit(t)
+	repo := t.TempDir()
+	gitOut(t, repo, "init", "-q")
+	t.Chdir(repo)
+	var stderr bytes.Buffer
+	err := leakMain([]string{"--denylist", leakList(t), "pre-push", "origin"}, strings.NewReader(""), &stderr, ledgerBd)
+	if got := exitOf(err); got != 0 {
+		t.Fatalf("exit %d, want 0", got)
+	}
+	if !strings.Contains(stderr.String(), "warning: no refs on stdin") {
+		t.Fatalf("no warning for empty stdin:\n%s", &stderr)
+	}
+}

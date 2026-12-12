@@ -1,0 +1,347 @@
+package leak
+
+import (
+	"path"
+	"regexp"
+	"strings"
+)
+
+// word is one shell word with its quotes removed.
+type word struct {
+	text   string
+	quoted bool // some part of it was quoted
+	dyn    bool // the shell would expand part of it: a variable, a substitution or an escape
+}
+
+// dynWord stands for a command substitution that splits a simple command:
+// what it prints becomes words the guard cannot read.
+var dynWord = word{text: "$(", dyn: true}
+
+// simpleCommands splits a command line into simple commands at unquoted
+// separators (; & | newline ( ) and backticks), with quotes and backslash
+// escapes removed from each word. A `#` that starts a word comments out the
+// rest of the line. It is a reading for the guard, not a shell: it expands
+// nothing. A word the shell would expand is marked dyn; an unquoted command
+// substitution ends the command it is in with a dynWord, and a quoted one
+// stays inside its word (see invocations). An input redirection is kept as
+// the word "<", since it feeds the command text the guard cannot see.
+func simpleCommands(s string) [][]word {
+	var cmds [][]word
+	var cur []word
+	var b strings.Builder
+	started, quoted, dyn := false, false, false
+	endWord := func() {
+		if started {
+			cur = append(cur, word{text: b.String(), quoted: quoted, dyn: dyn})
+		}
+		b.Reset()
+		started, quoted, dyn = false, false, false
+	}
+	endCmd := func() {
+		endWord()
+		if len(cur) > 0 {
+			cmds = append(cmds, cur)
+		}
+		cur = nil
+	}
+	rs := []rune(s)
+	for i := 0; i < len(rs); i++ {
+		c := rs[i]
+		switch {
+		case c == '\'':
+			started, quoted = true, true
+			for i++; i < len(rs) && rs[i] != '\''; i++ {
+				b.WriteRune(rs[i])
+			}
+		case c == '$' && i+1 < len(rs) && rs[i+1] == '\'':
+			// ANSI-C quoting: $'sync' is sync. An escape in it is read as
+			// unknown rather than decoded.
+			started, quoted = true, true
+			for i += 2; i < len(rs) && rs[i] != '\''; i++ {
+				if rs[i] == '\\' {
+					dyn = true
+					if i+1 < len(rs) {
+						b.WriteRune(rs[i])
+						i++
+					}
+				}
+				b.WriteRune(rs[i])
+			}
+		case c == '"':
+			started, quoted = true, true
+			for i++; i < len(rs) && rs[i] != '"'; i++ {
+				if rs[i] == '\\' && i+1 < len(rs) && strings.ContainsRune("$`\"\\\n", rs[i+1]) {
+					i++
+				} else if rs[i] == '$' || rs[i] == '`' {
+					dyn = true
+				}
+				b.WriteRune(rs[i])
+			}
+		case c == '\\':
+			started = true
+			if i+1 < len(rs) {
+				i++
+				if rs[i] != '\n' {
+					b.WriteRune(rs[i])
+				}
+			}
+		case c == '#' && !started:
+			for i < len(rs) && rs[i] != '\n' {
+				i++
+			}
+			endCmd()
+		case c == ' ' || c == '\t' || c == '>':
+			endWord()
+		case c == '<':
+			endWord()
+			cur = append(cur, word{text: "<"})
+		case c == '`' || (c == '$' && i+1 < len(rs) && rs[i+1] == '('):
+			// VAR=$(...) runs only what is inside; anywhere else the output
+			// becomes words the guard cannot read.
+			assigning := started && !quoted && assignRE.MatchString(b.String())
+			endWord()
+			if !assigning {
+				cur = append(cur, dynWord)
+			}
+			endCmd()
+			if c == '$' {
+				i++
+			}
+		case strings.ContainsRune(";&|()\n\r", c):
+			endCmd()
+		case c == '$':
+			started, dyn = true, true
+			b.WriteRune(c)
+		default:
+			started = true
+			b.WriteRune(c)
+		}
+	}
+	endCmd()
+	return cmds
+}
+
+// invocation is a simple command with its leading assignments and wrapper
+// words (env, sudo, timeout 60, then, and so on) set aside.
+type invocation struct {
+	words []word // the whole simple command
+	at    int    // the index of the command name in words
+	name  string // the command name's base name, lower case
+	args  []word
+}
+
+var assignRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+
+// wrappers run the command that follows them. Their flags are skipped, and
+// so is a leading number (timeout 60, nice 5).
+var wrappers = map[string]bool{
+	"env": true, "time": true, "nohup": true, "exec": true, "command": true, "builtin": true,
+	"sudo": true, "xargs": true, "timeout": true, "nice": true, "caffeinate": true,
+	"then": true, "do": true, "else": true, "elif": true, "if": true, "while": true, "until": true,
+	"!": true, "{": true, "}": true,
+}
+
+var shells = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true}
+
+// invocations reads every command a shell command line would run: each
+// simple command, the script of `sh -c` and `eval`, and command
+// substitutions inside quoted words, to a fixed depth.
+func invocations(s string) []invocation {
+	return invocationsDepth(s, 0)
+}
+
+func invocationsDepth(s string, depth int) []invocation {
+	if depth > 4 {
+		return nil
+	}
+	var out []invocation
+	for _, ws := range simpleCommands(s) {
+		for _, w := range ws {
+			if w.quoted && (strings.Contains(w.text, "$(") || strings.Contains(w.text, "`")) {
+				out = append(out, invocationsDepth(w.text, depth+1)...)
+			}
+		}
+		inv := invocation{words: ws}
+		i := 0
+		for ; i < len(ws); i++ {
+			w := ws[i]
+			if !w.quoted && assignRE.MatchString(w.text) {
+				continue // an assignment before the command name
+			}
+			if !w.quoted && wrappers[w.text] {
+				for i+1 < len(ws) && (strings.HasPrefix(ws[i+1].text, "-") || isNumberish(ws[i+1].text)) {
+					i++
+				}
+				continue
+			}
+			break
+		}
+		if i >= len(ws) {
+			out = append(out, inv)
+			continue
+		}
+		inv.at = i
+		inv.name = strings.ToLower(path.Base(ws[i].text))
+		inv.args = ws[i+1:]
+		out = append(out, inv)
+		switch {
+		case inv.name == "eval":
+			var parts []string
+			for _, a := range inv.args {
+				parts = append(parts, a.text)
+			}
+			out = append(out, invocationsDepth(strings.Join(parts, " "), depth+1)...)
+		case shells[inv.name]:
+			for j, a := range inv.args {
+				if strings.HasPrefix(a.text, "-") && !strings.HasPrefix(a.text, "--") &&
+					strings.Contains(a.text, "c") && j+1 < len(inv.args) {
+					out = append(out, invocationsDepth(inv.args[j+1].text, depth+1)...)
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+func isNumberish(s string) bool {
+	if s == "" {
+		return false
+	}
+	return strings.Trim(s, "0123456789.smhd") == ""
+}
+
+// isLedgerTool reports whether a command name is bd, bops or dolt.
+func isLedgerTool(name string) bool {
+	return name == "bd" || name == "bops" || name == "dolt"
+}
+
+// ledgerCall is one place a simple command may run bd, bops or dolt: the
+// tool ("?" for a command name the guard cannot read), the words before it
+// and its arguments.
+type ledgerCall struct {
+	tool          string
+	before, after []word
+}
+
+// ledgerCalls finds every place a command line may run bd, bops or dolt.
+// It fails closed: an unquoted bd word anywhere in a simple command counts,
+// not only in command position (xargs -I {} bd, sudo -u me bd, find -exec
+// bd), and so does a command name the shell would expand ($BD,
+// "$(command -v bd)").
+func ledgerCalls(command string) []ledgerCall {
+	var out []ledgerCall
+	for _, inv := range invocations(command) {
+		out = append(out, inv.ledgerCalls()...)
+	}
+	return out
+}
+
+// ledgerCalls finds the places one simple command may run bd, bops or dolt.
+func (inv invocation) ledgerCalls() []ledgerCall {
+	var out []ledgerCall
+	ws := inv.words
+	if inv.at < len(ws) && ws[inv.at].dyn {
+		out = append(out, ledgerCall{tool: "?", before: ws[:inv.at], after: ws[inv.at+1:]})
+	}
+	for k, w := range ws {
+		// Past the command name, a quoted word is taken as data: grep "bd".
+		if k != inv.at && w.quoted {
+			continue
+		}
+		if t := strings.ToLower(path.Base(w.text)); isLedgerTool(t) {
+			out = append(out, ledgerCall{tool: t, before: ws[:k], after: ws[k+1:]})
+		}
+	}
+	return out
+}
+
+// bopsReads are the bops subcommands that only read. Every other one may
+// push the ledger (claim, note, renew, land, release, gc, sync and the rest).
+var bopsReads = map[string]bool{
+	"next": true, "stale": true, "status": true, "lint": true, "gates": true, "deps": true,
+	"version": true, "manifest": true, "guard": true, "gen": true, "help": true,
+}
+
+// bdGroups are bd words whose subcommand may publish (bd dolt push, bd
+// backup sync, bd federation sync).
+var bdGroups = map[string]bool{"dolt": true, "backup": true, "federation": true}
+
+// positionals returns a call's words that are not flags, skipping the
+// directory after -C or --directory.
+func positionals(ws []word) []word {
+	var out []word
+	for j := 0; j < len(ws); j++ {
+		w := ws[j]
+		if w.text == "-C" || w.text == "--directory" {
+			j++
+			continue
+		}
+		if strings.HasPrefix(w.text, "-") {
+			continue
+		}
+		out = append(out, w)
+	}
+	return out
+}
+
+// publishes reports whether the call may publish a ledger. It fails
+// closed: a publish word anywhere counts; so does a word the guard cannot
+// read where bd or bops takes its subcommand, any such word given to dolt,
+// a bops write, and bd sql with a query it cannot read.
+func (c ledgerCall) publishes() bool {
+	for _, w := range c.after {
+		if publishWords[w.text] {
+			return true
+		}
+	}
+	if c.tool == "dolt" {
+		for _, w := range c.after {
+			if w.dyn || w.text == "<" {
+				return true
+			}
+		}
+	}
+	pos := positionals(c.after)
+	if (c.tool == "bops" || c.tool == "?") && len(pos) > 0 {
+		switch {
+		case pos[0].dyn:
+			return true
+		case c.tool == "bops":
+			return !bopsReads[pos[0].text]
+		case bopsWrites[pos[0].text]:
+			return true
+		}
+	}
+	if c.tool == "bops" {
+		return false
+	}
+	for _, p := range pos {
+		if p.dyn {
+			return true
+		}
+		if bdGroups[p.text] {
+			continue
+		}
+		if p.text == "sql" {
+			for _, w := range c.after {
+				if w.dyn || w.text == "<" || w.text == "-f" || strings.HasPrefix(w.text, "--file") {
+					return true
+				}
+			}
+		}
+		break
+	}
+	return false
+}
+
+// bopsWrites are bops subcommands that push the ledger, for a command
+// name the guard cannot read.
+var bopsWrites = map[string]bool{
+	"claim": true, "note": true, "renew": true, "release": true, "land": true, "sweep": true,
+	"reap": true, "gc": true, "sync": true, "session-start": true, "doctor": true, "serve-mcp": true,
+}
+
+// publishWords are the subcommand words that publish: bd dolt push, bd sync,
+// bd backup sync, bops sync, dolt push, dolt backup sync and sync-url.
+var publishWords = map[string]bool{"push": true, "sync": true, "sync-url": true}
