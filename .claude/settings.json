@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if doneness leak -h >/dev/null 2>&1; then exec doneness leak hook; fi",
+            "timeout": 600
+          }
+        ]
+      }
+    ]
+  }
+}

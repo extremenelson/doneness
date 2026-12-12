@@ -1,0 +1,301 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/extremenelson/doneness/internal/gate"
+	"github.com/extremenelson/doneness/internal/leak"
+)
+
+const leakUsage = `usage: doneness leak [--denylist <path>] <mode> [args]
+
+Finds text that must not be published, using a private denylist kept outside
+the repository (default: $DONENESS_DENYLIST, else
+$XDG_CONFIG_HOME/doneness/denylist, else ~/.config/doneness/denylist). One
+case-insensitive regular expression per line; '#' starts a comment.
+
+Findings name the place and the denylist line that matched, never the
+pattern or the matched text, so a report is safe in a public log.
+
+modes:
+  files               every tracked file in the working tree
+  commits <revs>...   messages and added lines of the commits git rev-list
+                      selects, e.g. origin/main..HEAD
+  beads               the beads ledger: every record of bd export --all, and
+                      every past version of each current issue (see the
+                      README for what a Dolt push publishes beyond that)
+  pre-push <remote> [<url>]
+                      git's pre-push hook: reads the refs on stdin and scans
+                      the ref names, annotated tags and commits the push
+                      would publish; refuses a ref at a tree or a blob
+  hook                Claude Code PreToolUse hook for Bash, an early warning
+                      and not a guarantee (see the README's limits). Blocks
+                      any bd, bops or dolt command it sees while bd auto-push
+                      is on; lets a ledger publish it sees (bd dolt push, bd
+                      sync, a bops write) run only on its own, and only after
+                      a clean ledger scan
+
+Exit status: 0 clean (or no denylist or an empty one, with a warning), 1 found,
+2 usage or setup error. The hook mode exits 2 to block, as Claude Code expects.
+
+flags:`
+
+// runLeak is `doneness leak`.
+func runLeak(args []string) error {
+	return leakMain(args, os.Stdin, os.Stderr, leak.RunBd)
+}
+
+// leakMain is runLeak with its I/O and bd injectable, for tests.
+func leakMain(args []string, stdin io.Reader, stderr io.Writer, bd leak.BdRunner) error {
+	fl := newFlags("doneness leak", leakUsage)
+	fl.SetOutput(stderr)
+	listPath := fl.String("denylist", "", "denylist file (overrides the default location)")
+	if err := fl.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return exitCode(gate.ConfigError.ExitCode())
+	}
+	if fl.NArg() == 0 {
+		fl.Usage()
+		return exitCode(gate.ConfigError.ExitCode())
+	}
+	mode, rest := fl.Arg(0), fl.Args()[1:]
+
+	usageErr := func(msg string) error {
+		_, _ = fmt.Fprintf(stderr, "doneness leak: %s\n", msg)
+		return exitCode(gate.ConfigError.ExitCode())
+	}
+	switch mode {
+	case "files", "beads", "hook":
+		if len(rest) != 0 {
+			return usageErr(mode + " takes no arguments")
+		}
+	case "commits":
+		if len(rest) == 0 {
+			return usageErr("commits needs a revision range, e.g. origin/main..HEAD")
+		}
+	case "pre-push":
+		if len(rest) < 1 || len(rest) > 2 {
+			return usageErr("pre-push takes <remote> [<url>], as git passes them")
+		}
+	default:
+		return usageErr(fmt.Sprintf("unknown mode %q", mode))
+	}
+
+	// A hook that outlives Claude Code's timeout (600 s in this repository's
+	// settings) is killed and the command runs, so the hook gives up first
+	// and blocks.
+	budget := time.Duration(0)
+	if mode == "hook" {
+		budget = hookBudget
+	}
+	ctx, stop := signalContext(budget)
+	defer stop()
+
+	// The hook reads its payload first: a command it does not guard must
+	// pass without loading anything.
+	dir := ""
+	var command string
+	if mode == "hook" {
+		c, err := leak.ReadToolCall(stdin)
+		if err != nil {
+			// A malformed payload must not block every Bash call.
+			_, _ = fmt.Fprintln(stderr, "doneness leak hook:", err)
+			return nil
+		}
+		if !c.Guarded() {
+			return nil
+		}
+		command, dir = c.ToolInput.Command, c.Cwd
+	}
+
+	d, err := loadDenylist(*listPath, stderr)
+	if err != nil {
+		return err
+	}
+	if d == nil {
+		return nil // no denylist: warned, nothing to look for
+	}
+
+	if dir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			if mode == "hook" {
+				return blockHook(stderr, "no working directory to scan from: "+err.Error(), nil)
+			}
+			return usageErr(err.Error())
+		}
+		dir = wd
+	}
+	if mode == "hook" {
+		return guard(ctx, command, dir, d, bd, stderr)
+	}
+
+	var findings []leak.Finding
+	switch mode {
+	case "files", "commits", "pre-push":
+		root, err := gate.TopLevel(ctx, dir)
+		if err != nil {
+			return usageErr(d.SafeErr(err).Error())
+		}
+		switch mode {
+		case "files":
+			findings, err = leak.Files(ctx, root, d)
+		case "commits":
+			findings, err = leak.Commits(ctx, root, rest, d)
+		case "pre-push":
+			findings, err = prePush(ctx, root, stdin, stderr, d)
+		}
+		if err != nil {
+			return usageErr(d.SafeErr(err).Error())
+		}
+	case "beads":
+		findings, err = leak.Beads(ctx, dir, d, bd)
+		if err != nil {
+			return usageErr(err.Error())
+		}
+	}
+
+	if len(findings) == 0 {
+		return nil
+	}
+	report := fmt.Sprintf("doneness leak: %d finding(s) in %s; remove them before publishing:\n", len(findings), mode)
+	for _, f := range findings {
+		report += "  " + f.String() + "\n"
+	}
+	_, _ = io.WriteString(stderr, report)
+	return exitCode(1)
+}
+
+// loadDenylist loads the denylist from path, or the default location. A
+// missing file warns once and returns nil, nil.
+func loadDenylist(path string, stderr io.Writer) (*leak.Denylist, error) {
+	if path == "" {
+		p, err := leak.DefaultPath()
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "doneness leak:", err)
+			return nil, exitCode(gate.ConfigError.ExitCode())
+		}
+		path = p
+	}
+	d, err := leak.Load(path)
+	if errors.Is(err, leak.ErrNoDenylist) {
+		_, _ = fmt.Fprintf(stderr, "doneness leak: warning: %v; nothing to check\n", err)
+		return nil, nil
+	}
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, "doneness leak:", err)
+		return nil, exitCode(gate.ConfigError.ExitCode())
+	}
+	if d.Len() == 0 {
+		_, _ = fmt.Fprintf(stderr, "doneness leak: warning: the denylist at %s has no patterns; nothing to check\n", path)
+		return nil, nil
+	}
+	return d, nil
+}
+
+// prePush scans what a push would publish (ref names, annotated tags and
+// commits), from the ref lines git passes the pre-push hook on stdin. Stdin
+// is empty on a push with nothing to send, and also when another program in a
+// chained hook read it first: warn, since nothing was scanned.
+func prePush(ctx context.Context, root string, stdin io.Reader, stderr io.Writer, d *leak.Denylist) ([]leak.Finding, error) {
+	in, err := io.ReadAll(stdin)
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(in)) == 0 {
+		_, _ = fmt.Fprintln(stderr, "doneness leak: warning: no refs on stdin, so nothing was scanned; "+
+			"if this push sends anything, another program in the hook read stdin first (see the README)")
+	}
+	return leak.PrePushScan(ctx, root, in, d)
+}
+
+// hookBudget is how long the hook may take before it blocks unfinished.
+const hookBudget = 540 * time.Second
+
+// guard is the hook's decision for a Bash command that may run bd, bops or
+// dolt, run from dir. A lone bd config command always passes, so auto-push
+// can be turned off. Otherwise, while auto-push is on in the ledger the
+// command touches, it is blocked: any write could publish unscanned. A
+// command that publishes the ledger must have the one shape the guard
+// accepts, and passes only if the ledger it pushes scans clean.
+func guard(ctx context.Context, command, dir string, d *leak.Denylist, bd leak.BdRunner, stderr io.Writer) error {
+	if leak.IsConfig(command) {
+		return nil
+	}
+	publishes := leak.PublishesLedger(command)
+	var dirs []string
+	if publishes {
+		target, ok := leak.PublishTarget(command, dir)
+		if !ok {
+			return blockHook(stderr, "a command that publishes the ledger must be one line on its own, as `bd dolt push`, "+
+				"`bd sync` or a bops write such as `bops claim <id>` (plain words, --flags or quoted text without $ "+
+				"or backticks), optionally after `cd <dir> &&` or with `-C <dir>` before the subcommand, so the scan "+
+				"sees exactly what it pushes. A word the guard cannot read where bd takes its subcommand ($VAR, "+
+				"$(...)) counts as a publish too. If the command only mentions one in text, such as a commit "+
+				"message, put that text in a file", nil)
+		}
+		// bops writes the command's own text (a note, a reason) before it
+		// pushes, where the ledger scan cannot see it yet.
+		if fs := d.Scan("(the command)", command); len(fs) > 0 {
+			return blockHook(stderr, "the command itself holds text the denylist forbids", fs)
+		}
+		dirs = []string{target}
+	} else {
+		var ok bool
+		if dirs, ok = leak.LedgerDirs(command, dir); !ok {
+			return blockHook(stderr, "this command names its ledger in a form the guard cannot follow (--db, --global, "+
+				"--database, --data-dir, a BEADS_ variable, pushd or popd, `cd -`, ~user, env -C or another wrapper "+
+				"that changes directory, or a path holding $, a backtick or a glob); run it from the ledger's "+
+				"directory, or after a plain `cd <dir> &&`", nil)
+		}
+	}
+	for _, dd := range dirs {
+		ledger, off, err := leak.AutoPush(ctx, dd, bd)
+		if err != nil {
+			return blockHook(stderr, "could not read the ledger's auto-push setting: "+d.SafeErr(err).Error(), nil)
+		}
+		if ledger && !off {
+			return blockHook(stderr, "bd auto-pushes a ledger this command may write, where this guard cannot see "+
+				"it. Ask the user to turn it off with `bd config set dolt.auto-push false`", nil)
+		}
+	}
+	if !publishes {
+		return nil
+	}
+	findings, err := leak.Beads(ctx, dirs[0], d, bd)
+	if err != nil {
+		return blockHook(stderr, "could not scan the ledger: "+d.SafeErr(err).Error(), nil)
+	}
+	if len(findings) > 0 {
+		return blockHook(stderr, "the ledger holds text the denylist forbids", findings)
+	}
+	return nil
+}
+
+// blockHook tells Claude Code to refuse the tool call: the reason goes to
+// stderr, which Claude reads, and exit status 2 blocks the call. It does
+// not echo the command, which may itself hold the forbidden text.
+func blockHook(stderr io.Writer, reason string, findings []leak.Finding) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "doneness leak: blocked this command: %s.\n", reason)
+	for _, f := range findings {
+		b.WriteString("  " + f.String() + "\n")
+	}
+	if len(findings) > 0 {
+		b.WriteString("Stop and give these findings to the user. Do not open the denylist: that copies the forbidden " +
+			"text into this session. A past version that holds it stays in Dolt history, which only rebuilding " +
+			"the ledger before its first push removes.\n")
+	}
+	_, _ = io.WriteString(stderr, b.String())
+	return exitCode(2)
+}

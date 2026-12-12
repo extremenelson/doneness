@@ -23,6 +23,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `doneness status [<rev>]` | Is the working tree (or `<rev>`) proven? Never runs the check. |
 | `doneness hook` | The Claude Code Stop hook (installed by `adopt` and `new`; you don't run it by hand). |
 | `doneness new [flags] <name>` | Scaffold a new Go project with the gate already wired in. |
+| `doneness leak <mode>` | Find text a private denylist forbids before it is published (see below). |
 
 ### Exit status
 
@@ -31,6 +32,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `check` | pass (or cached pass) | check failed | config error, incl. command not found | the check changed the tree | timed out | interrupted |
 | `status` | proven | not proven | error | | | |
 | `adopt` | plan shown, or READY | NOT READY (files written, gate red) | error | | | |
+| `leak` | clean, or no denylist (warns) | found | usage or setup error; in `hook` mode, block | | | |
 
 "Command not found" is detected from the shell's exit 127 on a best-effort
 basis: a tool missing inside `make` or later in an `&&` chain shows up as an
@@ -128,6 +130,162 @@ from an earlier build stop counting.
 Every gate run stores the hashed files as loose git objects; a repository with
 large untracked, unignored files grows `.git/objects` until git's own garbage
 collection runs.
+
+## `doneness leak`
+
+A public repository and a public beads ledger are good evidence that a
+project works, but work done in a private context leaks into them easily: an
+employer's name, an internal project, a ticket ID. `doneness leak` checks for
+that text before it is published, against a denylist that stays private.
+
+The denylist lives outside the repository: `$DONENESS_DENYLIST`, else
+`$XDG_CONFIG_HOME/doneness/denylist`, else `~/.config/doneness/denylist`, or
+`--denylist <path>`. Each line is a case-insensitive regular expression (Go
+RE2 syntax); blank lines and lines starting with `#` are ignored. With no
+denylist, or one with no patterns, every mode warns once and passes.
+
+| Mode | Scans |
+|---|---|
+| `files` | the path and text of every tracked file in the working tree (binary files' text and symlinks skipped) |
+| `commits <revs>...` | the author, committer, message, paths and added lines of the commits `git rev-list` selects, e.g. `origin/main..HEAD`; every file's bytes are read as text, without textconv |
+| `beads` | every record of `bd export --all` (comments and memories included), keys and values, and every past version of each current issue from `bd history`, with its committer |
+| `pre-push <remote> [<url>]` | git's pre-push hook: what the push would publish: the pushed ref names, annotated tags' text and the commits; a ref at a tree or blob is refused |
+| `hook` | Claude Code PreToolUse hook for Bash, an early warning and not a guarantee: blocks any `bd`, `bops` or `dolt` command it sees while bd auto-push is on, and lets a ledger publish it sees run only on its own and only after a clean `beads` scan |
+
+A finding names the place (`file:line`, a short commit and file, or a bead
+and field) and the denylist line that matched. It never prints the pattern or
+the matched text, so a report is safe in a public CI log. A path, key or ID
+that itself matches is withheld, and named by its position instead.
+
+**Wiring it in.** The pre-push hook is per clone, unless `core.hooksPath` is
+set globally, when the one hooks directory serves every repository on the
+machine and the lint would refuse pushes where the denylisted names belong.
+`git rev-parse --git-path hooks` names the directory git really runs hooks
+from, in a linked worktree and under `core.hooksPath` too:
+
+```sh
+hd=$(git rev-parse --git-path hooks) || exit
+h="$hd/pre-push"
+mkdir -p "$hd"
+if [ -e "$h" ] || [ -L "$h" ]; then echo "a pre-push hook is already there: chain it by hand" >&2
+else printf '#!/bin/sh\nexec doneness leak pre-push "$@"\n' > "$h"; chmod +x "$h"; fi
+```
+
+Git hands the hook its ref list on stdin once, and whichever program reads it
+first leaves nothing for the next. So where a pre-push hook is already there
+(git-lfs installs one), do not just add a line to it: give each program its
+own copy. For git-lfs's hook that is:
+
+```sh
+#!/bin/sh
+command -v git-lfs >/dev/null 2>&1 || { echo "git-lfs is not on PATH" >&2; exit 2; }
+in=$(cat)
+printf '%s\n' "$in" | doneness leak pre-push "$@" || exit
+printf '%s\n' "$in" | git lfs pre-push "$@"
+```
+
+`git lfs install --force` rewrites this hook and drops the doneness line, so
+check it after reinstalling git-lfs. `doneness leak pre-push` warns when its
+stdin is empty: expected on a push with nothing to send, and otherwise the sign
+that something else read it first.
+
+`bd dolt push` does not run git's hooks, so the ledger needs its own check.
+Until a check runs at push time itself, the dependable one is by hand:
+`doneness leak beads` before every ledger push. First turn off bd's auto-push, which otherwise publishes the ledger a few
+minutes after any write, where no guard sees it:
+
+```sh
+bd config set dolt.auto-push false
+```
+
+For agents, add the PreToolUse hook to `.claude/settings.json` (this
+repository does). It is an **early warning, not a guarantee**: it reads the
+text of each Bash command, and a shell offers more ways to reach the ledger
+than any reading of that text follows (see Limits). The `if` skips the hook where doneness is missing or older
+than `leak`, which would otherwise block every Bash call; the timeout leaves
+room for a large ledger's scan, since a hook that times out lets the command
+run:
+
+```json
+{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
+  "command": "if doneness leak -h >/dev/null 2>&1; then exec doneness leak hook; fi",
+  "timeout": 600}]}]}}
+```
+
+The hook blocks a publish that is not one line on its own, optionally after
+`cd <dir> &&` or with `-C <dir>` before the subcommand, so that nothing writes
+to the ledger between the scan and the push, and the scan reads the ledger the
+command pushes. For bd that is `bd dolt push` or `bd sync`, with no flag after
+it but `--force`. Every bops subcommand except the reads (`next`, `status`,
+`stale`, `lint`, `gates`, `deps`, `version`, `manifest`, `guard`, `gen`,
+`help`)
+pushes the ledger, so `bops claim <id>`, `bops land <id> …` and the rest are
+publishes too; their arguments may be plain words, `--flags`, or quoted text
+without `$` or backticks, and the hook scans the command's own text as well.
+It does not read the text bops takes from a file or stdin (`bops note`,
+`bops release --file`), or writes on its own.
+
+The hook reads commands word by word and fails closed. Any other `bd`, `bops`
+or `dolt` command with a `push`, `sync` or `sync-url` word among its arguments
+is blocked, whatever flags or quoting surround it (`bd backup sync`,
+`bd --actor "A B" sync`, `dolt backup sync`, even `bd create sync`), and so
+is a `dolt_push` in SQL, a word the guard cannot read where bd takes its
+subcommand (`bd $S`, `bd "$(echo sync)"`), any such word given to `dolt`,
+`bd sql` reading its query from a variable, a file (`-f`, `--file`) or a `<`
+redirect, and a command
+that only mentions a publish, such as a commit message: write that text to a
+file and use `git commit -F`. A `bd`, `bops` or `dolt` word counts wherever it
+stands, so `xargs -I {} bd …`, `sudo -u me bd …` and `find -exec bd …` are
+seen; so is a command name the shell would expand (`$BD`). A plain mention
+such as `rg dolt README.md` costs only the auto-push check below.
+
+While auto-push is on (an unset `dolt.auto-push` counts as on), the hook
+blocks every `bd`, `bops` or `dolt` command except the `bd config` command
+that turns it off. It checks each ledger the command may write, following
+`cd <dir>` and `-C <dir>`; a directory that does not exist yet has no ledger.
+It blocks a command that names a ledger in a way it cannot follow: `--db`,
+`--global`, `--database`, `--data-dir`, a `BEADS_` variable set anywhere
+(`export BEADS_DIR=…` included), `pushd`, `cd -`, or a wrapper that changes
+directory (`env -C`, `sudo -D`, `find -execdir`).
+
+People pushing the ledger by hand run `doneness leak beads && bd dolt push`.
+
+**Limits.** A leak removed in a later commit or bead edit is still caught,
+because the commits and the ledger history it lives in would be published; the
+only fix is to rewrite that history before the first push. Text pushed before
+the guard was in place is already public. What the checks do not see:
+
+- A Dolt push publishes every table's whole history. `beads` reads the current
+  records and each current issue's past versions, but not past versions of
+  deleted issues, the history of comments, memories, labels or dependencies,
+  bd's other tables, or Dolt's commit messages.
+- The hook reads the command text, so it misses whatever reaches the ledger
+  some other way. Known misses: text bops reads from a file or stdin
+  (`bops note`, `bops release --file`) and text bops writes on its own (claim
+  and release events, branch and merge request names); arguments fed through
+  stdin or `find` (`echo sync | xargs bd`); SQL that builds its push at run
+  time (split quotes, `PREPARE`, a query piped in); a script on stdin
+  (`bash <<<`, `| sh`) or an alias; a quoted `"bd"` behind a wrapper's flag
+  value; a glob or brace expansion forming a word; `env -S`; a `BEADS_DIR`
+  set in the shell's profile; `bd init` in the same command; another tool, a
+  script or Makefile the command runs, or a second agent between the scan and
+  the push. A `-C` path through a symlink is read as text, not followed. A
+  check at push time, inside a `bd` and `dolt` wrapper, is the planned fix.
+- bd's auto-backup (`backup.enabled`) can also copy the ledger to a remote
+  destination; the hook does not check it, so keep it off or local.
+- bops's claim lock pushes its own git refs with `--no-verify`, so the
+  pre-push hook never sees them. They hold the actor, the machine's host name
+  and the git author.
+- `files` reads the working tree, not what is staged; `commits` covers what is
+  committed; a tag's name and text are scanned only when `pre-push` sees it
+  pushed. Notes are not scanned. Text in an encoding other than ASCII-compatible bytes (UTF-16) or in
+  a compressed file (docx, pdf, gz) is not matched, and Git LFS content is
+  not scanned.
+- A push of a new branch scans its whole history, since the remote's own refs
+  are not trusted.
+
+Each `beads` scan calls `bd history` once per issue, about 0.2 seconds each, so
+a ledger of a few hundred issues takes about a minute.
 
 ## `doneness new`
 

@@ -1,0 +1,908 @@
+package leak
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+// isolate points git at a temp config so tests never read the developer's.
+func isolate(t *testing.T) {
+	t.Helper()
+	cfg := filepath.Join(t.TempDir(), "gitconfig")
+	body := "[user]\n\tname = leak test\n\temail = test@example.invalid\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n"
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", cfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+func write(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func gitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// denylist writes a denylist and loads it.
+func denylist(t *testing.T, body string) *Denylist {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "denylist")
+	write(t, p, body)
+	d, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// testList: line 3 is "acme", line 4 is "proj-[0-9]+".
+const testList = "# comment\n\nacme\nproj-[0-9]+\n"
+
+func strs(fs []Finding) []string {
+	out := make([]string, len(fs))
+	for i, f := range fs {
+		out[i] = f.String()
+	}
+	return out
+}
+
+func equal(t *testing.T, got []Finding, want ...string) {
+	t.Helper()
+	g := strs(got)
+	if strings.Join(g, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("findings:\n  got  %q\n  want %q", g, want)
+	}
+}
+
+func TestLoad(t *testing.T) {
+	d := denylist(t, testList)
+	if d.Len() != 2 {
+		t.Fatalf("Len = %d, want 2 (comments and blanks skipped)", d.Len())
+	}
+
+	_, err := Load(filepath.Join(t.TempDir(), "absent"))
+	if !errors.Is(err, ErrNoDenylist) {
+		t.Fatalf("missing file: err = %v, want ErrNoDenylist", err)
+	}
+
+	p := filepath.Join(t.TempDir(), "bad")
+	write(t, p, "ok\nsecret-(unclosed\n")
+	_, err = Load(p)
+	if err == nil || !strings.Contains(err.Error(), "line 2") {
+		t.Fatalf("invalid pattern: err = %v, want it to name line 2", err)
+	}
+	if strings.Contains(err.Error(), "secret") {
+		t.Fatalf("invalid pattern: error %q prints the pattern", err)
+	}
+}
+
+func TestDefaultPath(t *testing.T) {
+	t.Setenv(PathEnv, "/x/list")
+	t.Setenv("XDG_CONFIG_HOME", "/cfg")
+	if p, _ := DefaultPath(); p != "/x/list" {
+		t.Fatalf("with %s: %q", PathEnv, p)
+	}
+	t.Setenv(PathEnv, "")
+	if p, _ := DefaultPath(); p != "/cfg/doneness/denylist" {
+		t.Fatalf("with XDG_CONFIG_HOME: %q", p)
+	}
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", "/home/u")
+	if p, _ := DefaultPath(); p != "/home/u/.config/doneness/denylist" {
+		t.Fatalf("default: %q", p)
+	}
+}
+
+func TestScanNeverPrintsTheMatch(t *testing.T) {
+	d := denylist(t, testList)
+	got := d.Scan("notes.md", "fine\nWorks at ACME corp\nsee proj-12 and acme\n")
+	equal(t, got,
+		"notes.md:2: matches denylist line 3",
+		"notes.md:3: matches denylist line 3") // one finding per line, first pattern wins
+	for _, s := range strs(got) {
+		if strings.Contains(strings.ToLower(s), "acme") || strings.Contains(s, "proj-") {
+			t.Fatalf("finding %q prints the matched text or pattern", s)
+		}
+	}
+}
+
+func newRepo(t *testing.T) string {
+	t.Helper()
+	isolate(t)
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	gitIn(t, root, "init", "-q")
+	write(t, filepath.Join(root, "README.md"), "hello\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "init")
+	return root
+}
+
+func TestFiles(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	write(t, filepath.Join(root, "docs/a.md"), "one\ntwo proj-7\n")
+	write(t, filepath.Join(root, "bin.dat"), "acme\x00binary")
+	write(t, filepath.Join(root, "untracked.md"), "acme\n")
+	gitIn(t, root, "add", "docs/a.md", "bin.dat")
+
+	got, err := Files(context.Background(), root, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got, "docs/a.md:2: matches denylist line 4")
+}
+
+func TestCommits(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	base := gitIn(t, root, "rev-parse", "HEAD")
+
+	write(t, filepath.Join(root, "a.txt"), "x\ny\nfor ACME\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "add a\n\nfiled from proj-99")
+	add := gitIn(t, root, "rev-parse", "--short=12", "HEAD")
+
+	write(t, filepath.Join(root, "a.txt"), "x\ny\n")
+	gitIn(t, root, "commit", "-q", "-am", "remove it")
+	removal := gitIn(t, root, "rev-parse", "HEAD")
+
+	got, err := Commits(context.Background(), root, []string{base + "..HEAD"}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got,
+		add+" (commit message):3: matches denylist line 4",
+		add+" a.txt:3: matches denylist line 3")
+
+	// Removed lines are not scanned: the removal alone passes.
+	got, err = Commits(context.Background(), root, []string{removal + "^.." + removal}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got)
+}
+
+func TestPrePushRevs(t *testing.T) {
+	z := strings.Repeat("0", 40)
+	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{fmt.Sprintf("refs/heads/x %s refs/heads/x %s\n", a, z), "--ignore-missing " + a + " --not"},
+		{fmt.Sprintf("refs/heads/x %s refs/heads/x %s\n", a, b), "--ignore-missing " + a + " --not " + b},
+		{fmt.Sprintf("(delete) %s refs/heads/x %s\n", z, b), ""},
+	}
+	for _, tt := range tests {
+		revs, err := PrePushRevs([]byte(tt.in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(revs, " "); got != tt.want {
+			t.Errorf("PrePushRevs(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+	if _, err := PrePushRevs([]byte("garbage\n")); err == nil {
+		t.Error("malformed line: want an error")
+	}
+
+	// A force push over remote work this clone never fetched names a remote
+	// sha that is not here: the push is still scanned, not refused.
+	root := newRepo(t)
+	head := gitIn(t, root, "rev-parse", "HEAD")
+	revs, err := PrePushRevs([]byte(fmt.Sprintf("refs/heads/main %s refs/heads/main %s\n", head, b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Commits(context.Background(), root, revs, denylist(t, testList)); err != nil {
+		t.Fatalf("unknown remote sha: %v", err)
+	}
+}
+
+// fakeBd serves canned bd output.
+func fakeBd(export string, history map[string]string) BdRunner {
+	return func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		switch {
+		case len(args) == 2 && args[0] == "export" && args[1] == "--all":
+			return []byte(export), nil
+		case len(args) == 3 && args[0] == "history" && args[2] == "--json":
+			if h, ok := history[args[1]]; ok {
+				return []byte(h), nil
+			}
+			return []byte("[]"), nil
+		}
+		return nil, fmt.Errorf("unexpected bd %v", args)
+	}
+}
+
+func TestBeads(t *testing.T) {
+	d := denylist(t, testList)
+	export := `{"_type":"issue","id":"dn-1","title":"clean","description":"line one\nfixes proj-3","comments":[{"text":"ok"},{"text":"from Acme"}],"metadata":{"acme_ref":"x"}}
+{"_type":"memory","id":"mem-1","content":"acme notes"}
+{"_type":"memory","id":"proj-9","content":"fine"}
+`
+	history := map[string]string{
+		// The newest version repeats the current leak (reported once); an
+		// older one held a leak since edited away (reported, with its commit).
+		"dn-1": `[{"CommitHash":"bbbbbbbbbbbbbbbb","Issue":{"id":"dn-1","description":"line one\nfixes proj-3"}},
+		          {"CommitHash":"aaaaaaaaaaaaaaaa","Committer":"acme bot","Issue":{"id":"dn-1","title":"for ACME"}}]`,
+	}
+	got, err := Beads(context.Background(), "", d, fakeBd(export, history))
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got,
+		"dn-1 comments[1].text:1: matches denylist line 3",
+		"dn-1 description:2: matches denylist line 4",
+		"dn-1 metadata.(name withheld) (key): matches denylist line 3",
+		"mem-1 content:1: matches denylist line 3",
+		"(name withheld) id:1: matches denylist line 4",
+		"dn-1 @aaaaaaaaaaaa title:1: matches denylist line 3",
+		"dn-1 @aaaaaaaaaaaa committer:1: matches denylist line 3")
+}
+
+func TestPublishesLedger(t *testing.T) {
+	yes := []string{
+		"bd dolt push",
+		"bd sync",
+		"bops sync",
+		"cd repo && bd dolt push",
+		"bd -C /some/dir dolt push",
+		"bd --actor me sync",
+		"/usr/local/bin/bd dolt push --yes",
+		"env BD_X=1 bd sync",
+		"(bops sync)",
+		"sh -c 'bd dolt push'",
+		`bash -c "bd sync"`,
+		"echo `bd sync`",
+		`\\bd sync`,
+		"bd sync>log",
+		"bd backup sync",
+		"bd federation sync",
+		"dolt push origin main",
+		`bd sql "CALL DOLT_PUSH('origin','main')"`,
+		`dolt sql -q "call dolt_push()"`,
+		"Bd sync",
+		"BD dolt push",
+		"dolt --data-dir x push",
+		"bd backup --json sync",
+		"bd -q backup sync",
+		"bd federation --json sync",
+		`bd --actor "Jane Doe" sync`,
+		"bd -q --actor 'x y' sync",
+		`bd "dolt" push`,
+		"dolt backup sync origin",
+		"dolt backup sync-url https://example.invalid/x",
+		`echo "$(bd sync)"`,
+		"bd create sync -p 1", // a bare sync or push word counts: fail closed
+	}
+	no := []string{
+		"bd ready",
+		"bd dolt pull",
+		`bd comments add dn-1 "the sync step"`,
+		`bd create "sync docs" -p 1`,
+		`bd comments add dn-1 "push the fix"`,
+		"git push",
+		"bops status", // bops claim pushes the ledger: see TestReadingFailsClosed
+		"abd sync",
+	}
+	for _, c := range yes {
+		if !PublishesLedger(c) {
+			t.Errorf("PublishesLedger(%q) = false, want true", c)
+		}
+	}
+	for _, c := range no {
+		if PublishesLedger(c) {
+			t.Errorf("PublishesLedger(%q) = true, want false", c)
+		}
+	}
+}
+
+// TestCommitsHardCases covers commit text that a naive diff reader misses.
+func TestCommitsHardCases(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	base := gitIn(t, root, "rev-parse", "HEAD")
+
+	// An added line whose text starts with "++ " shows as "+++ ..." in the
+	// diff, like a file header.
+	write(t, filepath.Join(root, "plus.txt"), "ok\n++ acme\n")
+	// git treats a file holding a NUL as binary and would print no lines.
+	write(t, filepath.Join(root, "blob.dat"), "\x00\nacme\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "tricky lines")
+	tricky := gitIn(t, root, "rev-parse", "--short=12", "HEAD")
+
+	// A forbidden word in a path, or in the author, is published too.
+	write(t, filepath.Join(root, "proj-4.md"), "clean\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "-c", "user.email=dev@acme.invalid", "commit", "-q", "-m", "named file")
+	named := gitIn(t, root, "rev-parse", "--short=12", "HEAD")
+
+	got, err := Commits(context.Background(), root, []string{base + "..HEAD"}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got,
+		named+" (author and committer):1: matches denylist line 3",
+		named+" (author and committer):2: matches denylist line 3",
+		named+" (path withheld: file 1 of the commit): matches denylist line 4",
+		tricky+" blob.dat:2: matches denylist line 3",
+		tricky+" plus.txt:2: matches denylist line 3")
+}
+
+func TestFilesScansPaths(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	write(t, filepath.Join(root, "acme.md"), "clean\nproj-1\n")
+	gitIn(t, root, "add", "-A")
+
+	got, err := Files(context.Background(), root, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// README.md is entry 1 of git ls-files; acme.md is entry 2.
+	equal(t, got,
+		"(path withheld: git ls-files entry 2): matches denylist line 3",
+		"(path withheld: git ls-files entry 2):2: matches denylist line 4")
+}
+
+func TestPublishTarget(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := map[string]string{
+		"bd dolt push":                  "/cwd",
+		"  bops sync  ":                 "/cwd",
+		"bd dolt push --force 2>&1":     "/cwd",
+		"/usr/local/bin/bd dolt push":   "/cwd",
+		"cd /r && bd dolt push":         "/r",
+		"cd sub && bd -C x sync":        "/cwd/sub/x",
+		"bd --directory=/r dolt push":   "/r",
+		"cd ~/r && bd dolt push origin": filepath.Join(home, "r"),
+	}
+	for cmd, want := range ok {
+		if got, good := PublishTarget(cmd, "/cwd"); !good || got != want {
+			t.Errorf("PublishTarget(%q) = %q, %v; want %q", cmd, got, good, want)
+		}
+	}
+	for _, cmd := range []string{
+		`bd update dn-1 -d "x" && bd dolt push`,
+		"bd dolt push; bd create x",
+		"sh -c 'bd dolt push'",
+		"cd /a && cd /b && bd sync",
+		"bd --db /x dolt push",
+		`cd "/with space" && bd sync`,
+		"cd $HOME && bd sync",
+		"cd ~other && bd sync",
+		`git commit -m "run bd sync after"`,
+		"echo;/usr/bin/bd sync",
+		"bd sync\nbd update dn-1 --notes=x\nbd dolt push",
+		"bd dolt push\nrm x",
+		"bd dolt push\r\nrm x",
+		"bd dolt push -C /other",
+		"bd sync --directory=/o",
+		"bd dolt push --db /o/x",
+	} {
+		if got, good := PublishTarget(cmd, "/cwd"); good {
+			t.Errorf("PublishTarget(%q) = %q, true; want refused", cmd, got)
+		}
+	}
+}
+
+func TestIsConfig(t *testing.T) {
+	for cmd, want := range map[string]bool{
+		"bd config set dolt.auto-push false":           true,
+		"cd /r && bd config get dolt.auto-push --json": true,
+		"bd config set x y && bd dolt push":            false,
+		"bd create x":                                  false,
+		"bd config set x y\nbd dolt push":              false,
+		"bd config get k\nbd sync":                     false,
+		"bd config set a b c d":                        false,
+	} {
+		if got := IsConfig(cmd); got != want {
+			t.Errorf("IsConfig(%q) = %v, want %v", cmd, got, want)
+		}
+	}
+}
+
+func TestMentionsBd(t *testing.T) {
+	for cmd, want := range map[string]bool{
+		"bd ready":                       true,
+		"cd x && bd ready":               true,
+		"X=1 bd ready":                   true,
+		"env A=b bd ready":               true,
+		"sh -c 'bd ready'":               true,
+		"/opt/bin/bd ready":              true,
+		"git status; dolt log":           true,
+		"Bd ready":                       true,
+		"echo hi\nbd create x":           true,
+		"if true; then bd create x; fi":  true,
+		"{ bd create x; }":               true,
+		"timeout 60 bd create x":         true,
+		"xargs -n1 bd close":             true,
+		`bash -lc "bd ready"`:            true,
+		`grep "bd" file`:                 false,
+		"rg 'dolt|bd'":                   false,
+		`git log --grep="bd"`:            false,
+		`git commit -m "fix bd parsing"`: false,
+		// Fail closed: an unquoted bd, bops or dolt word anywhere counts,
+		// which costs these an auto-push check.
+		"ls .beads/dolt":    true,
+		"rg dolt README.md": true,
+	} {
+		if got := MentionsBd(cmd); got != want {
+			t.Errorf("MentionsBd(%q) = %v, want %v", cmd, got, want)
+		}
+	}
+}
+
+func TestLedgerDirs(t *testing.T) {
+	ok := map[string][]string{
+		"bd ready":                                 {"/cwd"},
+		"cd /r && bd create x":                     {"/cwd", "/r"},
+		"cd sub && bd -C x update dn-1":            {"/cwd", "/cwd/sub", "/cwd/sub/x"},
+		"bd --directory=/o show dn-1":              {"/cwd", "/o"},
+		"git -C /g status && bd ready":             {"/cwd"},
+		`bd create "then cd into it"`:              {"/cwd"},
+		`bd update x --notes "run cd build first"`: {"/cwd"},
+		`bd create --title "Use -C dir"`:           {"/cwd"},
+		"mkdir -p n && cd n && bd init":            {"/cwd", "/cwd/n"},
+		`cd "/a b" && bd ready`:                    {"/cwd", "/a b"},
+	}
+	for cmd, want := range ok {
+		got, good := LedgerDirs(cmd, "/cwd")
+		if !good || strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("LedgerDirs(%q) = %q, %v; want %q", cmd, got, good, want)
+		}
+	}
+	for _, cmd := range []string{
+		"bd --db /x/.beads/db create y",
+		"BEADS_DIR=/x bd create y",
+		`cd "$REPO" && bd create y`,
+		"cd - && bd create y",
+		"bd --db=/x create y",
+		"pushd /x && bd ready",
+		"dolt --data-dir /x sql",
+	} {
+		if got, good := LedgerDirs(cmd, "/cwd"); good {
+			t.Errorf("LedgerDirs(%q) = %q, true; want refused", cmd, got)
+		}
+	}
+}
+
+func TestAutoPush(t *testing.T) {
+	cfg := func(push, local string, fail bool) BdRunner {
+		return func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch strings.Join(args, " ") {
+			case "where --json":
+				return []byte(`{}`), nil
+			case "config get dolt.auto-push --json":
+				if fail {
+					return nil, errors.New("bd broke")
+				}
+				return []byte(`{"value":"` + push + `"}`), nil
+			case "config get dolt.local-only --json":
+				return []byte(`{"value":"` + local + `"}`), nil
+			}
+			return nil, fmt.Errorf("unexpected bd %v", args)
+		}
+	}
+	cases := []struct {
+		push, local string
+		off         bool
+	}{
+		{"", "", false}, {"true", "", false}, {"false", "", true}, {"OFF", "", true},
+		{"0", "", true}, {"", "true", true}, {"", "yes", true}, {"true", "no", false},
+	}
+	for _, c := range cases {
+		ledger, off, err := AutoPush(context.Background(), "/", cfg(c.push, c.local, false))
+		if err != nil || !ledger || off != c.off {
+			t.Errorf("auto-push %q local-only %q: ledger %v off %v err %v; want off %v", c.push, c.local, ledger, off, err, c.off)
+		}
+	}
+	if _, _, err := AutoPush(context.Background(), "/", cfg("", "", true)); err == nil {
+		t.Error("config get failing: want an error")
+	}
+	bad := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if args[0] == "where" {
+			return []byte(`{}`), nil
+		}
+		return []byte("not json"), nil
+	}
+	if _, _, err := AutoPush(context.Background(), "/", bad); err == nil {
+		t.Error("malformed config output: want an error")
+	}
+	// A directory that does not exist holds no ledger (bd init may be about
+	// to create it), whatever bd would say.
+	if ledger, _, err := AutoPush(context.Background(), filepath.Join(t.TempDir(), "absent"), cfg("", "", true)); ledger || err != nil {
+		t.Errorf("missing directory: ledger %v err %v", ledger, err)
+	}
+	// bd may type a value as a JSON boolean.
+	typed := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "where":
+			return []byte(`{}`), nil
+		}
+		if args[2] == "dolt.auto-push" {
+			return []byte(`{"value":false}`), nil
+		}
+		return []byte(`{"value":null}`), nil
+	}
+	if _, off, err := AutoPush(context.Background(), "/", typed); err != nil || !off {
+		t.Errorf("boolean auto-push false: off %v err %v", off, err)
+	}
+	none := func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return []byte(`{"error":"no_beads_directory"}`), errors.New("exit status 1")
+	}
+	if ledger, _, err := AutoPush(context.Background(), "/", none); ledger || err != nil {
+		t.Errorf("no ledger: ledger %v err %v", ledger, err)
+	}
+	// Any other failure (bd missing, a lock, an old bd) is not "no ledger".
+	broken := func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		return nil, errors.New("bd: not found")
+	}
+	if _, _, err := AutoPush(context.Background(), "/", broken); err == nil {
+		t.Error("bd where failing for another reason: want an error")
+	}
+}
+
+// TestCommitsIgnoresTextconv: a textconv driver could rewrite what the
+// diff shows; the scan reads the real text.
+func TestCommitsIgnoresTextconv(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	base := gitIn(t, root, "rev-parse", "HEAD")
+	gitIn(t, root, "config", "diff.hide.textconv", "true")
+	write(t, filepath.Join(root, ".gitattributes"), "*.txt diff=hide\n")
+	write(t, filepath.Join(root, "x.txt"), "acme\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "hidden")
+	short := gitIn(t, root, "rev-parse", "--short=12", "HEAD")
+	got, err := Commits(context.Background(), root, []string{base + "..HEAD"}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got, short+" x.txt:1: matches denylist line 3")
+}
+
+func TestSafeErr(t *testing.T) {
+	d := denylist(t, testList)
+	if got := d.SafeErr(errors.New("bd history proj-12: not found")).Error(); strings.Contains(got, "proj-") {
+		t.Fatalf("SafeErr kept the matching text: %q", got)
+	}
+	if got := d.SafeErr(errors.New("bd: locked")).Error(); got != "bd: locked" {
+		t.Fatalf("SafeErr changed a clean error: %q", got)
+	}
+}
+
+// TestRunBdDoesNotWaitForOrphans: a bd that leaves a child holding its
+// output must not hold the hook past its deadline.
+func TestRunBdDoesNotWaitForOrphans(t *testing.T) {
+	bin := t.TempDir()
+	stub := "#!/bin/sh\nsleep 30 &\necho '{}'\n"
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	start := time.Now()
+	out, err := RunBd(context.Background(), t.TempDir(), "where", "--json")
+	if err != nil || strings.TrimSpace(string(out)) != "{}" {
+		t.Fatalf("RunBd: %q, %v", out, err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("RunBd waited %v for an orphaned child", d)
+	}
+}
+
+// TestReadingFailsClosed: bd behind a wrapper's flag value, a word the
+// guard cannot read, a bops write and a ledger named by an unhandled flag
+// all count, so none of them runs unchecked.
+func TestReadingFailsClosed(t *testing.T) {
+	for _, c := range []string{
+		`ls | xargs -I {} bd update {} --notes x`,
+		`sudo -u me bd create t`,
+		`env -u X bd create t`,
+		`timeout -s KILL 60 bd create t`,
+		`find . -name x -exec bd create t \;`,
+		`BD=bd; $BD create`,
+		`"$(command -v bd)" create t`,
+	} {
+		if !MentionsBd(c) {
+			t.Errorf("MentionsBd(%q) = false, want true", c)
+		}
+	}
+	for _, c := range []string{`git status`, `cat bd.go`, `git commit -m "fix bd"`} {
+		if MentionsBd(c) {
+			t.Errorf("MentionsBd(%q) = true, want false", c)
+		}
+	}
+
+	for _, c := range []string{
+		`bd $'sync'`,
+		`S=sync; bd $S`,
+		`bd "$(echo sync)"`,
+		"bd `echo sync`",
+		`bd $(echo dolt) push`,
+		`bd dolt "$P"`,
+		`bd backup --json $X`,
+		`bops claim dn-1`,
+		`bops land dn-1`,
+		`bops renew dn-1`,
+		`bops note dn-1 'where I am'`,
+		`bops "$C" dn-1`,
+		`$B claim dn-1`,
+		`$B sync`,
+		`bd sql "$Q"`,
+		`bd sql < push.sql`,
+		`dolt sql -q "$Q"`,
+	} {
+		if !PublishesLedger(c) {
+			t.Errorf("PublishesLedger(%q) = false, want true", c)
+		}
+	}
+	for _, c := range []string{
+		`bops status`,
+		`bops next --json`,
+		`bd ready`,
+		`bd create t --body-file f`,
+		`bd update dn-1 --notes "$(cat f)"`,
+		`bd comments add dn-1 "$MSG"`,
+		`bd sql "select 1"`,
+		`$PYTHON script.py`,
+		`bd $'ready'`,
+	} {
+		if PublishesLedger(c) {
+			t.Errorf("PublishesLedger(%q) = true, want false", c)
+		}
+	}
+
+	refused := []string{
+		`bd --global create t`,
+		`bd --database other update dn-1`,
+		`bd --database=other update dn-1`,
+		`export BEADS_DIR=/x; bd create t`,
+		`declare -x BEADS_DIR=/x && bd create t`,
+		`env -C /o bd create t`,
+		`sudo -D /o bd create t`,
+		`find . -execdir bd create t \;`,
+	}
+	for _, c := range refused {
+		if dirs, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %v, want refused", c, dirs)
+		}
+	}
+	for c, want := range map[string][]string{
+		`bd -C/x create t`:                  {"/cwd", "/x"},
+		`bd -C=/x create t`:                 {"/cwd", "/x"},
+		`cd -P /x && bd create t`:           {"/cwd", "/x"},
+		`cd -- /x && bd create t`:           {"/cwd", "/x"},
+		`ls | xargs -I {} bd close {}`:      {"/cwd"},
+		`timeout -s KILL 60 bd -C /y ready`: {"/cwd", "/y"},
+	} {
+		got, ok := LedgerDirs(c, "/cwd")
+		if !ok || !reflect.DeepEqual(got, want) {
+			t.Errorf("LedgerDirs(%q) = %v, %v; want %v", c, got, ok, want)
+		}
+	}
+}
+
+// TestPublishTargetTakesBopsWrites: a bops write publishes, so it has an
+// accepted shape, with plain or simply quoted arguments.
+func TestPublishTargetTakesBopsWrites(t *testing.T) {
+	for c, want := range map[string]string{
+		`bops claim dn-1`:                    "/cwd",
+		`bops renew dn-18g.14`:               "/cwd",
+		`bops note dn-1 'where I am'`:        "/cwd",
+		`bops land dn-1 --json`:              "/cwd",
+		`cd /x && bops claim dn-1`:           "/x",
+		`bops -C /y release dn-1 "done now"`: "/y",
+	} {
+		got, ok := PublishTarget(c, "/cwd")
+		if !ok || got != want {
+			t.Errorf("PublishTarget(%q) = %q, %v; want %q", c, got, ok, want)
+		}
+	}
+	for _, c := range []string{
+		`bops note dn-1 "$(cat f)"`,
+		`bops claim dn-1 --directory=/z`,
+		`bops claim dn-1 --db /z`,
+		`bd sync --global`,
+		`bops claim dn-1; bd create x`,
+	} {
+		if got, ok := PublishTarget(c, "/cwd"); ok {
+			t.Errorf("PublishTarget(%q) = %q, want refused", c, got)
+		}
+	}
+}
+
+// TestBeadsRefusesHistoryWithoutIssue: a history record bd renamed would
+// otherwise scan nothing and pass.
+func TestBeadsRefusesHistoryWithoutIssue(t *testing.T) {
+	d := denylist(t, "acme\n")
+	bd := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if args[0] == "export" {
+			return []byte(`{"_type":"issue","id":"dn-1","notes":"fine"}` + "\n"), nil
+		}
+		return []byte(`[{"CommitHash":"abc123","Committer":"x","Snapshot":{"notes":"filed for Acme"}}]`), nil
+	}
+	if _, err := Beads(context.Background(), t.TempDir(), d, bd); err == nil {
+		t.Fatal("a history version without its issue was taken as clean")
+	}
+}
+
+// TestAssignedSubstitutionIsNotACommand: VAR=$(...) runs what is inside,
+// not an unknown command, so it is not taken for bd.
+func TestAssignedSubstitutionIsNotACommand(t *testing.T) {
+	for c, want := range map[string]bool{
+		`x=$(git rev-parse HEAD)`:       false,
+		"V=`git log -1`":                false,
+		`x=$(git rev-parse HEAD) && ls`: false,
+		`X=$(bd ready)`:                 true,
+		`x=$(date) bd create t`:         true,
+	} {
+		if got := MentionsBd(c); got != want {
+			t.Errorf("MentionsBd(%q) = %v, want %v", c, got, want)
+		}
+	}
+}
+
+// TestAutoPushWithoutBd: where bd is not installed there is no ledger it
+// could write.
+func TestAutoPushWithoutBd(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	ledger, _, err := AutoPush(context.Background(), t.TempDir(), RunBd)
+	if err != nil || ledger {
+		t.Fatalf("AutoPush without bd = ledger %v, err %v; want no ledger, no error", ledger, err)
+	}
+}
+
+// TestCommitsRootWithShowRootOff: log.showRoot=false hides a root commit's
+// diff from git show; the scan must not depend on it.
+func TestCommitsRootWithShowRootOff(t *testing.T) {
+	isolate(t)
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	gitIn(t, root, "init", "-q")
+	gitIn(t, root, "config", "log.showRoot", "false")
+	write(t, filepath.Join(root, "a.md"), "filed for acme\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "init")
+	got, err := Commits(context.Background(), root, []string{"HEAD"}, denylist(t, testList))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(strs(got), "\n"), "a.md:1") {
+		t.Fatalf("root commit's added line not scanned: %v", strs(got))
+	}
+}
+
+// TestCommitsIgnoresReplaceRefs: a push sends the real objects, whatever a
+// local git replace ref shows.
+func TestCommitsIgnoresReplaceRefs(t *testing.T) {
+	root := newRepo(t)
+	write(t, filepath.Join(root, "b.md"), "filed for acme\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "leak")
+	leak := gitIn(t, root, "rev-parse", "HEAD")
+	write(t, filepath.Join(root, "b.md"), "fine\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "--amend", "-m", "leak")
+	clean := gitIn(t, root, "rev-parse", "HEAD")
+	gitIn(t, root, "replace", leak, clean)
+	got, err := Commits(context.Background(), root, []string{leak}, denylist(t, testList))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(strs(got), "\n"), "b.md:1") {
+		t.Fatalf("replace ref hid the pushed leak: %v", strs(got))
+	}
+}
+
+// TestPrePushScanRefsAndTags: a push publishes its ref names and annotated
+// tags too, and a ref at a blob or tree is not something the lint reads.
+func TestPrePushScanRefsAndTags(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	head := gitIn(t, root, "rev-parse", "HEAD")
+	zero := strings.Repeat("0", 40)
+	ctx := context.Background()
+
+	got, err := PrePushScan(ctx, root, []byte(fmt.Sprintf("refs/heads/acme-fix %s refs/heads/acme-fix %s\n", head, zero)), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := strings.Join(strs(got), "\n")
+	if !strings.Contains(s, "pre-push line 1") || strings.Contains(strings.ToLower(s), "acme") {
+		t.Fatalf("ref name: want a finding naming the line, never the name: %q", s)
+	}
+
+	gitIn(t, root, "tag", "-a", "v1", "-m", "release for acme")
+	tag := gitIn(t, root, "rev-parse", "v1")
+	got, err = PrePushScan(ctx, root, []byte(fmt.Sprintf("refs/tags/v1 %s refs/tags/v1 %s\n", tag, zero)), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) == 0 {
+		t.Fatal("annotated tag message not scanned")
+	}
+
+	write(t, filepath.Join(root, "blob.txt"), "fine\n")
+	blob := gitIn(t, root, "hash-object", "-w", "blob.txt")
+	if _, err := PrePushScan(ctx, root, []byte(fmt.Sprintf("refs/tags/b %s refs/tags/b %s\n", blob, zero)), d); err == nil {
+		t.Fatal("a ref at a blob was passed unread")
+	}
+
+	got, err = PrePushScan(ctx, root, []byte(fmt.Sprintf("refs/heads/main %s refs/heads/main %s\n", head, zero)), d)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("clean push: %v, %v", strs(got), err)
+	}
+}
+
+// TestScanAndSafeErrPerLine: an anchored pattern matches a CRLF line, and a
+// line inside a longer error.
+func TestScanAndSafeErrPerLine(t *testing.T) {
+	d := denylist(t, "^acme$\n")
+	if got := d.Scan("x", "fine\r\nacme\r\n"); len(got) != 1 {
+		t.Fatalf("CRLF line not matched: %v", strs(got))
+	}
+	if err := d.SafeErr(errors.New("bd where: exit status 1:\nacme")); strings.Contains(err.Error(), "acme") {
+		t.Fatalf("SafeErr printed the text: %v", err)
+	}
+}
+
+// TestFilesReportsUnreadablePaths: only a file deleted from the work tree is
+// skipped; a path that cannot be read is an error, not a clean pass.
+func TestFilesReportsUnreadablePaths(t *testing.T) {
+	root := newRepo(t)
+	dir := filepath.Join(root, "sub")
+	write(t, filepath.Join(dir, "a.md"), "filed for acme\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "sub")
+	if err := os.Chmod(dir, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	got, err := Files(context.Background(), root, denylist(t, testList))
+	if err == nil {
+		t.Fatalf("unreadable tracked file passed as clean: %v", strs(got))
+	}
+}
+
+// A tracked file whose parent directory became a file is gone from the work
+// tree, as a deleted file is: Lstat says ENOTDIR, not ErrNotExist.
+func TestFilesSkipsPathUnderReplacedDir(t *testing.T) {
+	root := newRepo(t)
+	write(t, filepath.Join(root, "sub", "a.md"), "fine\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "sub")
+	if err := os.RemoveAll(filepath.Join(root, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(root, "sub"), "x\n")
+	if _, err := Files(context.Background(), root, denylist(t, testList)); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -1,0 +1,149 @@
+// Package leak finds text that must not be published: words, names or IDs
+// listed in a private denylist kept outside the repository. It scans tracked
+// files, the commits a push would publish, and a beads ledger, every past
+// version included, because a Dolt push publishes history, not just the
+// latest text.
+//
+// A finding names where the text is (file and line, commit, or bead and
+// field) and the denylist line that matched. It never prints the pattern or
+// the matched text, so a report is safe to show in a public CI log.
+package leak
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+// PathEnv names the environment variable that overrides the denylist path.
+const PathEnv = "DONENESS_DENYLIST"
+
+// ErrNoDenylist reports that the denylist file does not exist. Callers warn
+// once and pass: without a denylist there is nothing to look for.
+var ErrNoDenylist = errors.New("no denylist")
+
+// Denylist is a compiled list of case-insensitive patterns, one per line of
+// the file it came from.
+type Denylist struct {
+	patterns []pattern
+}
+
+type pattern struct {
+	re   *regexp.Regexp
+	line int // line number in the denylist file
+}
+
+// DefaultPath is the denylist location: $DONENESS_DENYLIST, else
+// $XDG_CONFIG_HOME/doneness/denylist, else ~/.config/doneness/denylist.
+func DefaultPath() (string, error) {
+	if p := os.Getenv(PathEnv); p != "" {
+		return p, nil
+	}
+	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" {
+		return filepath.Join(x, "doneness", "denylist"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("finding the denylist: %w", err)
+	}
+	return filepath.Join(home, ".config", "doneness", "denylist"), nil
+}
+
+// Load reads the denylist at path. Blank lines and lines starting with '#'
+// are ignored; every other line is a regular expression (Go RE2 syntax,
+// matched case-insensitively). A missing file is ErrNoDenylist. An invalid
+// line is reported by number only, so the error does not print the pattern.
+func Load(path string) (*Denylist, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w at %s", ErrNoDenylist, path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	d := &Denylist{}
+	sc := bufio.NewScanner(f)
+	for n := 1; sc.Scan(); n++ {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		re, err := regexp.Compile("(?i)" + line)
+		if err != nil {
+			return nil, fmt.Errorf("denylist %s line %d is not a valid regular expression", path, n)
+		}
+		d.patterns = append(d.patterns, pattern{re: re, line: n})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("reading denylist %s: %w", path, err)
+	}
+	return d, nil
+}
+
+// Len is the number of patterns.
+func (d *Denylist) Len() int { return len(d.patterns) }
+
+// Finding is one line of text that matches the denylist.
+type Finding struct {
+	Where   string // the file, commit or bead field
+	Line    int    // 1-based line within Where; 0 when not meaningful
+	Pattern int    // the matching denylist line
+}
+
+func (f Finding) String() string {
+	if f.Line > 0 {
+		return fmt.Sprintf("%s:%d: matches denylist line %d", f.Where, f.Line, f.Pattern)
+	}
+	return fmt.Sprintf("%s: matches denylist line %d", f.Where, f.Pattern)
+}
+
+// Scan reports each line of text that matches a pattern, once per line
+// (the first matching pattern wins). where labels the findings; a label
+// that itself matches is withheld.
+func (d *Denylist) Scan(where, text string) []Finding {
+	where = d.name(where)
+	var out []Finding
+	for i, line := range strings.Split(text, "\n") {
+		if p, ok := d.match(strings.TrimSuffix(line, "\r")); ok {
+			out = append(out, Finding{Where: where, Line: i + 1, Pattern: p})
+		}
+	}
+	return out
+}
+
+// name returns s, or a stand-in when s itself matches, so a label built
+// from a path, key or ID never prints forbidden text.
+func (d *Denylist) name(s string) string {
+	if _, ok := d.match(s); ok {
+		return "(name withheld)"
+	}
+	return s
+}
+
+// SafeErr returns err, or a stand-in when its text matches, since an error
+// from bd or git can quote an ID, a path or bead text.
+func (d *Denylist) SafeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if fs := d.Scan("", err.Error()); len(fs) > 0 {
+		return fmt.Errorf("an error whose text matches denylist line %d (withheld)", fs[0].Pattern)
+	}
+	return err
+}
+
+// match returns the denylist line of the first pattern matching s.
+func (d *Denylist) match(s string) (int, bool) {
+	for _, p := range d.patterns {
+		if p.re.MatchString(s) {
+			return p.line, true
+		}
+	}
+	return 0, false
+}
