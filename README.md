@@ -153,6 +153,15 @@ denylist, or one with no patterns, every mode warns once and passes.
 | `install [--apply \| --check] [--bin <dir>]` | sets up the publish-time ledger guard for the ledger in the current directory (see "At publish time" below) |
 | `hook` | Claude Code PreToolUse hook for Bash, an early warning and not a guarantee: blocks any `bd`, `bops` or `dolt` command it sees while bd auto-push is on, and lets a ledger publish it sees run only on its own and only after a clean `beads` scan |
 
+A `beads` scan, and so the hook and the publish-time guard, refuses with an
+error rather than a clean result when it may have seen less than the ledger
+holds: when `bd export` writes fewer distinct issues than `bd count` reports,
+when it leaves out an issue `bd list` shows (as `export.exclude_owners` in
+`.beads/config.yaml` makes it do), or when an issue has no committed version, as a new issue does under
+`dolt.auto-commit` `batch` or `off` until the next commit. A commit is
+permanent, so remove any denylisted text from the uncommitted issues first,
+then commit (`bd vc commit`) and scan again.
+
 A finding names the place (`file:line`, a short commit and file, or a bead
 and field) and the denylist line that matched. It never prints the pattern or
 the matched text, so a report is safe in a public CI log. A path, key or ID
@@ -234,7 +243,25 @@ when the denylist is missing, empty or unreadable; it reads the denylist from
 the pushing process's environment (`DONENESS_DENYLIST`, `XDG_CONFIG_HOME`,
 `HOME`), and `install --check` reports one it cannot find. It refuses too when
 the scan takes over ten minutes (the ledger stays locked while it runs), and
-when `.beads` holds a symlink, which it does not follow. Fetches and pulls are untouched: the rule
+when `.beads` holds a symlink, which it does not follow.
+
+It also refuses when the push could carry what the scan did not read. bd
+reads one Dolt database, the one `.beads/metadata.json` names, and one
+branch, the one checked out. So the guard refuses a push from any other
+database, and a push when the database has another branch or a tag. A
+merged branch still counts, and bd cannot delete one: delete it with the
+`dolt` CLI (`dolt branch -d <name>`, or `-D` for an unmerged branch, run
+in `.beads/embeddeddolt/<db>`). It refuses a ledger with a
+`.beads/redirect`, one whose `metadata.json` sets `dolt_data_dir`, and
+any whose `bd where` names another database directory than the one
+pushing, since bd then reads a different database. It
+reads tags with the `dolt` CLI too, and checks them only where `dolt` is on
+`PATH`. It verifies only an embedded-mode ledger (`dolt_mode` `embedded` or
+unset in `metadata.json`), and refuses a push from any other. Like every
+`beads` scan, it also refuses when the scan may have seen less than the
+ledger holds (see the `beads` mode above).
+
+Fetches and pulls are untouched: the rule
 rewrites pushes only. The code remote is unaffected as long as it uses a
 different URL spelling; GitHub's usual `git@github.com:you/repo.git` (scp
 form) differs from Dolt's `ssh://` form. A code push to the `ssh://` form is
@@ -340,8 +367,9 @@ the guard was in place is already public. What the checks do not see:
   prefix, so the rule also catches pushes to a URL that starts with the
   ledger's (`…/repo.git-old`), and the helper refuses those. It
   guards against mistakes, not against someone removing the rule. It scans
-  the ledger as it is on disk, which holds at least everything the push
-  sends, so an uncommitted leak blocks a push as well.
+  the checked-out branch as it is on disk, so an uncommitted leak blocks a
+  push as well. Where `dolt` is not on `PATH` it cannot see Dolt tags, and a
+  tag pointing at commits outside that branch is published unscanned.
 - bd's auto-backup (`backup.enabled`) can also copy the ledger to a remote
   destination; the hook does not check it, so keep it off or local.
 - bops's claim lock pushes its own git refs with `--no-verify`, so the

@@ -287,8 +287,12 @@ func cleanBd(_ context.Context, _ string, args ...string) ([]byte, error) {
 	switch strings.Join(args, " ") {
 	case "export --all":
 		return []byte(`{"_type":"issue","id":"dn-1","notes":"fine"}` + "\n"), nil
+	case "count --json":
+		return []byte(`{"count":1}`), nil
+	case "list --all --include-infra --include-gates --include-templates --limit 0 --brief --json":
+		return []byte(`[{"id":"dn-1"}]`), nil
 	case "history dn-1 --json":
-		return []byte(`[]`), nil
+		return []byte(`[{"CommitHash":"abc123","Committer":"x","Issue":{"id":"dn-1","notes":"fine"}}]`), nil
 	case "where --json":
 		return []byte(`{"path":"/x/.beads"}`), nil
 	case "config get dolt.auto-push --json":
@@ -356,7 +360,9 @@ case "$*" in
   "config get dolt.auto-push --json") echo '{"value":"false"}' ;;
   "config get dolt.local-only --json") echo '{"value":""}' ;;
   "export --all") printf '%s\n' '{"_type":"issue","id":"dn-1","notes":"ok\nfor Acme"}' ;;
-  "history dn-1 --json") echo '[]' ;;
+  "count --json") echo '{"count":1}' ;;
+  "list --all --include-infra --include-gates --include-templates --limit 0 --brief --json") echo '[{"id":"dn-1"}]' ;;
+  "history dn-1 --json") echo '[{"CommitHash":"abc123","Issue":{"id":"dn-1"}}]' ;;
   *) echo "unexpected bd $*" >&2; exit 1 ;;
 esac
 `

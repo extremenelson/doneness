@@ -28,9 +28,17 @@ func RunBd(ctx context.Context, dir string, args ...string) ([]byte, error) {
 // leak on the same field and line of several versions is reported once, at
 // the newest version that holds it.
 //
+// A scan that may have seen less than the ledger holds is an error, not a
+// clean result: an export with fewer issues than `bd count` reports, an
+// issue `bd list` shows that the export left out (as export.exclude_owners
+// makes it do), a list shorter than the count, or an issue whose history
+// has no version (a ledger with uncommitted issues, or a bd whose output
+// changed).
+//
 // Not covered: past versions of deleted issues, the history of comments,
-// memories, labels and dependencies, bd's other tables and Dolt's commit
-// messages. The README lists these limits.
+// memories, labels and dependencies, bd's other tables, Dolt branches other
+// than the checked-out one, Dolt tags and Dolt's commit messages. The README
+// lists these limits.
 func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding, error) {
 	out, err := bd(ctx, dir, "export", "--all")
 	if err != nil {
@@ -49,6 +57,8 @@ func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding
 	}
 
 	var issues []string
+	isIssue := map[string]bool{}
+	exported := map[string]bool{}
 	for _, line := range bytes.Split(out, []byte("\n")) {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
@@ -60,12 +70,56 @@ func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding
 		id, _ := rec["id"].(string)
 		if id == "" {
 			id = "(record without id)"
+		} else {
+			exported[id] = true
 		}
-		if t, _ := rec["_type"].(string); t == "issue" || t == "" {
+		// Distinct IDs only: a repeated record must not make up for a
+		// missing one in the count check below.
+		if t, _ := rec["_type"].(string); (t == "issue" || t == "") && !isIssue[id] {
+			isIssue[id] = true
 			issues = append(issues, id)
 		}
 		fs := walk(id, rec, d)
 		add(fs, func(f Finding) string { return id + "|" + f.String() })
+	}
+
+	cout, err := bd(ctx, dir, "count", "--json")
+	if err != nil {
+		return nil, d.SafeErr(err)
+	}
+	var count struct{ Count *int }
+	if err := json.Unmarshal(cout, &count); err != nil || count.Count == nil {
+		return nil, d.SafeErr(fmt.Errorf("reading bd count: no count in its output"))
+	}
+	if len(issues) < *count.Count {
+		return nil, fmt.Errorf("bd export wrote %d issue(s) but bd count reports %d, so the scan would miss some", len(issues), *count.Count)
+	}
+	// The export also writes infra, template and gate records, which the
+	// count leaves out, so they could make up for issues the export dropped
+	// (export.exclude_owners drops some by design). Every issue bd lists,
+	// templates included, must be one the export wrote. Wisps are not listed:
+	// they are never committed, so a push cannot carry them.
+	lout, err := bd(ctx, dir, "list", "--all", "--include-infra", "--include-gates", "--include-templates", "--limit", "0", "--brief", "--json")
+	if err != nil {
+		return nil, d.SafeErr(err)
+	}
+	var listed []struct {
+		ID *string `json:"id"`
+	}
+	if err := json.Unmarshal(lout, &listed); err != nil {
+		return nil, fmt.Errorf("reading bd list: no issue list in its output")
+	}
+	if len(listed) < *count.Count {
+		return nil, fmt.Errorf("bd list shows %d issue(s) but bd count reports %d, so the scan cannot tell what the export left out", len(listed), *count.Count)
+	}
+	missing := 0
+	for _, l := range listed {
+		if l.ID == nil || !exported[*l.ID] {
+			missing++
+		}
+	}
+	if missing > 0 {
+		return nil, fmt.Errorf("bd export left out %d of the %d issue(s) bd list shows (is export.exclude_owners set?), so the scan would miss them", missing, len(listed))
 	}
 
 	for _, id := range issues {
@@ -80,6 +134,11 @@ func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding
 		}
 		if err := json.Unmarshal(hout, &versions); err != nil {
 			return nil, d.SafeErr(fmt.Errorf("reading bd history %s: %w", id, err))
+		}
+		if len(versions) == 0 {
+			// A commit is permanent, so the advice puts removing leaks first.
+			return nil, d.SafeErr(fmt.Errorf("bd history %s has no committed version, so its history cannot be scanned; "+
+				"remove any denylisted text from the uncommitted issues, then commit (bd vc commit) and try again", d.name(id)))
 		}
 		for _, v := range versions {
 			if v.Issue == nil {
