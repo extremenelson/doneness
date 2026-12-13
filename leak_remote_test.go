@@ -1,0 +1,207 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/extremenelson/doneness/internal/leak"
+)
+
+// installEnv isolates the global git config and PATH for leakInstall.
+func installEnv(t *testing.T) (bin string) {
+	t.Helper()
+	tmp := t.TempDir()
+	bin = filepath.Join(tmp, "bin")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(tmp, "gitconfig"))
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not on PATH")
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+filepath.Dir(git))
+	list := filepath.Join(tmp, "denylist")
+	if err := os.WriteFile(list, []byte("zebrafish-[0-9]+\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(leak.PathEnv, list)
+	t.Chdir(tmp)
+	return bin
+}
+
+func remotesBd(json string) func(context.Context, string, ...string) ([]byte, error) {
+	return func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		return []byte(json), nil
+	}
+}
+
+func runInstall(t *testing.T, bd func(context.Context, string, ...string) ([]byte, error), args ...string) (string, error) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	err := leakInstall(args, "", &out, &errb, bd)
+	return out.String() + errb.String(), err
+}
+
+func TestLeakInstall(t *testing.T) {
+	bin := installEnv(t)
+	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
+
+	out, err := runInstall(t, bd, "--bin", bin)
+	if code(err) != 1 || !strings.Contains(out, "TO ADD") || !strings.Contains(out, "TO LINK") {
+		t.Fatalf("dry run = %v:\n%s", err, out)
+	}
+	if _, err := os.Lstat(filepath.Join(bin, helperName)); err == nil {
+		t.Fatal("the dry run wrote the link")
+	}
+
+	out, err = runInstall(t, bd, "--apply", "--bin", bin)
+	if err != nil || !strings.Contains(out, "ADDED") || !strings.Contains(out, "LINKED") {
+		t.Fatalf("apply = %v:\n%s", err, out)
+	}
+	rule, _ := exec.Command("git", "config", "--global", "--get", "url.doneness::ssh://git@example.com/o/r.git.pushinsteadof").Output()
+	if strings.TrimSpace(string(rule)) != "ssh://git@example.com/o/r.git" {
+		t.Errorf("rule = %q", rule)
+	}
+
+	// Idempotent, and --check agrees.
+	if out, err := runInstall(t, bd, "--apply", "--bin", bin); err != nil || strings.Contains(out, "ADDED") {
+		t.Errorf("second apply = %v:\n%s", err, out)
+	}
+	if out, err := runInstall(t, bd, "--check", "--bin", bin); err != nil {
+		t.Errorf("check = %v:\n%s", err, out)
+	}
+	rules, _ := exec.Command("git", "config", "--global", "--get-all", "url.doneness::ssh://git@example.com/o/r.git.pushinsteadof").Output()
+	if n := strings.Count(string(rules), "\n"); n != 1 {
+		t.Errorf("%d rules after two applies, want 1", n)
+	}
+}
+
+func TestLeakInstallRefusals(t *testing.T) {
+	bin := installEnv(t)
+
+	out, err := runInstall(t, remotesBd(`[{"name":"hub","url":"https://doltremoteapi.dolthub.com/o/r"}]`), "--apply", "--bin", bin)
+	if code(err) != 1 || !strings.Contains(out, "UNGUARDED hub") {
+		t.Errorf("a DoltHub remote = %v:\n%s", err, out)
+	}
+	out, err = runInstall(t, remotesBd(`[{"name":"web","url":"git+https://example.com/o/r.git"}]`), "--apply", "--bin", bin)
+	if code(err) != 1 || !strings.Contains(out, "UNGUARDED web") {
+		t.Errorf("a git+https remote = %v:\n%s", err, out)
+	}
+
+	if err := exec.Command("git", "config", "--global", "url.mirror::ssh://h/r.git.pushInsteadOf", "ssh://h/r.git").Run(); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runInstall(t, remotesBd(`[{"name":"origin","url":"git+ssh://h/r.git"}]`), "--apply", "--bin", bin)
+	if code(err) != 1 || !strings.Contains(out, "CONFLICT") {
+		t.Errorf("a conflicting rule = %v:\n%s", err, out)
+	}
+
+	out, err = runInstall(t, remotesBd(`[]`), "--apply", "--bin", bin)
+	if code(err) != 2 || !strings.Contains(out, "no Dolt remote") {
+		t.Errorf("no remotes = %v:\n%s", err, out)
+	}
+
+	// The applies above linked the helper; put a plain file in its place.
+	if err := os.Remove(filepath.Join(bin, helperName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, helperName), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runInstall(t, remotesBd(`[{"name":"o","url":"git+ssh://h2/r.git"}]`), "--apply", "--bin", bin)
+	if code(err) != 2 || !strings.Contains(out, "not a symlink") {
+		t.Errorf("a file in the link's place = %v:\n%s", err, out)
+	}
+}
+
+func TestRemoteHelperRefusesWithoutLedger(t *testing.T) {
+	var out, errb bytes.Buffer
+	t.Setenv("GIT_DIR", t.TempDir())
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.WriteString("capabilities\nconnect git-receive-pack\n")
+	_ = w.Close()
+	err = remoteHelper([]string{"origin", "file:///nowhere.git"}, "", r, &out, &errb, nil)
+	if code(err) != 2 || !strings.Contains(errb.String(), "not a Dolt git-remote cache") {
+		t.Errorf("remoteHelper = %v: %s", err, errb.String())
+	}
+	if strings.Contains(out.String(), "\n\n\n") {
+		t.Error("the helper told git it had connected")
+	}
+}
+
+func code(err error) int {
+	if ec, ok := err.(exitCode); ok {
+		return int(ec)
+	}
+	if err == nil {
+		return 0
+	}
+	return -1
+}
+
+func TestLeakInstallReportsWhatIsMissing(t *testing.T) {
+	bin := installEnv(t)
+	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
+	if _, err := runInstall(t, bd, "--apply", "--bin", bin); err != nil {
+		t.Fatal(err)
+	}
+
+	// The link's directory is not on PATH.
+	git, _ := exec.LookPath("git")
+	t.Setenv("PATH", filepath.Dir(git))
+	if out, err := runInstall(t, bd, "--check", "--bin", bin); code(err) != 1 || !strings.Contains(out, "NOT FOUND") {
+		t.Errorf("check off PATH = %v:\n%s", err, out)
+	}
+
+	// Another git-remote-doneness comes first on PATH.
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, helperName), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", other+string(os.PathListSeparator)+bin+string(os.PathListSeparator)+filepath.Dir(git))
+	if out, err := runInstall(t, bd, "--check", "--bin", bin); code(err) != 1 || !strings.Contains(out, "SHADOWED") {
+		t.Errorf("check shadowed = %v:\n%s", err, out)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+filepath.Dir(git))
+
+	// The link points at another binary: reported, not replaced.
+	link := filepath.Join(bin, helperName)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(other, helperName), link); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runInstall(t, bd, "--apply", "--bin", bin); code(err) != 1 || !strings.Contains(out, "CONFLICT") {
+		t.Errorf("apply over another link = %v:\n%s", err, out)
+	}
+	if target, _ := os.Readlink(link); target != filepath.Join(other, helperName) {
+		t.Errorf("apply replaced the other link with %s", target)
+	}
+	// A link to a doneness binary that is gone (an upgrade removed it) is
+	// replaced, not reported as a conflict.
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "old", "doneness"), link); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runInstall(t, bd, "--apply", "--bin", bin); err != nil || !strings.Contains(out, "RELINKED") {
+		t.Fatalf("apply over a dangling link = %v:\n%s", err, out)
+	}
+
+	// No denylist: every guarded push would be refused.
+	if err := os.Remove(os.Getenv(leak.PathEnv)); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runInstall(t, bd, "--check", "--bin", bin); code(err) != 1 || !strings.Contains(out, "NO LIST") {
+		t.Errorf("check without a denylist = %v:\n%s", err, out)
+	}
+}

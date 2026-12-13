@@ -11,10 +11,16 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	args := os.Args[1:]
+	if filepath.Base(os.Args[0]) == helperName {
+		// git runs the remote helper as git-remote-doneness <remote> <url>.
+		args = append([]string{"leak", "remote-helper"}, args...)
+	}
+	if err := run(args); err != nil {
 		var ec exitCode
 		if errors.As(err, &ec) {
 			os.Exit(int(ec))

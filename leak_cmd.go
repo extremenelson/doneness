@@ -36,6 +36,13 @@ modes:
                       git's pre-push hook: reads the refs on stdin and scans
                       the ref names, annotated tags and commits the push
                       would publish; refuses a ref at a tree or a blob
+  install [--apply | --check] [--bin <dir>]
+                      guard the ledger's git remotes at publish time: route
+                      every push to them through git-remote-doneness, which
+                      scans the ledger first (see doneness leak install -h)
+  remote-helper <remote> <url>
+                      git-remote-doneness, the remote helper git runs for a
+                      doneness:: URL; not run by hand
   hook                Claude Code PreToolUse hook for Bash, an early warning
                       and not a guarantee (see the README's limits). Blocks
                       any bd, bops or dolt command it sees while bd auto-push
@@ -69,6 +76,12 @@ func leakMain(args []string, stdin io.Reader, stderr io.Writer, bd leak.BdRunner
 		return exitCode(gate.ConfigError.ExitCode())
 	}
 	mode, rest := fl.Arg(0), fl.Args()[1:]
+	switch mode {
+	case "install":
+		return leakInstall(rest, *listPath, os.Stdout, stderr, bd)
+	case "remote-helper":
+		return remoteHelper(rest, *listPath, os.Stdin, os.Stdout, stderr, bd)
+	}
 
 	usageErr := func(msg string) error {
 		_, _ = fmt.Fprintf(stderr, "doneness leak: %s\n", msg)
