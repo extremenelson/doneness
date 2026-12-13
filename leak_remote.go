@@ -1,0 +1,470 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/extremenelson/doneness/internal/leak"
+)
+
+// helperName is the remote helper git runs for a doneness:: URL. It is a
+// symlink to this binary, which dispatches on its name.
+const helperName = "git-remote-" + leak.HelperScheme
+
+// pushCacheTTL is how long a ledger scan result is reused. One `bd dolt push`
+// is several git pushes, and Dolt retries a refused one; the ledger cannot
+// change meanwhile without changing the cache key.
+const pushCacheTTL = 10 * time.Minute
+
+// pushScanBudget is how long one ledger scan may hold up a push. Tests
+// shorten it.
+var pushScanBudget = 10 * time.Minute
+
+// remoteHelper is git-remote-doneness: git runs it, with GIT_DIR set to the
+// pushing repository, for a push to a URL that the pushInsteadOf rule
+// `doneness leak install` writes routes through doneness::. It scans the
+// ledger that owns the push and, only if it is clean, becomes the transport to
+// the real remote's git-receive-pack. Anything else fails the push.
+func remoteHelper(args []string, listPath string, stdin *os.File, stdout, stderr io.Writer, bd leak.BdRunner) error {
+	fail := func(code int, format string, a ...any) error {
+		_, _ = fmt.Fprintf(stderr, "doneness leak: ledger push refused: "+format+"\n", a...)
+		return exitCode(code)
+	}
+	if len(args) != 2 {
+		return fail(2, "git-remote-doneness takes <remote> <url>, as git passes them")
+	}
+	target := args[1]
+	gitDir := os.Getenv("GIT_DIR")
+	if gitDir == "" {
+		return fail(2, "git did not set GIT_DIR, so the pushing ledger is unknown")
+	}
+	sshCommand := leak.SSHCommand(gitDir)
+	for _, k := range leak.LocalRepoEnv {
+		_ = os.Unsetenv(k)
+	}
+	if err := leak.HelperSession(stdin, stdout); err != nil {
+		return fail(2, "%v", err)
+	}
+	argv, err := leak.ReceivePack(target, sshCommand)
+	if err != nil {
+		return fail(2, "%v", err)
+	}
+	root, err := leak.LedgerRoot(gitDir)
+	if err != nil {
+		return fail(2, "%v", err)
+	}
+
+	// The pushing process holds the ledger locked while the scan runs, so the
+	// scan has a budget; running out refuses the push.
+	ctx, stop := signalContext(pushScanBudget)
+	defer stop()
+	switch err := scanForPush(ctx, root, listPath, stderr, bd); {
+	case errors.Is(err, errFound):
+		return exitCode(1)
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return fail(2, "the ledger scan did not finish within %s", pushScanBudget)
+	case err != nil:
+		return fail(2, "%v", err)
+	}
+	stop()
+
+	if err := leak.Connected(stdout); err != nil {
+		return fail(2, "%v", err)
+	}
+	path, err := exec.LookPath(argv[0])
+	if err != nil {
+		return fail(2, "%v", err)
+	}
+	// stdin and stdout are git's connection; from here they carry the
+	// receive-pack protocol, so the transport takes them over whole.
+	return syscall.Exec(path, argv, os.Environ())
+}
+
+var errFound = errors.New("found")
+
+// scanForPush scans a copy of the ledger at root, reusing a recent result for
+// the same ledger state and denylist. It reports findings on stderr and
+// returns errFound for them.
+func scanForPush(ctx context.Context, root, listPath string, stderr io.Writer, bd leak.BdRunner) error {
+	if listPath == "" {
+		p, err := leak.DefaultPath()
+		if err != nil {
+			return err
+		}
+		listPath = p
+	}
+	// The push guard is the one place doneness promises nothing is published
+	// unscanned, so a denylist it cannot use refuses the push, where every
+	// other mode warns and passes. Nothing about it is cached.
+	list, err := os.ReadFile(listPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("there is no denylist at %s, and the push guard does not publish a ledger it cannot scan", listPath)
+	}
+	d, err := leak.Load(listPath)
+	if err != nil {
+		return fmt.Errorf("the denylist at %s could not be loaded, and the push guard does not publish a ledger it cannot scan: %w", listPath, err)
+	}
+	if d.Len() == 0 {
+		return fmt.Errorf("the denylist at %s has no patterns, and the push guard does not publish a ledger it cannot scan", listPath)
+	}
+	// The cache key holds the denylist's bytes, so they must be the bytes the
+	// scan used: read them on both sides of the load, and refuse a change.
+	if again, err := os.ReadFile(listPath); err != nil || !bytes.Equal(again, list) {
+		return errors.New("the denylist changed while it was read; push again")
+	}
+	shown := root
+	if len(d.Scan("", root)) > 0 {
+		shown = "(path withheld)"
+	}
+
+	cacheFile := ""
+	if key, err := leak.LedgerKey(root, list, selfStamp()); err == nil {
+		if dir, err := stateHome(); err == nil {
+			cacheFile = filepath.Join(dir, "leak-push", key)
+		}
+	}
+	if cacheFile != "" {
+		if info, err := os.Stat(cacheFile); err == nil && time.Since(info.ModTime()) < pushCacheTTL {
+			if b, err := os.ReadFile(cacheFile); err == nil {
+				if text, ok := parseCached(b); ok {
+					return reportPush(text, stderr)
+				}
+			}
+		}
+	}
+
+	snap, err := leak.Snapshot(root, os.TempDir())
+	if err != nil {
+		return d.SafeErr(err)
+	}
+	defer func() { _ = os.RemoveAll(snap) }()
+	// The copy is scanned read-only and without auto-push, so the scan can
+	// never publish anything itself.
+	sandboxed := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		return bd(ctx, dir, append([]string{"--sandbox", "--readonly"}, args...)...)
+	}
+	// The scan must read the copy and nothing else, so no BEADS_ setting
+	// from the pushing process may point bd somewhere.
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "BEADS_") {
+			_ = os.Unsetenv(k)
+		}
+	}
+	findings, err := leak.Beads(ctx, snap, d, sandboxed)
+	if err != nil {
+		return fmt.Errorf("scanning the ledger at %s: %w", shown, err)
+	}
+	text := ""
+	if len(findings) > 0 {
+		text = fmt.Sprintf("doneness leak: ledger push refused: %d finding(s) in the ledger at %s. A push publishes the ledger's whole history, so editing or deleting the bead does not clear it; the text must be rewritten out of the history first (see 'Limits' in the doneness README):\n", len(findings), shown)
+		for _, f := range findings {
+			text += "  " + f.String() + "\n"
+		}
+	}
+	if cacheFile != "" {
+		writeCached(cacheFile, text)
+	}
+	return reportPush(text, stderr)
+}
+
+// A cached result is cacheClean, or cacheFindings followed by the report.
+// Anything else, an empty or cut-short file included, is not a result, so a
+// write that failed part way makes the next push scan again.
+const (
+	cacheClean    = "doneness-push-cache v1 clean\n"
+	cacheFindings = "doneness-push-cache v1 findings\n"
+)
+
+func parseCached(b []byte) (text string, ok bool) {
+	s := string(b)
+	if s == cacheClean {
+		return "", true
+	}
+	if rest, found := strings.CutPrefix(s, cacheFindings); found && rest != "" {
+		return rest, true
+	}
+	return "", false
+}
+
+// writeCached stores a result whole or not at all: it is written to a
+// temporary file in the cache directory and renamed into place. A failure
+// leaves no entry, which costs the next push a scan and nothing else.
+func writeCached(file, text string) {
+	dir := filepath.Dir(file)
+	if os.MkdirAll(dir, 0o700) != nil {
+		return
+	}
+	content := cacheClean
+	if text != "" {
+		content = cacheFindings + text
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-")
+	if err != nil {
+		return
+	}
+	_, werr := tmp.WriteString(content)
+	serr := tmp.Sync()
+	if cerr := tmp.Close(); werr != nil || serr != nil || cerr != nil || os.Rename(tmp.Name(), file) != nil {
+		_ = os.Remove(tmp.Name())
+		return
+	}
+	pruneCache(dir)
+}
+
+// pruneCache removes results older than pushCacheTTL, which no push reads
+// again, so the cache holds only the last few ledger states.
+func pruneCache(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) >= pushCacheTTL {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+func reportPush(text string, stderr io.Writer) error {
+	if text == "" {
+		return nil
+	}
+	_, _ = io.WriteString(stderr, text)
+	return errFound
+}
+
+// selfStamp identifies this build of doneness, so a rebuilt scanner does not
+// reuse an older one's results.
+func selfStamp() []byte {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	info, err := os.Stat(exe)
+	if err != nil {
+		return nil
+	}
+	return fmt.Appendf(nil, "%s %d %d", exe, info.Size(), info.ModTime().UnixNano())
+}
+
+const installUsage = `usage: doneness leak install [--apply | --check] [--bin <dir>]
+
+Guards this ledger's git remotes at publish time. For each Dolt remote of the
+ledger in the current directory that is a git remote (git+ssh://, git+file://),
+it adds to the global git config
+
+    url."doneness::<url>".pushInsteadOf = <url>
+
+so every push to it, whoever makes it (bd dolt push, bd sync, bd's
+auto-push, bops, dolt), goes through git-remote-doneness, which scans the
+ledger first. It also links git-remote-doneness to this binary in --bin
+(default: this binary's directory), which must be on PATH: a push that cannot
+find the helper fails.
+
+Without --apply it prints what it would do. --check prints the same report.
+Both exit 1 unless the guard is fully in place: every Dolt remote is a git
+remote with the rule, the helper link points at this binary and is the one
+first on PATH, and the denylist has patterns.
+
+flags:`
+
+type doltRemote struct {
+	Name string `json:"name"`
+	URL  string `json:"url"`
+}
+
+// leakInstall is `doneness leak install`.
+func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd leak.BdRunner) error {
+	fl := newFlags("doneness leak install", installUsage)
+	fl.SetOutput(stderr)
+	apply := fl.Bool("apply", false, "write the git config and the helper link")
+	check := fl.Bool("check", false, "report whether the guard is in place; exit 1 if not")
+	bin := fl.String("bin", "", "directory for the git-remote-doneness link (default: this binary's directory)")
+	if err := fl.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return exitCode(2)
+	}
+	if fl.NArg() != 0 || *apply && *check {
+		fl.Usage()
+		return exitCode(2)
+	}
+	say := func(format string, a ...any) { _, _ = fmt.Fprintf(stdout, format+"\n", a...) }
+	failure := func(format string, a ...any) error {
+		_, _ = fmt.Fprintf(stderr, "doneness leak install: "+format+"\n", a...)
+		return exitCode(2)
+	}
+
+	ctx, stop := signalContext(time.Minute)
+	defer stop()
+	wd, err := os.Getwd()
+	if err != nil {
+		return failure("%v", err)
+	}
+	out, err := bd(ctx, wd, "dolt", "remote", "list", "--json")
+	if err != nil {
+		return failure("listing the ledger's remotes: %v", err)
+	}
+	var remotes []doltRemote
+	if err := json.Unmarshal(out, &remotes); err != nil {
+		return failure("reading the ledger's remotes: %v", err)
+	}
+	if len(remotes) == 0 {
+		return failure("the ledger in %s has no Dolt remote, so there is nothing to guard", wd)
+	}
+
+	rulesOut, _ := exec.CommandContext(ctx, "git", "config", "--global", "--get-regexp", `^url\..*\.pushinsteadof$`).Output()
+	rules := leak.ParsePushRules(string(rulesOut))
+
+	exe, err := os.Executable()
+	if err != nil {
+		return failure("%v", err)
+	}
+	if e, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = e
+	}
+	if *bin == "" {
+		*bin = filepath.Dir(exe)
+	}
+	link := filepath.Join(*bin, helperName)
+
+	missing := 0
+	for _, r := range remotes {
+		u, ok := leak.GitRemoteURL(r.URL)
+		if !ok {
+			say("UNGUARDED %s: %s is not a git remote, which no git setting can guard; push the ledger only to git+ssh:// remotes", r.Name, r.URL)
+			missing++
+			continue
+		}
+		if _, err := leak.ReceivePack(u, ""); err != nil {
+			say("UNGUARDED %s: %v", r.Name, err)
+			missing++
+			continue
+		}
+		want := leak.HelperURL(u)
+		switch got, ok := rules[u]; {
+		case ok && got == want:
+			say("OK        %s: pushes to %s go through doneness", r.Name, u)
+		case ok:
+			say("CONFLICT  %s: the global git config already rewrites pushes to %s (to %s); remove that rule first", r.Name, u, got)
+			missing++
+		case *apply:
+			key := "url." + want + ".pushInsteadOf"
+			if out, err := exec.CommandContext(ctx, "git", "config", "--global", "--add", key, u).CombinedOutput(); err != nil {
+				return failure("git config: %v: %s", err, strings.TrimSpace(string(out)))
+			}
+			say("ADDED     %s: pushes to %s now go through doneness", r.Name, u)
+		default:
+			say("TO ADD    %s: git config --global --add %q %q", r.Name, "url."+want+".pushInsteadOf", u)
+			missing++
+		}
+	}
+
+	switch target, err := os.Readlink(link); {
+	case err == nil && target == exe:
+		say("OK        %s -> %s", link, exe)
+	case err == nil && !staleLink(target):
+		say("CONFLICT  %s points at %s, not %s; remove it, then run install again", link, target, exe)
+		missing++
+	case *apply && err == nil:
+		// A link left by an older or moved doneness binary is replaced.
+		if err := os.Remove(link); err != nil {
+			return failure("%v", err)
+		}
+		if err := os.Symlink(exe, link); err != nil {
+			return failure("%v", err)
+		}
+		say("RELINKED  %s -> %s (was %s)", link, exe, target)
+	case err == nil:
+		say("TO LINK   %s -> %s (now %s)", link, exe, target)
+		missing++
+	case *apply && errors.Is(err, os.ErrNotExist):
+		if err := os.MkdirAll(*bin, 0o755); err != nil {
+			return failure("%v", err)
+		}
+		if err := os.Symlink(exe, link); err != nil {
+			return failure("%v", err)
+		}
+		say("LINKED    %s -> %s", link, exe)
+	case errors.Is(err, os.ErrNotExist):
+		say("TO LINK   %s -> %s", link, exe)
+		missing++
+	default:
+		return failure("%s exists and is not a symlink; move it away first", link)
+	}
+	if found, err := exec.LookPath(helperName); err != nil {
+		say("NOT FOUND %s is not on PATH, so every guarded push fails until %s is on PATH", helperName, *bin)
+		missing++
+	} else if filepath.Dir(found) != filepath.Clean(*bin) {
+		say("SHADOWED  git runs %s, not %s", found, link)
+		missing++
+	}
+
+	// The helper refuses every push without a denylist it can use, so a
+	// missing one is reported here, before a push finds out.
+	if listPath == "" {
+		if p, err := leak.DefaultPath(); err == nil {
+			listPath = p
+		}
+	}
+	switch d, err := leak.Load(listPath); {
+	case err != nil:
+		say("NO LIST   %v, so every guarded push is refused until it exists", err)
+		missing++
+	case d.Len() == 0:
+		say("NO LIST   %s has no patterns, so every guarded push is refused until it has", listPath)
+		missing++
+	default:
+		say("OK        denylist %s (%d patterns)", listPath, d.Len())
+	}
+
+	if *apply {
+		if missing > 0 {
+			return exitCode(1)
+		}
+		return nil
+	}
+	if missing > 0 {
+		if !*check {
+			say("Run with --apply to make these changes.")
+		}
+		return exitCode(1)
+	}
+	return nil
+}
+
+// staleLink reports whether a helper link's target is one install may
+// replace: it no longer exists (an upgrade removed it), or it is another
+// doneness binary.
+func staleLink(target string) bool {
+	if _, err := os.Stat(target); err != nil {
+		return true
+	}
+	return filepath.Base(target) == "doneness"
+}
+
+// stateHome is doneness's state directory, as the gate uses it:
+// $XDG_STATE_HOME/doneness, else ~/.local/state/doneness.
+func stateHome() (string, error) {
+	if d := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(d) {
+		return filepath.Join(d, "doneness"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".local", "state", "doneness"), nil
+}

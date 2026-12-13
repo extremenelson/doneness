@@ -150,6 +150,7 @@ denylist, or one with no patterns, every mode warns once and passes.
 | `commits <revs>...` | the author, committer, message, paths and added lines of the commits `git rev-list` selects, e.g. `origin/main..HEAD`; every file's bytes are read as text, without textconv |
 | `beads` | every record of `bd export --all` (comments and memories included), keys and values, and every past version of each current issue from `bd history`, with its committer |
 | `pre-push <remote> [<url>]` | git's pre-push hook: what the push would publish: the pushed ref names, annotated tags' text and the commits; a ref at a tree or blob is refused |
+| `install [--apply \| --check] [--bin <dir>]` | sets up the publish-time ledger guard for the ledger in the current directory (see "At publish time" below) |
 | `hook` | Claude Code PreToolUse hook for Bash, an early warning and not a guarantee: blocks any `bd`, `bops` or `dolt` command it sees while bd auto-push is on, and lets a ledger publish it sees run only on its own and only after a clean `beads` scan |
 
 A finding names the place (`file:line`, a short commit and file, or a bead
@@ -189,10 +190,64 @@ check it after reinstalling git-lfs. `doneness leak pre-push` warns when its
 stdin is empty: expected on a push with nothing to send, and otherwise the sign
 that something else read it first.
 
-`bd dolt push` does not run git's hooks, so the ledger needs its own check.
-Until a check runs at push time itself, the dependable one is by hand:
-`doneness leak beads` before every ledger push. First turn off bd's auto-push, which otherwise publishes the ledger a few
-minutes after any write, where no guard sees it:
+**At publish time.** `bd dolt push` does not run git's hooks, so the ledger
+needs its own check. bd keeps the ledger in an embedded Dolt database and
+publishes it to a git remote (`git+ssh://…`) by running `git push` from a
+cache repository inside the ledger
+(`.beads/embeddeddolt/<db>/.dolt/git-remote-cache/…`), with git's client
+hooks skipped. `bd dolt push`, `bd sync`, bd's auto-push, bops's ledger
+pushes and `dolt push` all end in that push, whatever started them, so the
+guard sits in git's transport. From the ledger's directory:
+
+```sh
+doneness leak install           # show what it would change
+doneness leak install --apply   # change it
+doneness leak install --check   # exit 1 unless the guard is in place
+```
+
+For each git remote of the ledger, `--apply` adds a rule to the global git
+config:
+
+```ini
+[url "doneness::ssh://git@github.com/you/repo.git"]
+	pushInsteadOf = ssh://git@github.com/you/repo.git
+```
+
+and links `git-remote-doneness` to the doneness binary, in the binary's own
+directory unless `--bin <dir>` says otherwise. From then on git hands every
+push to that URL, from any program and any clone on the machine, to
+`git-remote-doneness`, a git remote helper. The helper finds the ledger that
+owns the push from the cache repository's path, scans a copy of it as
+`doneness leak beads` does (a copy, because the pushing process holds the
+ledger locked), and only on a clean scan connects git to the remote's
+`git-receive-pack`. A finding fails the push with the same report as
+`beads`, and the remote does not move. Editing or deleting the bead does not
+clear a finding, because a push publishes the ledger's whole history: the
+scan still finds an edited bead's old versions, and a deleted bead's history
+is published without being scanned. The text has to be rewritten out of the
+history (see "Limits"). A result is reused for ten minutes while the ledger and the denylist stay
+unchanged, since one ledger push is several git pushes.
+
+The guard fails closed. If `git-remote-doneness` is not on `PATH`, git cannot
+push to the ledger's URL at all. Unlike every other mode, it refuses the push
+when the denylist is missing, empty or unreadable; it reads the denylist from
+the pushing process's environment (`DONENESS_DENYLIST`, `XDG_CONFIG_HOME`,
+`HOME`), and `install --check` reports one it cannot find. It refuses too when
+the scan takes over ten minutes (the ledger stays locked while it runs), and
+when `.beads` holds a symlink, which it does not follow. Fetches and pulls are untouched: the rule
+rewrites pushes only. The code remote is unaffected as long as it uses a
+different URL spelling; GitHub's usual `git@github.com:you/repo.git` (scp
+form) differs from Dolt's `ssh://` form. A code push to the `ssh://` form is
+refused, because it is not a ledger push.
+
+`make guard-test` proves it end to end with real bd, dolt and bops: a clean
+ledger publishes through the guard, then with a denylisted bead planted,
+`bd dolt push`, `bd sync`, `dolt push`, `bops sync` and bd's auto-push are
+each refused and the remote's ledger refs do not move, and a push without the
+helper on `PATH` fails.
+
+With the guard in place, bd's auto-push is scanned like any other push. The
+Claude Code hook below still asks for it to be off:
 
 ```sh
 bd config set dolt.auto-push false
@@ -248,7 +303,8 @@ It blocks a command that names a ledger in a way it cannot follow: `--db`,
 (`export BEADS_DIR=…` included), `pushd`, `cd -`, or a wrapper that changes
 directory (`env -C`, `sudo -D`, `find -execdir`).
 
-People pushing the ledger by hand run `doneness leak beads && bd dolt push`.
+Without the publish-time guard, people pushing the ledger by hand run
+`doneness leak beads && bd dolt push`.
 
 **Limits.** A leak removed in a later commit or bead edit is still caught,
 because the commits and the ledger history it lives in would be published; the
@@ -269,8 +325,23 @@ the guard was in place is already public. What the checks do not see:
   value; a glob or brace expansion forming a word; `env -S`; a `BEADS_DIR`
   set in the shell's profile; `bd init` in the same command; another tool, a
   script or Makefile the command runs, or a second agent between the scan and
-  the push. A `-C` path through a symlink is read as text, not followed. A
-  check at push time, inside a `bd` and `dolt` wrapper, is the planned fix.
+  the push. A `-C` path through a symlink is read as text, not followed. The
+  publish-time guard does not depend on the command text and covers all of
+  these.
+- The publish-time guard covers the remotes `install` found, in the global
+  git config. It does not cover a Dolt remote added later (run `install`
+  again; `--check` notices), a remote that is not a git remote (DoltHub,
+  cloud storage), a `git+https://` remote (`install` reports both as
+  unguarded), or a push run with the global config bypassed
+  (`GIT_CONFIG_GLOBAL`, another `HOME`) or with a rewritten push URL.
+  `--check` reads the global rules; it does not ask git what a push from
+  Dolt's cache repository resolves to, so a `pushurl` or a longer matching
+  rule in another config goes unnoticed. git matches `pushInsteadOf` as a
+  prefix, so the rule also catches pushes to a URL that starts with the
+  ledger's (`…/repo.git-old`), and the helper refuses those. It
+  guards against mistakes, not against someone removing the rule. It scans
+  the ledger as it is on disk, which holds at least everything the push
+  sends, so an uncommitted leak blocks a push as well.
 - bd's auto-backup (`backup.enabled`) can also copy the ledger to a remote
   destination; the hook does not check it, so keep it off or local.
 - bops's claim lock pushes its own git refs with `--no-verify`, so the
@@ -316,6 +387,7 @@ needed to use the gate.
 ```sh
 make check   # read-only: format diff, go.mod diff, lint, tests with -race
 make fix     # rewrite formatting and go.mod/go.sum
+make guard-test  # the ledger guard end to end, with real bd, dolt and bops (slow)
 ```
 
 Design and review notes: [`docs/designs/agent-ready-gate.md`](docs/designs/agent-ready-gate.md).
