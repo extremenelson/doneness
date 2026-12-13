@@ -65,12 +65,16 @@ func remoteHelper(args []string, listPath string, stdin *os.File, stdout, stderr
 	if err != nil {
 		return fail(2, "%v", err)
 	}
+	db, err := leak.PushDatabase(root, gitDir)
+	if err != nil {
+		return fail(2, "%v", err)
+	}
 
 	// The pushing process holds the ledger locked while the scan runs, so the
 	// scan has a budget; running out refuses the push.
 	ctx, stop := signalContext(pushScanBudget)
 	defer stop()
-	switch err := scanForPush(ctx, root, listPath, stderr, bd); {
+	switch err := scanForPush(ctx, root, db, listPath, stderr, bd); {
 	case errors.Is(err, errFound):
 		return exitCode(1)
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
@@ -94,10 +98,20 @@ func remoteHelper(args []string, listPath string, stdin *os.File, stdout, stderr
 
 var errFound = errors.New("found")
 
+// pushDolt gives the dolt CLI the push guard reads tags with, or nil when
+// there is none on PATH. Tests replace it.
+var pushDolt = func() leak.DoltRunner {
+	if _, err := exec.LookPath("dolt"); err != nil {
+		return nil
+	}
+	return leak.RunDolt
+}
+
 // scanForPush scans a copy of the ledger at root, reusing a recent result for
-// the same ledger state and denylist. It reports findings on stderr and
-// returns errFound for them.
-func scanForPush(ctx context.Context, root, listPath string, stderr io.Writer, bd leak.BdRunner) error {
+// the same ledger state and denylist. db is the pushing Dolt database's
+// directory relative to root. It reports findings on stderr and returns
+// errFound for them.
+func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Writer, bd leak.BdRunner) error {
 	if listPath == "" {
 		p, err := leak.DefaultPath()
 		if err != nil {
@@ -129,8 +143,9 @@ func scanForPush(ctx context.Context, root, listPath string, stderr io.Writer, b
 		shown = "(path withheld)"
 	}
 
+	dolt := pushDolt()
 	cacheFile := ""
-	if key, err := leak.LedgerKey(root, list, selfStamp()); err == nil {
+	if key, err := pushCacheKey(root, list, dolt != nil); err == nil {
 		if dir, err := stateHome(); err == nil {
 			cacheFile = filepath.Join(dir, "leak-push", key)
 		}
@@ -161,6 +176,9 @@ func scanForPush(ctx context.Context, root, listPath string, stderr io.Writer, b
 		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "BEADS_") {
 			_ = os.Unsetenv(k)
 		}
+	}
+	if err := leak.PushScope(ctx, snap, filepath.Join(snap, db), d, sandboxed, dolt); err != nil {
+		return fmt.Errorf("checking the ledger at %s: %w", shown, err)
 	}
 	findings, err := leak.Beads(ctx, snap, d, sandboxed)
 	if err != nil {
@@ -467,4 +485,15 @@ func stateHome() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, ".local", "state", "doneness"), nil
+}
+
+// pushCacheKey names the cached result for a ledger state and denylist. It
+// records whether dolt could check tags, so a clean result cached without
+// that check does not stand once dolt is found.
+func pushCacheKey(root string, list []byte, tagsChecked bool) (string, error) {
+	mode := []byte("tags unchecked")
+	if tagsChecked {
+		mode = []byte("tags checked")
+	}
+	return leak.LedgerKey(root, list, selfStamp(), mode)
 }

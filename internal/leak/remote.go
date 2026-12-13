@@ -153,8 +153,9 @@ func copyFile(src, dst string) error {
 // LedgerKey fingerprints the ledger at root as Dolt stores it: the path,
 // size and modification time of every file in .beads except what
 // skipInSnapshot names. Dolt appends each change to its journal or rewrites its
-// manifest, so any change to the ledger changes the key. extra (the denylist
-// and the scanner's version) is mixed in.
+// manifest, so any change to the ledger changes the key. extra, whatever
+// else the cached result depends on (the denylist, the scanner's version,
+// and for the push guard whether tags were checked), is mixed in.
 func LedgerKey(root string, extra ...[]byte) (string, error) {
 	h := sha256.New()
 	var lines []string

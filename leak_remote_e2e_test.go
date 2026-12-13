@@ -219,4 +219,18 @@ func TestLedgerGuardEndToEnd(t *testing.T) {
 			t.Errorf("a push without the helper moved the remote")
 		}
 	})
+	// Last, since bd cannot delete the branch again: a ledger with a second
+	// Dolt branch is refused before its beads are scanned, because the scan
+	// reads only the checked-out branch.
+	t.Run("other dolt branch", func(t *testing.T) {
+		e.mustT(t, e.led, "bd", "branch", "wip")
+		before := e.refs(t)
+		out, err := e.run(e.led, "bd", "dolt", "push")
+		if err == nil || !strings.Contains(out, "branches besides main (wip)") {
+			t.Errorf("a push with another Dolt branch was not refused for it (err %v):\n%s", err, out)
+		}
+		if after := e.refs(t); after != before {
+			t.Errorf("a push with another Dolt branch moved the remote")
+		}
+	})
 }

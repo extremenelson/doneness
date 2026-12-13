@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -30,6 +31,7 @@ func newPushFixture(t *testing.T) pushFixture {
 	}
 	for p, c := range map[string]string{
 		filepath.Join(f.root, ".beads/embeddeddolt/tt/.dolt/noms/manifest"): "m1",
+		filepath.Join(f.root, ".beads/metadata.json"):                       `{"dolt_mode":"embedded","dolt_database":"tt"}`,
 		f.list: "zebrafish-[0-9]+\n",
 	} {
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
@@ -41,8 +43,22 @@ func newPushFixture(t *testing.T) pushFixture {
 	}
 	t.Setenv("XDG_STATE_HOME", f.state)
 	keepEnv(t)
+	noDolt(t)
 	return f
 }
+
+// noDolt makes the push guard run as on a machine without the dolt CLI, so
+// a test never runs the real one; tests that check tags replace it again.
+func noDolt(t *testing.T) {
+	t.Helper()
+	old := pushDolt
+	pushDolt = func() leak.DoltRunner { return nil }
+	t.Cleanup(func() { pushDolt = old })
+}
+
+// bdPerScan is how many bd calls one scan of a pushBd ledger makes: where,
+// branch, export, count, list and one history.
+const bdPerScan = 6
 
 // keepEnv restores, after the test, the variables scanForPush and
 // remoteHelper unset in this process.
@@ -69,26 +85,39 @@ func (f pushFixture) cacheFile(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := leak.LedgerKey(f.root, list, selfStamp())
+	key, err := pushCacheKey(f.root, list, pushDolt() != nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return filepath.Join(f.state, "doneness", "leak-push", key)
 }
 
-// pushBd is a fake bd for one issue whose notes are given. It requires the
-// scan's --sandbox --readonly flags and counts its calls.
+// pushBd is a fake bd for one issue on branch main whose notes are given. It
+// requires the scan's --sandbox --readonly flags and counts its calls.
 func pushBd(notes string, calls *int) leak.BdRunner {
-	return func(_ context.Context, _ string, args ...string) ([]byte, error) {
+	return pushBdWith(notes, calls, `{"branches":["main"],"current":"main"}`)
+}
+
+// pushBdWith is pushBd with the output of `bd branch --json` given.
+func pushBdWith(notes string, calls *int, branches string) leak.BdRunner {
+	return func(_ context.Context, dir string, args ...string) ([]byte, error) {
 		*calls++
 		if len(args) < 2 || args[0] != "--sandbox" || args[1] != "--readonly" {
 			return nil, fmt.Errorf("bd without --sandbox --readonly: %v", args)
 		}
 		switch strings.Join(args[2:], " ") {
+		case "where --json":
+			return json.Marshal(map[string]string{"database_path": filepath.Join(dir, ".beads", "embeddeddolt")})
+		case "branch --json":
+			return []byte(branches), nil
 		case "export --all":
 			return []byte(`{"_type":"issue","id":"tt-1","notes":"` + notes + `"}` + "\n"), nil
+		case "count --json":
+			return []byte(`{"count":1}`), nil
+		case "list --all --include-infra --include-gates --include-templates --limit 0 --brief --json":
+			return []byte(`[{"id":"tt-1"}]`), nil
 		case "history tt-1 --json":
-			return []byte(`[]`), nil
+			return []byte(`[{"CommitHash":"abc123","Committer":"x","Issue":{"id":"tt-1","notes":"` + notes + `"}}]`), nil
 		}
 		return nil, fmt.Errorf("unexpected bd %v", args)
 	}
@@ -97,7 +126,7 @@ func pushBd(notes string, calls *int) leak.BdRunner {
 func (f pushFixture) scan(t *testing.T, bd leak.BdRunner) (string, error) {
 	t.Helper()
 	var stderr bytes.Buffer
-	err := scanForPush(context.Background(), f.root, f.list, &stderr, bd)
+	err := scanForPush(context.Background(), f.root, filepath.Join(".beads", "embeddeddolt", "tt"), f.list, &stderr, bd)
 	return stderr.String(), err
 }
 
@@ -117,7 +146,7 @@ func TestScanForPushFindings(t *testing.T) {
 
 	// A second push of the same state reuses the result without bd.
 	out, err = f.scan(t, pushBd("", &calls))
-	if !errors.Is(err, errFound) || calls != 2 || !strings.Contains(out, "1 finding(s)") {
+	if !errors.Is(err, errFound) || calls != bdPerScan || !strings.Contains(out, "1 finding(s)") {
 		t.Fatalf("cached scan = %v after %d bd calls:\n%s", err, calls, out)
 	}
 }
@@ -128,7 +157,7 @@ func TestScanForPushCleanIsCached(t *testing.T) {
 	if out, err := f.scan(t, pushBd("fine", &calls)); err != nil {
 		t.Fatalf("clean scan = %v:\n%s", err, out)
 	}
-	if _, err := f.scan(t, pushBd("fine", &calls)); err != nil || calls != 2 {
+	if _, err := f.scan(t, pushBd("fine", &calls)); err != nil || calls != bdPerScan {
 		t.Fatalf("cached clean scan = %v after %d bd calls, want no new calls", err, calls)
 	}
 }
@@ -169,7 +198,7 @@ func TestScanForPushExpiredOrChangedDenylistRescans(t *testing.T) {
 	if err := os.Chtimes(f.cacheFile(t), old, old); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.scan(t, pushBd("fine", &calls)); err != nil || calls != 4 {
+	if _, err := f.scan(t, pushBd("fine", &calls)); err != nil || calls != 2*bdPerScan {
 		t.Fatalf("scan after the entry expired = %v after %d bd calls, want a rescan", err, calls)
 	}
 
@@ -177,7 +206,7 @@ func TestScanForPushExpiredOrChangedDenylistRescans(t *testing.T) {
 	if err := os.WriteFile(f.list, []byte("zebrafish-[0-9]+\nfine\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.scan(t, pushBd("fine", &calls)); !errors.Is(err, errFound) || calls != 6 {
+	if _, err := f.scan(t, pushBd("fine", &calls)); !errors.Is(err, errFound) || calls != 3*bdPerScan {
 		t.Fatalf("scan after the denylist changed = %v after %d bd calls", err, calls)
 	}
 }
@@ -313,5 +342,113 @@ func TestRemoteHelperScanBudget(t *testing.T) {
 	}
 	if stdout.String() != "connect\n\n" {
 		t.Errorf("stdout = %q, want only the capabilities reply", stdout.String())
+	}
+}
+
+// helperStdin is git's side of a connect session, as a file remoteHelper
+// can read.
+func helperStdin(t *testing.T) *os.File {
+	t.Helper()
+	in, err := os.CreateTemp(t.TempDir(), "stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = in.Close() })
+	if _, err := in.WriteString("capabilities\nconnect git-receive-pack\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := in.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	return in
+}
+
+// A push from a Dolt database other than the one bd reads is refused before
+// anything is scanned: the scan would read a different database.
+func TestRemoteHelperRefusesOtherDatabase(t *testing.T) {
+	f := newPushFixture(t)
+	gitDir := filepath.Join(f.root, ".beads/embeddeddolt/other/.dolt/git-remote-cache/h/repo.git")
+	if err := os.MkdirAll(gitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_DIR", gitDir)
+	var stdout, stderr bytes.Buffer
+	calls := 0
+	err := remoteHelper([]string{"origin", "file://" + filepath.Join(t.TempDir(), "remote.git")}, f.list, helperStdin(t), &stdout, &stderr, pushBd("fine", &calls))
+	if code(err) != 2 || !strings.Contains(stderr.String(), `bd reads "tt"`) {
+		t.Fatalf("remoteHelper = %v, want exit 2 naming the database bd reads:\n%s", err, &stderr)
+	}
+	if calls != 0 || stdout.String() != "connect\n\n" {
+		t.Errorf("after %d bd calls, stdout = %q; want no scan and no connection", calls, stdout.String())
+	}
+}
+
+// A cache hit skips PushScope, so a clean result must stop counting once
+// the ledger gains a branch, and once dolt can see tags it could not before.
+func TestScanForPushCacheDoesNotOutliveTheScope(t *testing.T) {
+	f := newPushFixture(t)
+	calls := 0
+	if _, err := f.scan(t, pushBd("fine", &calls)); err != nil {
+		t.Fatal(err)
+	}
+	// Creating a branch rewrites the database's manifest.
+	m := filepath.Join(f.root, ".beads/embeddeddolt/tt/.dolt/noms/manifest")
+	if err := os.WriteFile(m, []byte("m2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.scan(t, pushBdWith("fine", &calls, `{"branches":["main","wip"],"current":"main"}`))
+	if err == nil || !strings.Contains(err.Error(), "branches besides") {
+		t.Fatalf("scan after a branch appeared = %v", err)
+	}
+
+	// Clean and cached with no dolt on PATH, so tags went unchecked.
+	if _, err := f.scan(t, pushBd("fine", &calls)); err != nil {
+		t.Fatal(err)
+	}
+	pushDolt = func() leak.DoltRunner {
+		return func(context.Context, string, ...string) ([]byte, error) {
+			return []byte(`{"rows": [{"tag_count":1}]}`), nil
+		}
+	}
+	if _, err := f.scan(t, pushBd("fine", &calls)); err == nil || !strings.Contains(err.Error(), "1 tag(s)") {
+		t.Fatalf("scan once dolt is found = %v, want the tag refusal, not the cached result", err)
+	}
+}
+
+// A ledger with another Dolt branch, or a tag, is refused, and the refusal
+// is not cached: once the branch is gone the next push scans again.
+func TestScanForPushRefusesOtherRefs(t *testing.T) {
+	f := newPushFixture(t)
+	calls := 0
+	_, err := f.scan(t, pushBdWith("fine", &calls, `{"branches":["main","wip"],"current":"main"}`))
+	if err == nil || errors.Is(err, errFound) || !strings.Contains(err.Error(), "branches besides main (wip)") {
+		t.Fatalf("scan with another branch = %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(f.state, "doneness", "leak-push")); len(entries) != 0 {
+		t.Fatal("a refusal for another branch was cached")
+	}
+
+	var doltDir string
+	pushDolt = func() leak.DoltRunner {
+		return func(_ context.Context, dir string, _ ...string) ([]byte, error) {
+			doltDir = dir
+			return []byte(`{"rows": [{"tag_count":1}]}`), nil
+		}
+	}
+	if _, err := f.scan(t, pushBd("fine", &calls)); err == nil || !strings.Contains(err.Error(), "1 tag(s)") {
+		t.Fatalf("scan with a tag = %v", err)
+	}
+	// dolt reads the copy's database, never the ledger the pusher holds locked.
+	if !strings.HasSuffix(doltDir, filepath.Join(".beads", "embeddeddolt", "tt")) || strings.HasPrefix(doltDir, f.root) {
+		t.Errorf("dolt ran in %s, want the snapshot's database", doltDir)
+	}
+
+	pushDolt = func() leak.DoltRunner {
+		return func(context.Context, string, ...string) ([]byte, error) {
+			return []byte(`{"rows": [{"tag_count":0}]}`), nil
+		}
+	}
+	if out, err := f.scan(t, pushBd("fine", &calls)); err != nil {
+		t.Fatalf("scan with one branch and no tags = %v:\n%s", err, out)
 	}
 }

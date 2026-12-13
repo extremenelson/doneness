@@ -2,6 +2,7 @@ package leak
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -221,12 +222,29 @@ func TestPrePushRevs(t *testing.T) {
 	}
 }
 
+// listOf is what bd list prints for a ledger whose export is export: every
+// record with an ID.
+func listOf(export string) []byte {
+	var ids []string
+	for _, line := range strings.Split(export, "\n") {
+		var rec struct{ ID string }
+		if json.Unmarshal([]byte(line), &rec) == nil && rec.ID != "" {
+			ids = append(ids, `{"id":"`+rec.ID+`"}`)
+		}
+	}
+	return []byte("[" + strings.Join(ids, ",") + "]")
+}
+
 // fakeBd serves canned bd output.
 func fakeBd(export string, history map[string]string) BdRunner {
 	return func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		switch {
 		case len(args) == 2 && args[0] == "export" && args[1] == "--all":
 			return []byte(export), nil
+		case len(args) == 2 && args[0] == "count" && args[1] == "--json":
+			return []byte(fmt.Sprintf(`{"count":%d}`, strings.Count(export, `"_type":"issue"`))), nil
+		case args[0] == "list":
+			return listOf(export), nil
 		case len(args) == 3 && args[0] == "history" && args[2] == "--json":
 			if h, ok := history[args[1]]; ok {
 				return []byte(h), nil
@@ -739,13 +757,88 @@ func TestPublishTargetTakesBopsWrites(t *testing.T) {
 	}
 }
 
+// TestBeadsRefusesAScanThatSawLess: a bd whose export or history output
+// changed must not let an unscanned ledger pass as clean.
+func TestBeadsRefusesAScanThatSawLess(t *testing.T) {
+	d := denylist(t, "acme\n")
+	issue := `{"_type":"issue","id":"dn-1","notes":"fine"}` + "\n"
+	version := `[{"CommitHash":"abc123","Issue":{"id":"dn-1"}}]`
+	infra := `{"_type":"issue","id":"dn-a1","issue_type":"agent"}` + "\n"
+	both := `[{"id":"dn-1"},{"id":"dn-2"}]`
+	for _, c := range []struct {
+		name, export, count, list, history, want string
+	}{
+		{"empty export, issues counted", "", `{"count":3}`, "", version, "wrote 0 issue(s) but bd count reports 3"},
+		{"short export", issue, `{"count":2}`, "", version, "wrote 1 issue(s) but bd count reports 2"},
+		{"no count", issue, `{"schema_version":1}`, "", version, "no count"},
+		{"repeated record", issue + issue, `{"count":2}`, "", version, "wrote 1 issue(s) but bd count reports 2"},
+		{"bd count fails", issue, "", "", version, "(withheld)"},
+		// An infra record makes up the count for an issue the export left
+		// out (export.exclude_owners does that); the listed IDs catch it.
+		{"padded export", issue + infra, `{"count":2}`, both, version, "left out 1 of the 2 issue(s)"},
+		{"short list", issue, `{"count":1}`, `[]`, version, "bd list shows 0 issue(s) but bd count reports 1"},
+		{"no list", issue, `{"count":1}`, `{"issues":[]}`, version, "no issue list"},
+		// A renamed id field leaves every listed issue without an ID; each
+		// counts as left out, so the scan refuses rather than passing.
+		{"list without ids", issue, `{"count":1}`, `[{"issue_id":"dn-1"}]`, version, "left out 1 of the 1 issue(s)"},
+		{"bd list fails", issue, `{"count":1}`, "fail", version, "(withheld)"},
+		{"empty history", issue, `{"count":1}`, "", `[]`, "no committed version"},
+		{"null history", issue, `{"count":1}`, "", `null`, "no committed version"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bd := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				switch args[0] {
+				case "export":
+					return []byte(c.export), nil
+				case "count":
+					if c.count == "" {
+						return nil, errors.New("bd count failed for Acme")
+					}
+					return []byte(c.count), nil
+				case "list":
+					switch c.list {
+					case "":
+						return listOf(c.export), nil
+					case "fail":
+						return nil, errors.New("bd list failed for Acme")
+					}
+					return []byte(c.list), nil
+				case "history":
+					return []byte(c.history), nil
+				}
+				return nil, fmt.Errorf("unexpected bd %v", args)
+			}
+			_, err := Beads(context.Background(), t.TempDir(), d, bd)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("Beads = %v, want an error containing %q", err, c.want)
+			}
+			if strings.Contains(strings.ToLower(err.Error()), "acme") {
+				t.Errorf("the error repeats denylisted text: %v", err)
+			}
+		})
+	}
+}
+
+// An empty ledger, with nothing to count, is clean.
+func TestBeadsEmptyLedger(t *testing.T) {
+	got, err := Beads(context.Background(), t.TempDir(), denylist(t, "acme\n"), fakeBd("", nil))
+	if err != nil || len(got) != 0 {
+		t.Fatalf("Beads = %v, %v", got, err)
+	}
+}
+
 // TestBeadsRefusesHistoryWithoutIssue: a history record bd renamed would
 // otherwise scan nothing and pass.
 func TestBeadsRefusesHistoryWithoutIssue(t *testing.T) {
 	d := denylist(t, "acme\n")
 	bd := func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		if args[0] == "export" {
+		switch args[0] {
+		case "export":
 			return []byte(`{"_type":"issue","id":"dn-1","notes":"fine"}` + "\n"), nil
+		case "count":
+			return []byte(`{"count":1}`), nil
+		case "list":
+			return []byte(`[{"id":"dn-1"}]`), nil
 		}
 		return []byte(`[{"CommitHash":"abc123","Committer":"x","Snapshot":{"notes":"filed for Acme"}}]`), nil
 	}
