@@ -146,6 +146,106 @@ func code(err error) int {
 	return -1
 }
 
+// TestStaleLink checks that a link's target is resolved as the kernel
+// resolves it: a relative target against the link's own directory, not the
+// working directory, with symlinked directories followed before "..".
+func TestStaleLink(t *testing.T) {
+	root := t.TempDir()
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	linkDir := filepath.Join(root, "real", "bin")
+	for _, dir := range []string{filepath.Join(linkDir, "sub"), filepath.Join(cwd, "sub"), filepath.Join(root, "locked")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// "other" exists only beside the link; "gone" exists only in the cwd.
+	for _, f := range []string{
+		filepath.Join(linkDir, "sub", "other"),
+		filepath.Join(cwd, "sub", "gone"),
+		filepath.Join(linkDir, "doneness"),
+		filepath.Join(root, "real", "foreign"),
+		filepath.Join(root, "locked", "other"),
+	} {
+		if err := os.WriteFile(f, nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// "via" reaches real/bin through a symlinked directory, so "../foreign"
+	// from a link in it names real/foreign, not via's sibling.
+	via := filepath.Join(root, "via")
+	if err := os.Symlink(linkDir, via); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name, dir, target string
+		want              bool
+	}{
+		{"relative target that exists beside the link", linkDir, filepath.Join("sub", "other"), false},
+		{"relative target missing beside the link", linkDir, filepath.Join("sub", "gone"), true},
+		{"absolute target that exists", linkDir, filepath.Join(linkDir, "sub", "other"), false},
+		{"absolute target that is missing", linkDir, filepath.Join(linkDir, "missing"), true},
+		{"existing doneness binary", linkDir, filepath.Join(linkDir, "doneness"), true},
+		{"existing doneness binary, relative", linkDir, "doneness", true},
+		{"dot-dot through a symlinked directory", via, filepath.Join("..", "foreign"), false},
+	}
+	if os.Geteuid() != 0 {
+		// Root reads through any mode, so the unreadable case needs a user.
+		cases = append(cases, struct {
+			name, dir, target string
+			want              bool
+		}{"target behind an unsearchable directory", linkDir, filepath.Join(root, "locked", "other"), false})
+		if err := os.Chmod(filepath.Join(root, "locked"), 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "locked"), 0o755) })
+	}
+	for _, tc := range cases {
+		link := filepath.Join(tc.dir, helperName)
+		_ = os.Remove(link)
+		if err := os.Symlink(tc.target, link); err != nil {
+			t.Fatal(err)
+		}
+		if got := staleLink(link, tc.target); got != tc.want {
+			t.Errorf("%s: staleLink(%q -> %q) = %v, want %v", tc.name, link, tc.target, got, tc.want)
+		}
+	}
+}
+
+// A relative link that resolves to this binary is already installed.
+func TestLeakInstallRelativeLinkToSelf(t *testing.T) {
+	bin := installEnv(t)
+	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
+	if out, err := runInstall(t, bd, "--apply", "--bin", bin); err != nil {
+		t.Fatalf("apply = %v:\n%s", err, out)
+	}
+	link := filepath.Join(bin, helperName)
+	exe, err := os.Readlink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Relative to bin's real path: on macOS the temp dir sits under the
+	// /var -> /private/var symlink, and ".." follows the real path.
+	realBin, err := filepath.EvalSymlinks(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(realBin, exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(rel, link); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runInstall(t, bd, "--check", "--bin", bin); err != nil || !strings.Contains(out, "OK        "+link) {
+		t.Errorf("check over a relative link to this binary = %v:\n%s", err, out)
+	}
+}
+
 func TestLeakInstallReportsWhatIsMissing(t *testing.T) {
 	bin := installEnv(t)
 	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
