@@ -2222,6 +2222,23 @@ func TestScanAndSafeErrPerLine(t *testing.T) {
 	}
 }
 
+// TestSafeErrAndWithholdAcrossNewline: a pattern whose match spans a line
+// break in a multi-line error matches no one line, only the whole text, and
+// SafeErr and Withhold both still withhold it.
+func TestSafeErrAndWithholdAcrossNewline(t *testing.T) {
+	d := denylist(t, `acme\s+corp`+"\n")
+	err := errors.New("bd history: exit status 1:\nfiled for acme\ncorp by someone")
+	if got := d.SafeErr(err).Error(); strings.Contains(got, "acme") || !strings.Contains(got, "denylist line 1") {
+		t.Errorf("SafeErr printed a match spanning a newline: %q", got)
+	}
+	if got := Withhold(err, d).Error(); strings.Contains(got, "acme") || !strings.Contains(got, "(withheld)") {
+		t.Errorf("Withhold printed a match spanning a newline: %q", got)
+	}
+	if got := Withhold(PushErr("ledger at %s", "q/acme\ncorp/x"), d).Error(); strings.Contains(got, "acme") {
+		t.Errorf("Withhold printed a name whose match spans a newline: %q", got)
+	}
+}
+
 // TestFilesReportsUnreadablePaths: only a file deleted from the work tree is
 // skipped; a path that cannot be read is an error, not a clean pass.
 func TestFilesReportsUnreadablePaths(t *testing.T) {
