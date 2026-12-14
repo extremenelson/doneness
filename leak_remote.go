@@ -81,9 +81,14 @@ func remoteHelper(args []string, listPath string, stdin *os.File, stdout, stderr
 	ctx, stop := signalContext(pushScanBudget)
 	defer stop()
 	d, err := scanForPush(ctx, root, db, listPath, stderr, bd)
+	var scope *leak.ScopeRefusal
 	switch {
 	case errors.Is(err, errFound):
 		return exitCode(1)
+	case errors.As(err, &scope):
+		// Made before the scan, so a scan that then ran out of budget does
+		// not hide what the user must delete.
+		return fail(2, "%v", err)
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return fail(2, "the ledger scan did not finish within %s", pushScanBudget)
 	case err != nil:
@@ -182,7 +187,10 @@ func loadPushList(listPath string) (*leak.Denylist, []byte, error) {
 // scanForPush scans a copy of the ledger at root with the denylist at
 // listPath, reusing a recent result for the same ledger state and denylist.
 // db is the pushing Dolt database's directory relative to root. It reports
-// findings on stderr and returns errFound for them. It returns the denylist
+// findings on stderr and returns errFound for them, except where the push
+// is refused for its scope (another branch, a tag, a wisp commit): the
+// ledger is scanned and its findings reported all the same, but the
+// *leak.ScopeRefusal is returned, and nothing is cached. It returns the denylist
 // the scan used, for the refusals that follow a clean scan; nil when none
 // loaded.
 func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Writer, bd leak.BdRunner) (*leak.Denylist, error) {
@@ -255,9 +263,51 @@ func scanLoaded(ctx context.Context, root, db string, d *leak.Denylist, list []b
 	// run with only scanEnv. The rest comes back for the transport.
 	restore := isolateEnv(scanEnv)
 	defer restore()
-	if err := leak.PushScope(ctx, snap, filepath.Join(snap, db), d, sandboxed, dolt); err != nil {
-		return fmt.Errorf("checking the ledger at %s: %w", shown, err)
+	// A scope refusal (another branch, a tag, a wisp commit) still scans the
+	// branch bd reads, so its findings come with the refusal and not only
+	// once the user has cleared it. Nothing is cached either way.
+	scopeErr := leak.PushScope(ctx, snap, filepath.Join(snap, db), d, sandboxed, dolt)
+	var scope *leak.ScopeRefusal
+	if scopeErr != nil && !errors.As(scopeErr, &scope) {
+		return fmt.Errorf("checking the ledger at %s: %w", shown, scopeErr)
 	}
+	// A refusal made before dolt was checked against bd's branch leaves dolt
+	// unvouched for: the scan then reads with bd alone.
+	if scope != nil && !scope.DoltChecked() && dolt != nil {
+		dolt = nil
+		_, _ = fmt.Fprintln(stderr, "doneness leak: warning: the ledger's Dolt history was not scanned, as the push was refused before dolt was checked")
+	}
+	findings, stopped := scanSnapshot(ctx, snap, db, d, sandboxed, dolt, stderr)
+	if scopeErr != nil {
+		_, _ = io.WriteString(stderr, pushReport(findings, shown, " before the scan stopped"))
+		if stopped != nil {
+			_, _ = fmt.Fprintf(stderr, "doneness leak: warning: %s at %s did not finish, so it may hold more: %v\n", stopped.what, shown, leak.Withhold(stopped.err, d))
+		}
+		return fmt.Errorf("checking the ledger at %s: %w", shown, scopeErr)
+	}
+	if stopped != nil {
+		// Report what the scan found before it stopped, a budget that ran
+		// out included: those must go too, whatever else is wrong.
+		_, _ = io.WriteString(stderr, pushReport(findings, shown, " before the scan stopped"))
+		return fmt.Errorf("%s at %s: %w", stopped.what, shown, stopped.err)
+	}
+	text := pushReport(findings, shown, "")
+	if cacheFile != "" {
+		writeCached(cacheFile, text)
+	}
+	return reportPush(text, stderr)
+}
+
+// scanStop is why a scan stopped: what it was scanning, and the error.
+type scanStop struct {
+	what string
+	err  error
+}
+
+// scanSnapshot scans the isolated copy snap of the ledger: its issues with
+// bd, and with dolt its Dolt history. It returns what it found, before a
+// stop included, and the stop, nil where the scan finished.
+func scanSnapshot(ctx context.Context, snap, db string, d *leak.Denylist, sandboxed leak.BdRunner, dolt leak.DoltRunner, stderr io.Writer) ([]leak.Finding, *scanStop) {
 	// With dolt, one query says which issues have a committed version, so a
 	// wisp costs no bd history call; without it, each issue takes one. An
 	// answer that cannot be read costs time, so the guard says why, unless
@@ -275,10 +325,7 @@ func scanLoaded(ctx context.Context, root, db string, d *leak.Denylist, list []b
 	}
 	findings, err := leak.BeadsWithCommitted(ctx, snap, d, sandboxed, committed)
 	if err != nil {
-		// Report what the scan found before it stopped, a budget that ran
-		// out included: those must go too, whatever else is wrong.
-		_, _ = io.WriteString(stderr, pushReport(findings, shown, " before the scan stopped"))
-		return fmt.Errorf("scanning the ledger at %s: %w", shown, err)
+		return findings, &scanStop{"scanning the ledger", err}
 	}
 	// A push publishes every commit's rows, deleted issues and bd's other
 	// tables included, which bd does not show.
@@ -286,15 +333,10 @@ func scanLoaded(ctx context.Context, root, db string, d *leak.Denylist, list []b
 		hist, err := leak.DoltHistory(ctx, filepath.Join(snap, db), d, dolt, findings)
 		findings = append(findings, hist...)
 		if err != nil {
-			_, _ = io.WriteString(stderr, pushReport(findings, shown, " before the scan stopped"))
-			return fmt.Errorf("scanning the ledger's Dolt history at %s: %w", shown, err)
+			return findings, &scanStop{"scanning the ledger's Dolt history", err}
 		}
 	}
-	text := pushReport(findings, shown, "")
-	if cacheFile != "" {
-		writeCached(cacheFile, text)
-	}
-	return reportPush(text, stderr)
+	return findings, nil
 }
 
 // scanEnv is the environment the scan runs bd and dolt with: enough to find
