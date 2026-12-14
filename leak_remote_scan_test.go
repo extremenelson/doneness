@@ -629,8 +629,107 @@ func historyDolt(issues string) leak.DoltRunner {
 			return []byte(issues), nil
 		case strings.Contains(q, "dolt_log"):
 			return []byte(`{"rows": [{"commit_hash":"cccccccccccccccc","message":"bd: delete 1 issue(s)"}]}`), nil
+		case strings.Contains(q, "dolt_history_issues"):
+			return []byte(`{"rows": [{"id":""},{"id":"tt-1"}]}`), nil
 		}
 		return nil, fmt.Errorf("unexpected dolt %v", args)
+	}
+}
+
+// With dolt on PATH, the guard reads which issues have a committed version
+// in one query, so a wisp, which has none, costs no bd history call: a
+// ledger with many wisps would otherwise spend the scan budget on them.
+func TestScanForPushSkipsWispHistory(t *testing.T) {
+	f := newPushFixture(t)
+	calls := 0
+	pushDolt = func() leak.DoltRunner { return historyDolt(`{}`) }
+	inner := pushBd("fine", &calls)
+	bd := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if len(args) > 2 {
+			switch strings.Join(args[2:], " ") {
+			case "export --all":
+				return []byte(`{"_type":"issue","id":"tt-1","notes":"fine"}` + "\n" +
+					`{"_type":"issue","id":"tt-wisp-1","ephemeral":true,"notes":"planted zebrafish-42"}` + "\n"), nil
+			case "list --all --include-infra --include-gates --include-templates --limit 0 --brief --json":
+				return []byte(`[{"id":"tt-1"},{"id":"tt-wisp-1","ephemeral":true}]`), nil
+			case "history tt-wisp-1 --json":
+				t.Error("bd history ran for a wisp the committed IDs leave out")
+				return []byte(`null`), nil
+			}
+		}
+		return inner(ctx, dir, args...)
+	}
+	out, err := f.scan(t, bd)
+	if !errors.Is(err, errFound) || !strings.Contains(out, "tt-wisp-1 notes:1: matches denylist line") {
+		t.Fatalf("scan with a wisp = %v:\n%s", err, out)
+	}
+}
+
+// A committed-IDs answer the guard cannot read costs speed, not coverage:
+// every issue's history is read, and the guard says why, without the text
+// dolt printed.
+func TestScanForPushWarnsWhenCommittedIDsUnreadable(t *testing.T) {
+	f := newPushFixture(t)
+	calls := 0
+	inner := historyDolt(`{}`)
+	failing := func() leak.DoltRunner {
+		return func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+			if strings.Contains(args[len(args)-1], "dolt_history_issues") {
+				return nil, errors.New("dolt failed on planted zebrafish-42")
+			}
+			return inner(ctx, dir, args...)
+		}
+	}
+	pushDolt = failing
+	inner2 := pushBd("fine", &calls)
+	wispHistory := false
+	bd := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if len(args) > 2 {
+			switch strings.Join(args[2:], " ") {
+			case "export --all":
+				return []byte(`{"_type":"issue","id":"tt-1","notes":"fine"}` + "\n" +
+					`{"_type":"issue","id":"tt-wisp-1","ephemeral":true,"notes":"fine"}` + "\n"), nil
+			case "list --all --include-infra --include-gates --include-templates --limit 0 --brief --json":
+				return []byte(`[{"id":"tt-1"},{"id":"tt-wisp-1","ephemeral":true}]`), nil
+			case "history tt-wisp-1 --json":
+				wispHistory = true
+				return []byte(`null`), nil
+			}
+		}
+		return inner2(ctx, dir, args...)
+	}
+	out, err := f.scan(t, bd)
+	if err != nil {
+		t.Fatalf("scan with an unreadable committed-IDs answer = %v:\n%s", err, out)
+	}
+	if !wispHistory {
+		t.Error("the wisp's history was not read after the committed IDs could not be")
+	}
+	if !strings.Contains(out, "warning: could not read which issues have a committed version") {
+		t.Errorf("no warning for the unreadable answer:\n%s", out)
+	}
+	if strings.Contains(out, "zebrafish") {
+		t.Errorf("the warning repeats the denylisted text:\n%s", out)
+	}
+
+	// A budget that has run out is the budget's refusal, not a committed-IDs
+	// warning: the scan stops on it anyway.
+	f = newPushFixture(t)
+	pushDolt = failing
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var stderr bytes.Buffer
+	err = scanForPush(ctx, f.root, filepath.Join(".beads", "embeddeddolt", "tt"), f.list, &stderr, func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if len(args) > 2 && strings.Join(args[2:], " ") == "history tt-wisp-1 --json" {
+			return nil, ctx.Err()
+		}
+		return bd(ctx, dir, args...)
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("scan with a spent budget = %v, want it to stop on the budget", err)
+	}
+	if strings.Contains(stderr.String(), "could not read which issues have a committed version") {
+		t.Errorf("a spent budget warns about the committed IDs:\n%s", stderr.String())
 	}
 }
 

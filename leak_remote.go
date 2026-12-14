@@ -112,8 +112,9 @@ var probeSSH = func(argv []string) bool {
 
 var errFound = errors.New("found")
 
-// pushDolt gives the dolt CLI the push guard reads tags, wisp commits and
-// the Dolt history with, or nil when there is none on PATH. Tests replace it.
+// pushDolt gives the dolt CLI the push guard reads tags, wisp commits, the
+// issues with a committed version and the Dolt history with, or nil when
+// there is none on PATH. Tests replace it.
 var pushDolt = func() leak.DoltRunner {
 	if _, err := exec.LookPath("dolt"); err != nil {
 		return nil
@@ -203,7 +204,22 @@ func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Write
 	if err := leak.PushScope(ctx, snap, filepath.Join(snap, db), d, sandboxed, dolt); err != nil {
 		return fmt.Errorf("checking the ledger at %s: %w", shown, err)
 	}
-	findings, err := leak.Beads(ctx, snap, d, sandboxed)
+	// With dolt, one query says which issues have a committed version, so a
+	// wisp costs no bd history call; without it, each issue takes one. An
+	// answer that cannot be read costs time, so the guard says why, unless
+	// the budget is spent, which stops the scan with its own refusal.
+	var committed leak.CommittedIDs
+	if dolt != nil {
+		read := leak.DoltCommittedIDs(filepath.Join(snap, db), dolt)
+		committed = func(ctx context.Context) (map[string]bool, error) {
+			ids, err := read(ctx)
+			if err != nil && ctx.Err() == nil {
+				_, _ = fmt.Fprintln(stderr, "doneness leak: warning: could not read which issues have a committed version, so every issue's history is read with bd history:", d.SafeErr(err))
+			}
+			return ids, err
+		}
+	}
+	findings, err := leak.BeadsWithCommitted(ctx, snap, d, sandboxed, committed)
 	if err != nil {
 		// Report what the scan found before it stopped, a budget that ran
 		// out included: those must go too, whatever else is wrong.

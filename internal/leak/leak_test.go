@@ -1465,6 +1465,173 @@ func TestBeadsWispHistoryScanned(t *testing.T) {
 	equal(t, got, "dn-w @abc123 title:1: matches denylist line 1")
 }
 
+// TestBeadsCommittedSkipsWispHistory: with the issues that have a committed
+// version read in one go, a wisp without one costs no bd history call, while
+// an issue made ephemeral after it was committed still has its history
+// scanned. An answer that cannot be read leaves every issue to bd history.
+func TestBeadsCommittedSkipsWispHistory(t *testing.T) {
+	d := denylist(t, "acme\n")
+	export := `{"_type":"issue","id":"dn-1","notes":"fine"}
+{"_type":"issue","id":"dn-wisp-1","ephemeral":true,"title":"for Acme"}
+{"_type":"issue","id":"dn-w2","ephemeral":true,"title":"fine"}
+`
+	var asked []string
+	bd := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "export":
+			return []byte(export), nil
+		case "count":
+			return []byte(`{"count":1}`), nil
+		case "list":
+			return []byte(`[{"id":"dn-1"},{"id":"dn-wisp-1","ephemeral":true},{"id":"dn-w2","ephemeral":true}]`), nil
+		case "history":
+			asked = append(asked, args[1])
+			switch args[1] {
+			case "dn-1":
+				return []byte(`[{"CommitHash":"abc123","Issue":{"id":"dn-1"}}]`), nil
+			case "dn-w2":
+				return []byte(`[{"CommitHash":"abc123","Issue":{"id":"dn-w2","title":"for Acme"}}]`), nil
+			}
+			return []byte(`null`), nil
+		}
+		return nil, fmt.Errorf("unexpected bd %v", args)
+	}
+	for name, c := range map[string]struct {
+		committed CommittedIDs
+		want      []string
+	}{
+		"committed IDs read": {
+			func(context.Context) (map[string]bool, error) {
+				return map[string]bool{"dn-1": true, "dn-w2": true}, nil
+			},
+			[]string{"dn-1", "dn-w2"},
+		},
+		"committed IDs unreadable": {
+			func(context.Context) (map[string]bool, error) { return nil, errors.New("no rows") },
+			[]string{"dn-1", "dn-wisp-1", "dn-w2"},
+		},
+		"no committed IDs": {nil, []string{"dn-1", "dn-wisp-1", "dn-w2"}},
+	} {
+		asked = nil
+		got, err := BeadsWithCommitted(context.Background(), t.TempDir(), d, bd, c.committed)
+		if err != nil {
+			t.Fatalf("%s: Beads = %v", name, err)
+		}
+		equal(t, got, "dn-wisp-1 title:1: matches denylist line 1", "dn-w2 @abc123 title:1: matches denylist line 1")
+		if strings.Join(asked, " ") != strings.Join(c.want, " ") {
+			t.Errorf("%s: bd history ran for %v, want %v", name, asked, c.want)
+		}
+	}
+}
+
+// TestBeadsCommittedReadOnceOnlyForWisps: the committed IDs are read once a
+// scan, and not at all for a ledger with no wisp, whose scan they cannot
+// shorten.
+func TestBeadsCommittedReadOnceOnlyForWisps(t *testing.T) {
+	d := denylist(t, "acme\n")
+	for name, c := range map[string]struct {
+		export, list string
+		want         int
+	}{
+		"two wisps": {`{"_type":"issue","id":"dn-1"}` + "\n" + `{"_type":"issue","id":"dn-w1","ephemeral":true}` + "\n" + `{"_type":"issue","id":"dn-w2","ephemeral":true}` + "\n",
+			`[{"id":"dn-1"},{"id":"dn-w1","ephemeral":true},{"id":"dn-w2","ephemeral":true}]`, 1},
+		"no wisp":                  {`{"_type":"issue","id":"dn-1"}` + "\n", `[{"id":"dn-1"}]`, 0},
+		"ephemeral in export only": {`{"_type":"issue","id":"dn-1","ephemeral":true}` + "\n", `[{"id":"dn-1"}]`, 0},
+	} {
+		bd := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch args[0] {
+			case "export":
+				return []byte(c.export), nil
+			case "count":
+				return []byte(`{"count":1}`), nil
+			case "list":
+				return []byte(c.list), nil
+			case "history":
+				return []byte(`[{"CommitHash":"abc123","Issue":{"id":"` + args[1] + `"}}]`), nil
+			}
+			return nil, fmt.Errorf("unexpected bd %v", args)
+		}
+		n := 0
+		committed := func(context.Context) (map[string]bool, error) {
+			n++
+			return map[string]bool{"dn-1": true}, nil
+		}
+		if _, err := BeadsWithCommitted(context.Background(), t.TempDir(), d, bd, committed); err != nil {
+			t.Fatalf("%s: Beads = %v", name, err)
+		}
+		if n != c.want {
+			t.Errorf("%s: the committed IDs were read %d time(s), want %d", name, n, c.want)
+		}
+	}
+}
+
+// TestBeadsCommittedKeepsNonWispRefusal: committed IDs that leave out an
+// issue skip only a wisp's history. An issue the export or the list does not
+// call ephemeral still has its history read, and none is still refused.
+func TestBeadsCommittedKeepsNonWispRefusal(t *testing.T) {
+	d := denylist(t, "acme\n")
+	for name, export := range map[string]string{
+		"not ephemeral":            `{"_type":"issue","id":"dn-1","notes":"fine"}` + "\n",
+		"ephemeral in export only": `{"_type":"issue","id":"dn-1","ephemeral":true,"notes":"fine"}` + "\n",
+	} {
+		asked := false
+		bd := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch args[0] {
+			case "export":
+				return []byte(export), nil
+			case "count":
+				return []byte(`{"count":1}`), nil
+			case "list":
+				return []byte(`[{"id":"dn-1"}]`), nil
+			case "history":
+				asked = true
+				return []byte(`null`), nil
+			}
+			return nil, fmt.Errorf("unexpected bd %v", args)
+		}
+		none := func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }
+		_, err := BeadsWithCommitted(context.Background(), t.TempDir(), d, bd, none)
+		if !asked || err == nil || !strings.Contains(err.Error(), "no committed version") {
+			t.Errorf("%s: history read %v, err %v; want the no-committed-version refusal", name, asked, err)
+		}
+	}
+}
+
+// TestDoltCommittedIDs: the IDs come from one query, and output that lacks
+// the row the query always returns is not read as "nothing committed".
+func TestDoltCommittedIDs(t *testing.T) {
+	for out, want := range map[string]string{
+		`{"rows": [{"id":""},{"id":"dn-1"},{"id":"dn-w2"}]}`: "dn-1 dn-w2",
+		`{"rows": [{"id":""}]}`:                              "",
+		`{}`:                                                 "error",
+		`{"rows": [{"id":"dn-1"}]}`:                          "error",
+		`{"rows": [{"id":""},{"issue_id":"dn-1"}]}`:          "error",
+		`not json`:                                           "error",
+	} {
+		calls := 0
+		dolt := func(_ context.Context, dir string, args ...string) ([]byte, error) {
+			calls++
+			if dir != "/db" || len(args) != 5 || args[0] != "sql" || !strings.Contains(args[4], "dolt_history_issues") || !strings.Contains(args[4], "dolt_history_wisps") {
+				return nil, fmt.Errorf("unexpected dolt in %s: %v", dir, args)
+			}
+			return []byte(out), nil
+		}
+		ids, err := DoltCommittedIDs("/db", dolt)(context.Background())
+		var got []string
+		for id := range ids {
+			got = append(got, id)
+		}
+		sort.Strings(got)
+		g := strings.Join(got, " ")
+		if err != nil {
+			g = "error"
+		}
+		if g != want || calls != 1 {
+			t.Errorf("%s: got %q (%v) in %d call(s), want %q in 1", out, g, err, calls, want)
+		}
+	}
+}
+
 // TestBeadsEphemeralWithHistoryIsAnIssue: an issue flagged ephemeral that
 // has committed versions is a committed issue, not a wisp: bd count counts
 // it (a row in the issues table with its flag set, as an import or direct

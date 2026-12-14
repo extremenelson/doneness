@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/extremenelson/doneness/internal/leak"
 )
 
 // The ledger guard end to end: real bd, dolt and bops, an isolated HOME and
@@ -163,13 +166,36 @@ func TestLedgerGuardEndToEnd(t *testing.T) {
 
 	// A clean ledger publishes through the guard, a wisp in it included:
 	// bd keeps wisps out of commits, so the scope check and the scan pass.
-	e.must(e.led, "bd", "create", "a clean issue", "--quiet")
-	e.must(e.led, "bd", "create", "a clean wisp", "--ephemeral", "--quiet")
+	issue := strings.TrimSpace(e.must(e.led, "bd", "create", "a clean issue", "--silent"))
+	wisp := strings.TrimSpace(e.must(e.led, "bd", "create", "a clean wisp", "--ephemeral", "--silent"))
 	e.must(e.led, "bd", "dolt", "push")
 	clean := e.refs(t)
 	if !strings.Contains(clean, "refs/dolt/data") {
 		t.Fatalf("the clean push did not reach the remote:\n%s", clean)
 	}
+
+	// The guard's committed-IDs query, run by the real dolt on a real bd
+	// ledger, names the issue and leaves out the wisp, so the guard skips
+	// the wisp's history call rather than falling back to every issue's.
+	t.Run("committed IDs", func(t *testing.T) {
+		if _, err := exec.LookPath("dolt"); err != nil {
+			t.Skip("dolt not on PATH")
+		}
+		db, err := filepath.Glob(filepath.Join(e.led, ".beads", "embeddeddolt", "*", ".dolt"))
+		if err != nil || len(db) != 1 {
+			t.Fatalf("expected one embedded database, got %v (%v)", db, err)
+		}
+		dolt := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+			cmd := exec.CommandContext(ctx, "dolt", args...)
+			cmd.Dir = dir
+			cmd.Env = e.env
+			return cmd.Output()
+		}
+		ids, err := leak.DoltCommittedIDs(filepath.Dir(db[0]), dolt)(context.Background())
+		if err != nil || issue == "" || wisp == "" || !ids[issue] || ids[wisp] {
+			t.Errorf("committed IDs = %v, %v; want %q in and %q out", ids, err, issue, wisp)
+		}
+	})
 
 	id := strings.TrimSpace(e.must(e.led, "bd", "create", plantedText, "--silent"))
 	if id == "" {

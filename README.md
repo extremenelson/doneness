@@ -169,7 +169,11 @@ the exception: bd keeps them out of Dolt's commits, so a push does not carry
 them, `bd count` leaves them out, and a wisp with no committed version is not
 refused. An issue is a wisp only when both `bd export` and `bd list` mark it
 ephemeral and it has no committed version. Its text is still scanned, and one
-the export leaves out is still refused. A
+the export leaves out is still refused. With `dolt` on `PATH`, the
+publish-time guard reads which issues have a committed version in one query,
+so a wisp costs it no `bd history` call; the `beads` mode, and the guard
+without `dolt`, run one per issue (see the timing below). If that query
+cannot be read, the guard warns and reads every issue's history. A
 refusal also lists any findings the scan made before it stopped; the `beads`
 mode then exits 1, as for any finding.
 
@@ -452,8 +456,9 @@ the guard was in place is already public. What the checks do not see:
   prompt would give), a new branch's whole history is scanned, and one leak
   already public blocks it.
 
-Each `beads` scan calls `bd history` once per issue, about 0.2 seconds each, so
-a ledger of a few hundred issues takes about a minute.
+Each `beads` scan calls `bd history` once per issue, about 0.15 to 0.2 seconds
+each, so a ledger of a few hundred issues takes about a minute. The
+publish-time guard with `dolt` on `PATH` makes no such call for a wisp.
 
 ## `doneness new`
 
