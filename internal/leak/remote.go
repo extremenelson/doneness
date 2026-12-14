@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -255,56 +255,308 @@ func readLine(in io.Reader) (string, error) {
 	}
 }
 
-// ReceivePack is the command that connects to git-receive-pack at rawURL:
-// `git receive-pack <path>` for a local path or file:// URL, and the ssh
-// command git itself would run for ssh:// (GIT_SSH_COMMAND, else GIT_SSH,
-// else sshCommand, from core.sshCommand, else ssh). Other transports are
-// refused, which fails the push.
-func ReceivePack(rawURL, sshCommand string) ([]string, error) {
-	if strings.HasPrefix(rawURL, "/") {
-		return []string{"git", "receive-pack", rawURL}, nil
+// remote is a push destination as git's connect.c reads it: a local path,
+// or an ssh host, port and path.
+type remote struct {
+	ssh              bool
+	host, port, path string
+}
+
+// parseRemote splits rawURL the way git's parse_connect_url and
+// get_host_and_port do, so the helper connects where git itself would: a
+// scheme:// URL is percent-decoded whole (%XX, but not %00 or a malformed
+// escape), nothing is cut at ? or #, the path starts at the first / after
+// the host (after a bracketed [host]), and a path of /~… drops its /.
+// Other transports, and the scp form host:path, are refused.
+func parseRemote(rawURL string) (remote, error) {
+	scheme, rest, ok := strings.Cut(rawURL, "://")
+	if !ok {
+		if strings.HasPrefix(rawURL, "/") {
+			return remote{path: rawURL}, nil
+		}
+		return remote{}, fmt.Errorf("the doneness:: transport carries ssh:// and file:// remotes, not %q; "+
+			"use a git+ssh:// remote for the ledger", rawURL)
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return nil, fmt.Errorf("reading the remote URL: %w", err)
-	}
-	switch u.Scheme {
+	rest = urlDecode(rest)
+	switch scheme {
 	case "file":
-		return []string{"git", "receive-pack", u.Path}, nil
-	case "ssh":
-		host := u.Hostname()
-		if host == "" || strings.HasPrefix(host, "-") || u.Path == "" {
-			return nil, fmt.Errorf("unusable ssh URL %q", rawURL)
+		if !strings.HasPrefix(rest, "/") {
+			return remote{}, fmt.Errorf("unusable file URL %q: it names a host", rawURL)
 		}
-		if u.User != nil {
-			if strings.HasPrefix(u.User.Username(), "-") {
-				return nil, fmt.Errorf("unusable ssh URL %q", rawURL)
-			}
-			host = u.User.Username() + "@" + host
-		}
-		var args []string
-		if p := u.Port(); p != "" {
-			args = append(args, "-p", p)
-		}
-		args = append(args, host, "git-receive-pack "+sq(u.Path))
-		if c := os.Getenv("GIT_SSH_COMMAND"); c != "" {
-			sshCommand = c
-		} else if p := os.Getenv("GIT_SSH"); p != "" {
-			return append([]string{p}, args...), nil
-		}
-		if sshCommand != "" {
-			// As git does: the command is shell text, the arguments follow.
-			return append([]string{"/bin/sh", "-c", sshCommand + ` "$@"`, sshCommand}, args...), nil
-		}
-		return append([]string{"ssh"}, args...), nil
+		return remote{path: rest}, nil
+	case "ssh", "git+ssh", "ssh+git":
 	default:
-		return nil, fmt.Errorf("the doneness:: transport carries ssh:// and file:// remotes, not %q; "+
-			"use a git+ssh:// remote for the ledger", u.Scheme)
+		return remote{}, fmt.Errorf("the doneness:: transport carries ssh:// and file:// remotes, not %q; "+
+			"use a git+ssh:// remote for the ledger", scheme)
+	}
+	from := 0
+	if _, end, ok := bracketedHost(rest); ok {
+		from = end
+	}
+	i := strings.IndexByte(rest[from:], '/')
+	if i < 0 {
+		return remote{}, fmt.Errorf("unusable ssh URL %q: no path", rawURL)
+	}
+	i += from
+	r := remote{ssh: true, path: rest[i:]}
+	if len(r.path) > 1 && r.path[1] == '~' {
+		r.path = r.path[1:]
+	}
+	r.host, r.port = hostAndPort(rest[:i])
+	if r.host == "" || strings.HasPrefix(r.host, "-") {
+		return remote{}, fmt.Errorf("unusable ssh URL %q", rawURL)
+	}
+	return r, nil
+}
+
+// bracketedHost finds a [host] as git's host_end does: at the start of s, or
+// just after the first "@[" anywhere in it. start is the index of [ and end
+// that of the matching ].
+func bracketedHost(s string) (start, end int, ok bool) {
+	if i := strings.Index(s, "@["); i >= 0 {
+		start = i + 1
+	}
+	if start >= len(s) || s[start] != '[' {
+		return 0, 0, false
+	}
+	j := strings.IndexByte(s[start+1:], ']')
+	if j < 0 {
+		return 0, 0, false
+	}
+	return start, start + 1 + j, true
+}
+
+// hostAndPort splits [user@]host[:port] as git's get_host_and_port and
+// get_port do: brackets are removed, and what follows a colon is the port
+// only when it is a number below 65536.
+func hostAndPort(s string) (host, port string) {
+	host, rest := s, s
+	start, end, bracketed := bracketedHost(s)
+	if bracketed {
+		host, rest = s[:start]+s[start+1:end], s[end+1:]
+	}
+	if c := strings.IndexByte(rest, ':'); c >= 0 {
+		p := rest[c+1:]
+		if validPort(p) {
+			port = p
+		}
+		if !bracketed && (port != "" || p == "") {
+			host = s[:c]
+		}
+	}
+	if port == "" {
+		if c := strings.IndexByte(host, ':'); c >= 0 && validPort(host[c+1:]) {
+			host, port = host[:c], host[c+1:]
+		}
+	}
+	return host, port
+}
+
+// validPort is git's test of a port: all of p a number, 0 to 65535.
+func validPort(p string) bool {
+	n, err := strconv.ParseInt(strings.TrimLeft(p, " \t\n\v\f\r"), 10, 64)
+	return err == nil && n >= 0 && n < 65536
+}
+
+// urlDecode is git's url_decode for the part of a URL after its scheme:
+// each %XX becomes its byte, except %00 and an escape that is not hex.
+func urlDecode(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if v, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil && v > 0 {
+				b.WriteByte(byte(v))
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// CheckRemoteURL reports whether the helper can connect to rawURL.
+func CheckRemoteURL(rawURL string) error {
+	_, err := parseRemote(rawURL)
+	return err
+}
+
+// SSHConfig is the git configuration git's ssh transport reads besides the
+// environment: core.sshCommand and ssh.variant.
+type SSHConfig struct {
+	Command, Variant string
+}
+
+// Probe runs argv with no input or output and reports whether it exited 0.
+// git runs `<ssh> -G [-p <port>] <host>` this way to tell whether an ssh
+// program it does not know by name takes OpenSSH's options.
+type Probe func(argv []string) bool
+
+// The ssh variants git knows (connect.c's enum ssh_variant).
+const (
+	variantAuto = iota
+	variantSimple
+	variantSSH
+	variantPlink
+	variantPutty
+	variantTortoisePlink
+)
+
+// ReceivePack is the command that connects to git-receive-pack at rawURL, as
+// git's connect.c builds it: `git receive-pack <path>` for a local path or
+// file:// URL; for ssh, the ssh program from GIT_SSH_COMMAND, else
+// core.sshCommand (cfg.Command), both run as shell text, else GIT_SSH, else
+// ssh. Its variant comes from GIT_SSH_VARIANT, else ssh.variant
+// (cfg.Variant), else (or where either says auto) the program's name; a
+// program git does not know by
+// name is probed with -G, and one that fails it (or has no probe) is the
+// simple variant, which takes no port. Other transports are refused, which
+// fails the push. An empty GIT_SSH_COMMAND or GIT_SSH counts as unset.
+func ReceivePack(rawURL string, cfg SSHConfig, probe Probe) ([]string, error) {
+	r, err := parseRemote(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if !r.ssh {
+		return []string{"git", "receive-pack", r.path}, nil
+	}
+	ssh, shell := os.Getenv("GIT_SSH_COMMAND"), true
+	if ssh == "" {
+		ssh = cfg.Command
+	}
+	if ssh == "" {
+		ssh, shell = os.Getenv("GIT_SSH"), false
+	}
+	if ssh == "" {
+		ssh = "ssh"
+	}
+	prog := []string{ssh}
+	if shell {
+		// As git does: the command is shell text, the arguments follow.
+		prog = []string{"/bin/sh", "-c", ssh + ` "$@"`, ssh}
+	}
+	variant := sshVariant(ssh, shell, cfg.Variant)
+	if variant == variantAuto {
+		variant = variantSimple
+		detect := append(append(append([]string{}, prog...), "-G"), portArgs(variantSSH, r.port)...)
+		if probe != nil && probe(append(detect, r.host)) {
+			variant = variantSSH
+		}
+	}
+	if variant == variantSimple && r.port != "" {
+		return nil, fmt.Errorf("the ssh program %q is the simple variant, which does not take a port, so %q cannot be reached; "+
+			"set ssh.variant or GIT_SSH_VARIANT as git's documentation says", ssh, rawURL)
+	}
+	argv := prog
+	if variant == variantTortoisePlink {
+		argv = append(argv, "-batch")
+	}
+	argv = append(argv, portArgs(variant, r.port)...)
+	return append(argv, r.host, "git-receive-pack "+sq(r.path)), nil
+}
+
+// portArgs is the port option for an ssh variant, as git's push_ssh_options
+// gives it.
+func portArgs(variant int, port string) []string {
+	switch {
+	case port == "":
+		return nil
+	case variant == variantSSH:
+		return []string{"-p", port}
+	default:
+		return []string{"-P", port}
 	}
 }
 
-// sq quotes s for a POSIX shell, as git quotes the path it sends over ssh.
-func sq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+// sshVariant is git's determine_ssh_variant: GIT_SSH_VARIANT, else
+// ssh.variant, else (and also when either is auto) the program's base name
+// (from the first word of a command line), else variantAuto.
+func sshVariant(ssh string, cmdline bool, configured string) int {
+	v, ok := os.LookupEnv("GIT_SSH_VARIANT")
+	if !ok && configured != "" {
+		v, ok = configured, true
+	}
+	if ok && v != "auto" {
+		switch v {
+		case "plink":
+			return variantPlink
+		case "putty":
+			return variantPutty
+		case "tortoiseplink":
+			return variantTortoisePlink
+		case "simple":
+			return variantSimple
+		default:
+			return variantSSH
+		}
+	}
+	name := ssh
+	if cmdline {
+		if name, ok = firstWord(ssh); !ok {
+			return variantAuto
+		}
+	}
+	switch base := strings.ToLower(filepath.Base(name)); base {
+	case "ssh", "ssh.exe":
+		return variantSSH
+	case "plink", "plink.exe":
+		return variantPlink
+	case "tortoiseplink", "tortoiseplink.exe":
+		return variantTortoisePlink
+	}
+	return variantAuto
+}
+
+// firstWord is the first argument git's split_cmdline gives for s (quotes
+// and backslashes as it reads them, and only space, \t, \n and \r as
+// space, as git's isspace has it), and false where it refuses s for an
+// unclosed quote or a trailing backslash.
+func firstWord(s string) (string, bool) {
+	var b strings.Builder
+	var quoted byte
+	done := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quoted == 0 && strings.IndexByte(" \t\n\r", c) >= 0:
+			done = true
+		case quoted == 0 && (c == '\'' || c == '"'):
+			quoted = c
+		case c == quoted:
+			quoted = 0
+		default:
+			if c == '\\' && quoted != '\'' {
+				i++
+				if i == len(s) {
+					return "", false
+				}
+				c = s[i]
+			}
+			if !done {
+				b.WriteByte(c)
+			}
+		}
+	}
+	return b.String(), quoted == 0
+}
+
+// sq quotes s for a POSIX shell as git's sq_quote_buf does, ' and ! included,
+// for the path it sends over ssh.
+func sq(s string) string {
+	var b strings.Builder
+	b.WriteByte('\'')
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c == '\'' || c == '!' {
+			b.WriteString(`'\`)
+			b.WriteByte(c)
+			b.WriteByte('\'')
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
 
 // LocalRepoEnv lists the variables that point git at a repository; they are
 // cleared before running anything for a helper, which git starts with
@@ -315,17 +567,51 @@ var LocalRepoEnv = []string{
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX",
 	"GIT_GRAFT_FILE", "GIT_NAMESPACE", "GIT_SHALLOW_FILE", "GIT_CONFIG",
 	"GIT_IMPLICIT_WORK_TREE", "GIT_INTERNAL_SUPER_PREFIX", "GIT_QUARANTINE_PATH",
+	"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_NO_REPLACE_OBJECTS",
+	"GIT_REPLACE_REF_BASE",
 }
 
-// SSHCommand reads core.sshCommand from the git configuration in effect for
-// gitDir, or "" when it is unset.
-func SSHCommand(gitDir string) string {
-	cmd := exec.Command("git", "--git-dir", gitDir, "config", "--get", "core.sshCommand")
-	out, err := cmd.Output()
+// ReadSSHConfig reads core.sshCommand and ssh.variant from the git
+// configuration in effect for gitDir; an unset one is "". An ssh.variant
+// that is set but empty is "ssh", the variant git reads it as. A key written
+// with no value at all (no =) is an error, as it is to git, which refuses
+// to connect.
+func ReadSSHConfig(gitDir string) (SSHConfig, error) {
+	command, _, err := gitConfigValue(gitDir, "core.sshCommand")
 	if err != nil {
-		return ""
+		return SSHConfig{}, err
 	}
-	return strings.TrimSpace(string(out))
+	variant, set, err := gitConfigValue(gitDir, "ssh.variant")
+	if err != nil {
+		return SSHConfig{}, err
+	}
+	if set && variant == "" {
+		variant = "ssh"
+	}
+	return SSHConfig{Command: command, Variant: variant}, nil
+}
+
+// gitConfigValue is the last value of key in the git configuration for
+// gitDir, and whether it is set. `git config --null --get-regexp` writes
+// each entry as the key, then a newline and the value only when there is
+// one, then a NUL; plain --get prints an empty line for both an empty and a
+// missing value, which git itself tells apart.
+func gitConfigValue(gitDir, key string) (string, bool, error) {
+	pattern := "^" + strings.ReplaceAll(key, ".", `\.`) + "$"
+	out, err := exec.Command("git", "--git-dir", gitDir, "config", "--null", "--get-regexp", pattern).Output()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("reading %s from the git config: %w", key, err)
+	}
+	entries := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
+	_, value, ok := strings.Cut(entries[len(entries)-1], "\n")
+	if !ok {
+		return "", false, fmt.Errorf("%s in the git config has no value, which git refuses", key)
+	}
+	return value, true, nil
 }
 
 // ParsePushRules reads `git config --get-regexp` output for

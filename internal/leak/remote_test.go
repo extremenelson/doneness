@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -67,33 +68,92 @@ func TestHelperSession(t *testing.T) {
 	}
 }
 
+// unsetSSHEnv clears the variables git's ssh transport reads, for the test.
+func unsetSSHEnv(t *testing.T) {
+	for _, k := range []string{"GIT_SSH_COMMAND", "GIT_SSH", "GIT_SSH_VARIANT"} {
+		t.Setenv(k, "")
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestReceivePack(t *testing.T) {
-	t.Setenv("GIT_SSH_COMMAND", "")
-	t.Setenv("GIT_SSH", "")
+	unsetSSHEnv(t)
+	sh := func(c string, rest ...string) []string {
+		return append([]string{"/bin/sh", "-c", c + ` "$@"`, c}, rest...)
+	}
 	for _, tc := range []struct {
-		url, sshCommand string
-		env             map[string]string
-		want            []string
-		err             string
+		url   string
+		cfg   SSHConfig
+		env   map[string]string
+		probe bool // the -G probe's result, for a program git does not know
+		want  []string
+		err   string
 	}{
 		{url: "file:///srv/r.git", want: []string{"git", "receive-pack", "/srv/r.git"}},
-		{url: "/srv/r.git", want: []string{"git", "receive-pack", "/srv/r.git"}},
+		{url: "file:///srv/r%2Bx.git?a#b", want: []string{"git", "receive-pack", "/srv/r+x.git?a#b"}},
+		{url: "/srv/r%2B.git", want: []string{"git", "receive-pack", "/srv/r%2B.git"}},
+		{url: "file://host/r.git", err: "names a host"},
 		{url: "ssh://git@github.com/o/r.git", want: []string{"ssh", "git@github.com", "git-receive-pack '/o/r.git'"}},
-		{url: "ssh://h:2222/it's.git", want: []string{"ssh", "-p", "2222", "h", `git-receive-pack '/it'\''s.git'`}},
-		{url: "ssh://h/r.git", sshCommand: "ssh -i k", want: []string{"/bin/sh", "-c", `ssh -i k "$@"`, "ssh -i k", "h", "git-receive-pack '/r.git'"}},
-		{url: "ssh://h/r.git", sshCommand: "ignored", env: map[string]string{"GIT_SSH_COMMAND": "myssh"}, want: []string{"/bin/sh", "-c", `myssh "$@"`, "myssh", "h", "git-receive-pack '/r.git'"}},
-		{url: "ssh://h/r.git", env: map[string]string{"GIT_SSH": "/opt/ssh"}, want: []string{"/opt/ssh", "h", "git-receive-pack '/r.git'"}},
+		{url: "ssh://h:2222/it's!.git", want: []string{"ssh", "-p", "2222", "h", `git-receive-pack '/it'\''s'\!'.git'`}},
+		// The path as git's connect.c takes it: decoded whole, ? and # kept,
+		// %00 and a malformed escape left alone, /~ dropping its /.
+		{url: "ssh://h/repo%2Bx.git", want: []string{"ssh", "h", "git-receive-pack '/repo+x.git'"}},
+		{url: "ssh://h/r#1.git", want: []string{"ssh", "h", "git-receive-pack '/r#1.git'"}},
+		{url: "ssh://h/r.git?x=1", want: []string{"ssh", "h", "git-receive-pack '/r.git?x=1'"}},
+		{url: "ssh://h/a%zz%00%2", want: []string{"ssh", "h", "git-receive-pack '/a%zz%00%2'"}},
+		{url: "ssh://h/~me/r.git", want: []string{"ssh", "h", "git-receive-pack '~me/r.git'"}},
+		{url: "git+ssh://u%41@h/r.git", want: []string{"ssh", "uA@h", "git-receive-pack '/r.git'"}},
+		{url: "ssh://u@[::1]:22/r.git", want: []string{"ssh", "-p", "22", "u@::1", "git-receive-pack '/r.git'"}},
+		{url: "ssh://[h/x]/r.git", want: []string{"ssh", "h/x", "git-receive-pack '/r.git'"}},
+		{url: "ssh://h:/r.git", want: []string{"ssh", "h", "git-receive-pack '/r.git'"}},
+		{url: "ssh://h:x/r.git", want: []string{"ssh", "h:x", "git-receive-pack '/r.git'"}},
+		{url: "ssh://h", err: "no path"},
 		{url: "ssh://-oProxyCommand=x/r.git", err: "unusable ssh URL"},
 		{url: "ssh://-oProxyCommand=x@h/r.git", err: "unusable ssh URL"},
+		{url: "ssh://[-oProxyCommand=x]/r.git", err: "unusable ssh URL"},
+		{url: "ssh:///r.git", err: "unusable ssh URL"},
 		{url: "https://github.com/o/r.git", err: `not "https"`},
+		{url: "git@h:r.git", err: "not"},
+
+		// The program, in git's order: GIT_SSH_COMMAND, core.sshCommand,
+		// GIT_SSH, ssh.
+		{url: "ssh://h/r.git", cfg: SSHConfig{Command: "ssh -i k"}, want: sh("ssh -i k", "h", "git-receive-pack '/r.git'")},
+		{url: "ssh://h/r.git", cfg: SSHConfig{Command: "ssh -i k"}, env: map[string]string{"GIT_SSH_COMMAND": "ssh -v"}, want: sh("ssh -v", "h", "git-receive-pack '/r.git'")},
+		{url: "ssh://h/r.git", cfg: SSHConfig{Command: "ssh -i k"}, env: map[string]string{"GIT_SSH": "/opt/ssh"}, want: sh("ssh -i k", "h", "git-receive-pack '/r.git'")},
+		{url: "ssh://h:22/r.git", env: map[string]string{"GIT_SSH": "/opt/ssh"}, want: []string{"/opt/ssh", "-p", "22", "h", "git-receive-pack '/r.git'"}},
+		// An empty GIT_SSH_COMMAND or GIT_SSH counts as unset.
+		{url: "ssh://h/r.git", cfg: SSHConfig{Command: "ssh -i k"}, env: map[string]string{"GIT_SSH_COMMAND": ""}, want: sh("ssh -i k", "h", "git-receive-pack '/r.git'")},
+		{url: "ssh://h/r.git", env: map[string]string{"GIT_SSH": ""}, want: []string{"ssh", "h", "git-receive-pack '/r.git'"}},
+
+		// The variant: by name, then probed.
+		{url: "ssh://h:22/r.git", env: map[string]string{"GIT_SSH": "/opt/PLINK.EXE"}, want: []string{"/opt/PLINK.EXE", "-P", "22", "h", "git-receive-pack '/r.git'"}},
+		{url: "ssh://h:22/r.git", env: map[string]string{"GIT_SSH": "/opt/tortoiseplink"}, want: []string{"/opt/tortoiseplink", "-batch", "-P", "22", "h", "git-receive-pack '/r.git'"}},
+		{url: "ssh://h:22/r.git", cfg: SSHConfig{Command: `"/opt/my dir/plink" -v`}, want: sh(`"/opt/my dir/plink" -v`, "-P", "22", "h", "git-receive-pack '/r.git'")},
+		{url: "ssh://h:22/r.git", env: map[string]string{"GIT_SSH": "/opt/myssh"}, probe: true, want: []string{"/opt/myssh", "-p", "22", "h", "git-receive-pack '/r.git'"}},
+		{url: "ssh://h:22/r.git", env: map[string]string{"GIT_SSH": "/opt/myssh"}, err: "simple variant"},
+		{url: "ssh://h/r.git", env: map[string]string{"GIT_SSH": "/opt/myssh"}, want: []string{"/opt/myssh", "h", "git-receive-pack '/r.git'"}},
+		{url: "ssh://h:22/r.git", cfg: SSHConfig{Command: `"unclosed`}, err: "simple variant"},
+		// Set by GIT_SSH_VARIANT, else ssh.variant.
+		{url: "ssh://h:22/r.git", cfg: SSHConfig{Variant: "putty"}, env: map[string]string{"GIT_SSH": "/opt/myssh"}, want: []string{"/opt/myssh", "-P", "22", "h", "git-receive-pack '/r.git'"}},
+		{url: "ssh://h:22/r.git", cfg: SSHConfig{Variant: "putty"}, env: map[string]string{"GIT_SSH_VARIANT": "ssh"}, want: []string{"ssh", "-p", "22", "h", "git-receive-pack '/r.git'"}},
+		{url: "ssh://h:22/r.git", env: map[string]string{"GIT_SSH_VARIANT": "simple"}, err: "simple variant"},
+		// An empty GIT_SSH_VARIANT is the ssh variant, as any value git does
+		// not know is.
+		{url: "ssh://h:22/r.git", cfg: SSHConfig{Variant: "putty"}, env: map[string]string{"GIT_SSH": "/opt/myssh", "GIT_SSH_VARIANT": ""}, want: []string{"/opt/myssh", "-p", "22", "h", "git-receive-pack '/r.git'"}},
+		// auto still goes on to the name, and probes only an unknown one.
+		{url: "ssh://h:22/r.git", env: map[string]string{"GIT_SSH_VARIANT": "auto"}, want: []string{"ssh", "-p", "22", "h", "git-receive-pack '/r.git'"}},
+		{url: "ssh://h:22/r.git", cfg: SSHConfig{Variant: "auto"}, env: map[string]string{"GIT_SSH": "/opt/plink"}, want: []string{"/opt/plink", "-P", "22", "h", "git-receive-pack '/r.git'"}},
+		{url: "ssh://h:22/r.git", env: map[string]string{"GIT_SSH": "/opt/myssh", "GIT_SSH_VARIANT": "auto"}, probe: true, want: []string{"/opt/myssh", "-p", "22", "h", "git-receive-pack '/r.git'"}},
 	} {
 		for k, v := range tc.env {
 			t.Setenv(k, v)
 		}
-		got, err := ReceivePack(tc.url, tc.sshCommand)
-		for k := range tc.env {
-			t.Setenv(k, "")
-		}
+		var probed []string
+		probe := func(argv []string) bool { probed = argv; return tc.probe }
+		got, err := ReceivePack(tc.url, tc.cfg, probe)
+		unsetSSHEnv(t)
 		if tc.err != "" {
 			if err == nil || !strings.Contains(err.Error(), tc.err) {
 				t.Errorf("ReceivePack(%q) = %q, %v; want error %q", tc.url, got, err, tc.err)
@@ -101,7 +161,118 @@ func TestReceivePack(t *testing.T) {
 			continue
 		}
 		if err != nil || !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("ReceivePack(%q, %q) = %q, %v; want %q", tc.url, tc.sshCommand, got, err, tc.want)
+			t.Errorf("ReceivePack(%q, %+v, %v) = %q, %v; want %q", tc.url, tc.cfg, tc.env, got, err, tc.want)
+		}
+		if tc.probe && len(probed) == 0 {
+			t.Errorf("ReceivePack(%q, %v) did not probe the ssh program", tc.url, tc.env)
+		}
+	}
+}
+
+func TestReceivePackProbe(t *testing.T) {
+	unsetSSHEnv(t)
+	var probed []string
+	_, _ = ReceivePack("ssh://h:22/r.git", SSHConfig{Command: "myssh -x"}, func(argv []string) bool { probed = argv; return true })
+	if want := []string{"/bin/sh", "-c", `myssh -x "$@"`, "myssh -x", "-G", "-p", "22", "h"}; !reflect.DeepEqual(probed, want) {
+		t.Errorf("probe ran %q, want %q", probed, want)
+	}
+	probed = nil
+	_, _ = ReceivePack("ssh://h:22/r.git", SSHConfig{}, func(argv []string) bool { probed = argv; return true })
+	if probed != nil {
+		t.Errorf("probed %q for ssh, which git knows by name", probed)
+	}
+	_, _ = ReceivePack("ssh://h:22/r.git", SSHConfig{Variant: "auto"}, func(argv []string) bool { probed = argv; return true })
+	if probed != nil {
+		t.Errorf("probed %q for ssh with ssh.variant=auto; git still knows it by name", probed)
+	}
+	if _, err := ReceivePack("ssh://h:22/r.git", SSHConfig{Command: "myssh"}, nil); err == nil {
+		t.Error("with no probe, an unknown program with a port was accepted")
+	}
+}
+
+func TestReadSSHConfig(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not on PATH")
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	dir := t.TempDir()
+	gitDir := filepath.Join(dir, ".git")
+	run := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command(git, append([]string{"--git-dir", gitDir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	if out, err := exec.Command(git, "init", "-q", dir).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	if got, err := ReadSSHConfig(gitDir); err != nil || got != (SSHConfig{}) {
+		t.Errorf("unset = %+v, %v; want zero", got, err)
+	}
+	run("config", "core.sshCommand", "ssh -i k")
+	run("config", "ssh.variant", "plink")
+	if got, err := ReadSSHConfig(gitDir); err != nil || got != (SSHConfig{Command: "ssh -i k", Variant: "plink"}) {
+		t.Errorf("set = %+v, %v", got, err)
+	}
+	// git reads an empty ssh.variant as the ssh variant.
+	run("config", "ssh.variant", "")
+	if got, err := ReadSSHConfig(gitDir); err != nil || got.Variant != "ssh" {
+		t.Errorf("empty ssh.variant = %q, %v; want ssh", got.Variant, err)
+	}
+	// A key with no value at all (no =) is an error to git, which then
+	// refuses to connect; so does the helper.
+	for _, key := range []string{"ssh.variant", "core.sshCommand"} {
+		section, name, _ := strings.Cut(key, ".")
+		f, err := os.OpenFile(filepath.Join(gitDir, "config"), os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString("[" + section + "]\n\t" + name + "\n")
+		_ = f.Close()
+		if got, err := ReadSSHConfig(gitDir); err == nil || !strings.Contains(err.Error(), "no value") {
+			t.Errorf("a valueless %s = %+v, %v; want an error", key, got, err)
+		}
+		run("config", "--unset-all", key)
+	}
+}
+
+// TestLocalRepoEnv checks LocalRepoEnv against the list git itself clears
+// before it runs a transport.
+func TestLocalRepoEnv(t *testing.T) {
+	out, err := exec.Command("git", "rev-parse", "--local-env-vars").Output()
+	if err != nil {
+		t.Skipf("git rev-parse --local-env-vars: %v", err)
+	}
+	have := map[string]bool{}
+	for _, k := range LocalRepoEnv {
+		have[k] = true
+	}
+	for _, k := range strings.Fields(string(out)) {
+		if !have[k] {
+			t.Errorf("LocalRepoEnv lacks %s, which git clears", k)
+		}
+	}
+}
+
+func TestFirstWord(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+		ok       bool
+	}{
+		{"ssh -i k", "ssh", true},
+		{`"/a b/plink" -v`, "/a b/plink", true},
+		{`'/a\b' x`, `/a\b`, true},
+		{`/a\ b/ssh x`, "/a b/ssh", true},
+		{" ssh", "", true},
+		{"a\vb x", "a\vb", true}, // git's isspace is space, \t, \n and \r only
+		{`ssh "x`, "", false},
+		{`ssh x\`, "", false},
+	} {
+		got, ok := firstWord(tc.in)
+		if ok != tc.ok || ok && got != tc.want {
+			t.Errorf("firstWord(%q) = %q, %v; want %q, %v", tc.in, got, ok, tc.want, tc.ok)
 		}
 	}
 }
