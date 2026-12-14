@@ -136,6 +136,45 @@ func TestRemoteHelperRefusesWithoutLedger(t *testing.T) {
 	}
 }
 
+// TestRemoteHelperProbesOnlyAfterTheScan checks that a push the helper
+// refuses never runs the user's ssh program for git's variant probe.
+func TestRemoteHelperProbesOnlyAfterTheScan(t *testing.T) {
+	probed := false
+	old := probeSSH
+	probeSSH = func([]string) bool { probed = true; return true }
+	t.Cleanup(func() { probeSSH = old })
+	// Only GIT_SSH names the program, an unknown one, so the probe is
+	// reachable: nothing from the developer's environment or config.
+	for _, k := range []string{"GIT_SSH_COMMAND", "GIT_SSH_VARIANT"} {
+		t.Setenv(k, "")
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_SSH", "/opt/myssh")
+	if _, err := leak.ReceivePack("ssh://h:22/r.git", leak.SSHConfig{}, probeSSH); err != nil || !probed {
+		t.Fatalf("control: ReceivePack = %v, probed %v; the probe must be reachable here", err, probed)
+	}
+	probed = false
+	t.Setenv("GIT_DIR", t.TempDir())
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.WriteString("capabilities\nconnect git-receive-pack\n")
+	_ = w.Close()
+	var out, errb bytes.Buffer
+	err = remoteHelper([]string{"origin", "ssh://h:22/r.git"}, "", r, &out, &errb, nil)
+	if code(err) != 2 || !strings.Contains(errb.String(), "not a Dolt git-remote cache") {
+		t.Errorf("remoteHelper = %v: %s", err, errb.String())
+	}
+	if probed {
+		t.Error("the helper ran the ssh variant probe for a push it refused")
+	}
+}
+
 func code(err error) int {
 	if ec, ok := err.(exitCode); ok {
 		return int(ec)

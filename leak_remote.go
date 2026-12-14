@@ -50,15 +50,17 @@ func remoteHelper(args []string, listPath string, stdin *os.File, stdout, stderr
 	if gitDir == "" {
 		return fail(2, "git did not set GIT_DIR, so the pushing ledger is unknown")
 	}
-	sshCommand := leak.SSHCommand(gitDir)
+	sshConfig, err := leak.ReadSSHConfig(gitDir)
+	if err != nil {
+		return fail(2, "%v", err)
+	}
 	for _, k := range leak.LocalRepoEnv {
 		_ = os.Unsetenv(k)
 	}
 	if err := leak.HelperSession(stdin, stdout); err != nil {
 		return fail(2, "%v", err)
 	}
-	argv, err := leak.ReceivePack(target, sshCommand)
-	if err != nil {
+	if err := leak.CheckRemoteURL(target); err != nil {
 		return fail(2, "%v", err)
 	}
 	root, err := leak.LedgerRoot(gitDir)
@@ -84,6 +86,12 @@ func remoteHelper(args []string, listPath string, stdin *os.File, stdout, stderr
 	}
 	stop()
 
+	// Only now, for a push that will go ahead, may git's variant probe run
+	// the user's ssh program.
+	argv, err := leak.ReceivePack(target, sshConfig, probeSSH)
+	if err != nil {
+		return fail(2, "%v", err)
+	}
 	if err := leak.Connected(stdout); err != nil {
 		return fail(2, "%v", err)
 	}
@@ -94,6 +102,12 @@ func remoteHelper(args []string, listPath string, stdin *os.File, stdout, stderr
 	// stdin and stdout are git's connection; from here they carry the
 	// receive-pack protocol, so the transport takes them over whole.
 	return syscall.Exec(path, argv, os.Environ())
+}
+
+// probeSSH runs git's ssh variant test: argv with no input or output, true
+// when it exits 0. Tests replace it.
+var probeSSH = func(argv []string) bool {
+	return exec.Command(argv[0], argv[1:]...).Run() == nil
 }
 
 var errFound = errors.New("found")
@@ -428,7 +442,7 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 			missing++
 			continue
 		}
-		if _, err := leak.ReceivePack(u, ""); err != nil {
+		if err := leak.CheckRemoteURL(u); err != nil {
 			say("UNGUARDED %s: %v", r.Name, err)
 			missing++
 			continue
