@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -44,10 +47,11 @@ func RunBd(ctx context.Context, dir string, args ...string) ([]byte, error) {
 // whatever its flag says, and is counted. A wisp's current text is still
 // scanned, and one the export leaves out is still refused.
 //
-// Not covered: past versions of deleted issues, the history of comments,
-// memories, labels and dependencies, bd's other tables, Dolt branches other
-// than the checked-out one, Dolt tags and Dolt's commit messages. The README
-// lists these limits.
+// Not covered here: past versions of deleted issues, the history of
+// comments, memories, labels and dependencies, bd's other tables, Dolt
+// branches other than the checked-out one, Dolt tags and Dolt's commit
+// messages. DoltHistory reads the history with the dolt CLI, and the push
+// guard runs it; the README lists what is left out where it does not run.
 func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding, error) {
 	out, err := bd(ctx, dir, "export", "--all")
 	if err != nil {
@@ -214,6 +218,172 @@ func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding
 	return findings, nil
 }
 
+// DoltHistory scans every committed row of every table in the Dolt database
+// at dbDir, as a Dolt push publishes it: each version of each row that any
+// commit on the checked-out branch holds, deleted issues and bd's other
+// tables included, and each commit's message, author and committer. It reads
+// dolt_diff_<table> for every table dolt_diff names, so a version is seen in
+// the commit that wrote it (to_ columns) and the one that replaced or
+// removed it (from_ columns). Uncommitted changes are left to Beads.
+//
+// A finding reads "dolt <table> <row> @<commit> <column>", where <row> is
+// the row's issue_id, id or name, and is reported once per table, row,
+// column, line and pattern, at the newest commit that holds it, so two leaks
+// alike in all of those show as one. A leak in an issue that reported, the
+// findings Beads made, already names is not repeated. Output the scan cannot
+// read is an error, not a clean result.
+func DoltHistory(ctx context.Context, dbDir string, d *Denylist, dolt DoltRunner, reported []Finding) ([]Finding, error) {
+	query := func(what, q string) ([]map[string]any, error) {
+		out, err := dolt(ctx, dbDir, "sql", "-r", "json", "-q", q)
+		if err != nil {
+			return nil, d.SafeErr(fmt.Errorf("reading the ledger's Dolt history (%s): %w", what, err))
+		}
+		// dolt prints {} for a query with no rows.
+		if string(bytes.TrimSpace(out)) == "{}" {
+			return nil, nil
+		}
+		// Numbers stay as dolt wrote them, so a row's numeric id reads as
+		// the integer it is, not in float notation.
+		var res struct{ Rows []map[string]any }
+		dec := json.NewDecoder(bytes.NewReader(out))
+		dec.UseNumber()
+		if err := dec.Decode(&res); err != nil {
+			return nil, d.SafeErr(fmt.Errorf("reading the ledger's Dolt history (%s): dolt's output is not JSON: %w", what, err))
+		}
+		if res.Rows == nil {
+			return nil, d.SafeErr(fmt.Errorf("reading the ledger's Dolt history (%s): no rows in dolt's output", what))
+		}
+		return res.Rows, nil
+	}
+
+	rows, err := query("tables", "SELECT DISTINCT table_name FROM dolt_diff WHERE commit_hash NOT IN ('WORKING','STAGED') ORDER BY table_name")
+	if err != nil {
+		return nil, err
+	}
+	// Every bd ledger commits its tables at init, so none means dolt's
+	// output is not what the scan expects.
+	if len(rows) == 0 {
+		return nil, errors.New("reading the ledger's Dolt history (tables): dolt_diff names no table")
+	}
+	var tables []string
+	for _, r := range rows {
+		t, _ := r["table_name"].(string)
+		// The name goes into a query, so it must be one that needs no quoting
+		// beyond the backticks.
+		if !plainTable.MatchString(t) {
+			return nil, errors.New("reading the ledger's Dolt history: dolt_diff names a table the scan cannot query")
+		}
+		tables = append(tables, t)
+	}
+
+	// Beads labels an issue's finding "<id> [@<commit> ]<field>"; without
+	// the commit it is the issues table's label here, less "dolt issues ".
+	byBeads := map[string]bool{}
+	for _, f := range reported {
+		if id, rest, ok := strings.Cut(f.Where, " @"); ok {
+			if _, field, ok := strings.Cut(rest, " "); ok {
+				f.Where = id + " " + field
+			}
+		}
+		byBeads[f.String()] = true
+	}
+	seen := map[string]bool{}
+	var findings []Finding
+	// add records fs, found in a version at commit, once per place: the
+	// key leaves the commit out, so only the newest version is reported.
+	add := func(label, commit string, fs []Finding) {
+		short := commit[:min(12, len(commit))]
+		for _, f := range fs {
+			k := f.String()
+			issue, isIssue := strings.CutPrefix(k, "dolt issues ")
+			if seen[k] || isIssue && byBeads[issue] {
+				continue
+			}
+			seen[k] = true
+			if short != "" {
+				f.Where = strings.Replace(f.Where, label, label+" @"+short, 1)
+			}
+			findings = append(findings, f)
+		}
+	}
+	for _, t := range tables {
+		rows, err := query(t, "SELECT * FROM `dolt_diff_"+t+"` WHERE to_commit NOT IN ('WORKING','STAGED') ORDER BY to_commit_date DESC")
+		if err != nil {
+			return findings, err
+		}
+		for _, r := range rows {
+			// A row's to_ and from_ columns are two versions of it, each
+			// held by its own commit.
+			toCommit, _ := r["to_commit"].(string)
+			fromCommit, _ := r["from_commit"].(string)
+			from, to := map[string]any{}, map[string]any{}
+			for k, v := range r {
+				if c, ok := strings.CutPrefix(k, "to_"); ok && c != "commit" && c != "commit_date" {
+					to[c] = v
+				} else if c, ok := strings.CutPrefix(k, "from_"); ok && c != "commit" && c != "commit_date" {
+					from[c] = v
+				}
+			}
+			// Each part is withheld on its own: a pattern anchored to a
+			// bare ID or table name would not match the joined label.
+			label := "dolt " + d.name(t)
+			if row := rowName(to, from); row != "" {
+				label += " " + safeRowName(d, row)
+			}
+			add(label, toCommit, walk(label, to, d))
+			add(label, fromCommit, walk(label, from, d))
+		}
+	}
+
+	// dolt_log lists the checked-out branch's commits, newest first.
+	rows, err = query("commits", "SELECT * FROM dolt_log")
+	if err != nil {
+		return findings, err
+	}
+	if len(rows) == 0 {
+		return findings, errors.New("reading the ledger's Dolt history (commits): dolt_log has no commit")
+	}
+	for _, r := range rows {
+		commit, _ := r["commit_hash"].(string)
+		if commit == "" {
+			return findings, errors.New("reading the ledger's Dolt history (commits): a commit without its hash")
+		}
+		delete(r, "commit_hash")
+		add("dolt commit", commit, walk("dolt commit", r, d))
+	}
+	return findings, nil
+}
+
+// plainTable matches a table name that is safe inside backticks in a query.
+var plainTable = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// rowName names a dolt_diff row by its issue_id, id or name, from either
+// version, or "" when it has none.
+func rowName(versions ...map[string]any) string {
+	for _, k := range []string{"issue_id", "id", "name"} {
+		for _, v := range versions {
+			if s := fmt.Sprint(v[k]); v[k] != nil && s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// safeRowName is row as a report may print it: withheld when the whole name
+// or any line of it matches, since a row name is free text, and quoted when
+// it holds a line break, so it cannot split a report line. The raw name is
+// checked before quoting, which would hide a match.
+func safeRowName(d *Denylist, row string) string {
+	if _, ok := d.match(row); ok || len(d.Scan("", row)) > 0 {
+		return "(name withheld)"
+	}
+	if strings.ContainsAny(row, "\r\n") {
+		return strconv.Quote(row)
+	}
+	return row
+}
+
 // walk scans every string and key in v, labelling each finding "<id> <field
 // path>"; an ID or key that matches is withheld from the label. Map keys
 // are visited in sorted order so output is stable.
@@ -225,6 +395,10 @@ func walk(id string, v any, d *Denylist) []Finding {
 		switch x := v.(type) {
 		case string:
 			out = append(out, d.Scan(id+" "+path, x)...)
+		case json.Number:
+			// A number decoded with UseNumber (Dolt history) keeps its digits,
+			// which a denylisted account or phone number can match.
+			out = append(out, d.Scan(id+" "+path, string(x))...)
 		case map[string]any:
 			keys := make([]string, 0, len(x))
 			for k := range x {

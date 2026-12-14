@@ -241,11 +241,17 @@ owns the push from the cache repository's path, scans a copy of it as
 `doneness leak beads` does (a copy, because the pushing process holds the
 ledger locked), and only on a clean scan connects git to the remote's
 `git-receive-pack`. A finding fails the push with the same report as
-`beads`, and the remote does not move. Editing or deleting the bead does not
-clear a finding, because a push publishes the ledger's whole history: the
-scan still finds an edited bead's old versions, and a deleted bead's history
-is published without being scanned. The text has to be rewritten out of the
-history (see "Limits"). A result is reused for ten minutes while the ledger and the denylist stay
+`beads`, and the remote does not move. Where `dolt` is on `PATH`, the
+helper also scans the Dolt history itself: every version of every row that
+a commit on the checked-out branch holds, in every table (deleted issues,
+past comments, labels, dependencies, events and bd's other tables
+included), and each commit's message, author and committer. A finding there
+reads `dolt <table> <row> @<commit> <column>`, and one that repeats a
+current issue's finding is not listed twice. Editing or deleting the bead
+does not clear a finding, because a push publishes the ledger's whole
+history: the scan still finds an edited bead's old versions and a deleted
+bead's text. The text has to be rewritten out of the history (see
+"Limits"). A result is reused for ten minutes while the ledger and the denylist stay
 unchanged, since one ledger push is several git pushes.
 
 The guard fails closed. If `git-remote-doneness` is not on `PATH`, git cannot
@@ -360,10 +366,15 @@ because the commits and the ledger history it lives in would be published; the
 only fix is to rewrite that history before the first push. Text pushed before
 the guard was in place is already public. What the checks do not see:
 
-- A Dolt push publishes every table's whole history. `beads` reads the current
-  records and each current issue's past versions, but not past versions of
-  deleted issues, the history of comments, memories, labels or dependencies,
-  bd's other tables, or Dolt's commit messages.
+- A Dolt push publishes every table's whole history. `beads` and the hook
+  read the current records and each current issue's past versions, but not
+  past versions of deleted issues, the history of comments, memories, labels
+  or dependencies, bd's other tables, or Dolt's commit messages. Only the
+  publish-time guard reads those, and only where `dolt` is on `PATH`; without
+  it they are published unscanned. It reads each table's history through
+  Dolt's `dolt_diff_<table>`, which shows the table's current columns, so
+  text in a column a later schema change dropped or renamed is not seen; a
+  table that no longer exists makes the scan refuse.
 - The hook reads the command text, so it misses whatever reaches the ledger
   some other way. Known misses: text bops reads from a file or stdin
   (`bops note`, `bops release --file`) and text bops writes on its own (claim
@@ -391,9 +402,10 @@ the guard was in place is already public. What the checks do not see:
   ledger's (`…/repo.git-old`), and the helper refuses those. It
   guards against mistakes, not against someone removing the rule. It scans
   the checked-out branch as it is on disk, so an uncommitted leak blocks a
-  push as well. Where `dolt` is not on `PATH` it cannot see Dolt tags or
-  commits that hold wisp tables, and a tag pointing at commits outside that
-  branch, or a committed wisp's history, is published unscanned.
+  push as well. Where `dolt` is not on `PATH` it cannot see Dolt tags,
+  commits that hold wisp tables or the Dolt history, and a tag pointing at
+  commits outside that branch, a committed wisp's history or a deleted
+  issue's text is published unscanned.
 - bd's auto-backup (`backup.enabled`) can also copy the ledger to a remote
   destination; the hook does not check it, so keep it off or local.
 - bops's claim lock pushes its own git refs with `--no-verify`, so the

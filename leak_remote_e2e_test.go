@@ -240,6 +240,18 @@ func TestLedgerGuardEndToEnd(t *testing.T) {
 		}
 		e.refused(t, filepath.Dir(db[0]), "dolt", "push", "origin", "main")
 	})
+	// Deleting the bead leaves its text in the Dolt commits a push publishes,
+	// though bd no longer shows it, so the guard still refuses the push.
+	t.Run("deleted bead", func(t *testing.T) {
+		if _, err := exec.LookPath("dolt"); err != nil {
+			t.Skip("dolt not on PATH")
+		}
+		e.mustT(t, e.led, "bd", "delete", id, "--force")
+		if out := e.mustT(t, e.led, "bd", "export", "--all"); strings.Contains(out, "zebrafish") {
+			t.Fatalf("the deleted bead is still in bd's export:\n%s", out)
+		}
+		e.refused(t, e.led, "bd", "dolt", "push")
+	})
 	// Last, since bd cannot delete the branch again: a ledger with a second
 	// Dolt branch is refused before its beads are scanned, because the scan
 	// reads only the checked-out branch.

@@ -609,12 +609,60 @@ func TestScanForPushRefusesOtherRefs(t *testing.T) {
 		t.Errorf("dolt ran in %s, want the snapshot's database", doltDir)
 	}
 
-	pushDolt = func() leak.DoltRunner {
-		return func(context.Context, string, ...string) ([]byte, error) {
-			return []byte(`{"rows": [{"tag_count":0,"wisp_commits":0}]}`), nil
-		}
-	}
+	pushDolt = func() leak.DoltRunner { return historyDolt(`{}`) }
 	if out, err := f.scan(t, pushBd("fine", &calls)); err != nil {
 		t.Fatalf("scan with one branch and no tags = %v:\n%s", err, out)
+	}
+}
+
+// historyDolt is a fake dolt for a ledger with no tags or wisp commits whose
+// issues table's Dolt history is issues (dolt_diff_issues rows).
+func historyDolt(issues string) leak.DoltRunner {
+	return func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		q := args[len(args)-1]
+		switch {
+		case strings.Contains(q, "dolt_tags"):
+			return []byte(`{"rows": [{"tag_count":0,"wisp_commits":0}]}`), nil
+		case strings.Contains(q, "DISTINCT table_name"):
+			return []byte(`{"rows": [{"table_name":"issues"}]}`), nil
+		case strings.Contains(q, "dolt_diff_issues"):
+			return []byte(issues), nil
+		case strings.Contains(q, "dolt_log"):
+			return []byte(`{"rows": [{"commit_hash":"cccccccccccccccc","message":"bd: delete 1 issue(s)"}]}`), nil
+		}
+		return nil, fmt.Errorf("unexpected dolt %v", args)
+	}
+}
+
+// A deleted bead is gone from bd's export and history, but its text is in
+// Dolt's commits, which a push publishes: the guard finds it there, and a
+// history it cannot read refuses the push.
+func TestScanForPushScansDoltHistory(t *testing.T) {
+	f := newPushFixture(t)
+	calls := 0
+	pushDolt = func() leak.DoltRunner {
+		return historyDolt(`{"rows": [{"diff_type":"removed","from_id":"tt-9","from_title":"planted zebrafish-42","from_commit":"cccccccccccccccc","to_commit":"dddddddddddddddd"}]}`)
+	}
+	out, err := f.scan(t, pushBd("fine", &calls))
+	if !errors.Is(err, errFound) || !strings.Contains(out, "dolt issues tt-9 @cccccccccccc title:1: matches denylist line") {
+		t.Fatalf("scan with a deleted bead in Dolt history = %v:\n%s", err, out)
+	}
+	if strings.Contains(out, "zebrafish") {
+		t.Errorf("the report repeats the denylisted text:\n%s", out)
+	}
+
+	// An unreadable history refuses the push, and still reports what the
+	// scan found before it stopped, without the text.
+	f = newPushFixture(t)
+	pushDolt = func() leak.DoltRunner { return historyDolt(`not json`) }
+	out, err = f.scan(t, pushBd("planted zebrafish-42", &calls))
+	if err == nil || errors.Is(err, errFound) || !strings.Contains(err.Error(), "Dolt history") {
+		t.Fatalf("scan with unreadable Dolt history = %v, want a refusal", err)
+	}
+	if !strings.Contains(out, "before the scan stopped") || !strings.Contains(out, "tt-1 notes:1: matches denylist line") {
+		t.Errorf("the refusal does not report the findings made before it:\n%s", out)
+	}
+	if strings.Contains(out, "zebrafish") {
+		t.Errorf("the report repeats the denylisted text:\n%s", out)
 	}
 }
