@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,23 +68,77 @@ func LedgerRoot(gitDir string) (string, error) {
 	}
 }
 
-// skipInSnapshot reports whether an entry under .beads stays out of the
-// copy and the key: lock files (LOCK, *.lock; the pushing process holds
-// them), *.pid and *.sock files, other special files (pipes, devices), and
-// Dolt's git-remote-cache directories (large, and not ledger data).
-func skipInSnapshot(d fs.DirEntry) bool {
+// bdRuntimeNames and bdRuntimeSuffixes name the files bd writes and removes
+// beside the Dolt data while other bd processes run, none of which holds
+// ledger content: the runtime entries of bd's own .beads/.gitignore (locks,
+// sockets, pid, port and log files). Only outside the Dolt data do they
+// count as volatile, so a Dolt file of the same shape is still copied.
+var (
+	bdRuntimeNames = map[string]bool{
+		".exclusive-lock": true, "dolt-server.port": true, "dolt-server.activity": true,
+	}
+	bdRuntimeSuffixes = []string{".startlock", ".log"}
+)
+
+// skipInSnapshot reports whether the entry at rel (relative to .beads) stays
+// out of the copy and the key: lock files anywhere (LOCK, *.lock; the
+// pushing process holds them), *.pid and *.sock files, bd's runtime files
+// above and *.gate.lock* files outside the Dolt data, other special files
+// (pipes, devices), Dolt's git-remote-cache directories (large, and not
+// ledger data) and its temptf directories, where Dolt writes a table file
+// before it moves it into noms, which is all a scan of the database reads.
+func skipInSnapshot(rel string, d fs.DirEntry) bool {
 	name := d.Name()
 	if d.IsDir() {
-		return name == "git-remote-cache"
+		return name == "git-remote-cache" || name == "temptf" && filepath.Base(filepath.Dir(rel)) == ".dolt"
 	}
-	return name == "LOCK" || strings.HasSuffix(name, ".lock") || strings.HasSuffix(name, ".pid") ||
-		strings.HasSuffix(name, ".sock") || d.Type()&fs.ModeType != 0 && d.Type()&fs.ModeSymlink == 0
+	if name == "LOCK" || strings.HasSuffix(name, ".lock") || strings.HasSuffix(name, ".pid") ||
+		strings.HasSuffix(name, ".sock") {
+		return true
+	}
+	if !inDoltData(rel) {
+		if bdRuntimeNames[name] || strings.Contains(name, ".gate.lock") {
+			return true
+		}
+		for _, s := range bdRuntimeSuffixes {
+			if strings.HasSuffix(name, s) {
+				return true
+			}
+		}
+	}
+	return d.Type()&fs.ModeType != 0 && d.Type()&fs.ModeSymlink == 0
 }
 
+// inDoltData reports whether rel (relative to .beads) is in a Dolt data
+// directory: embeddeddolt/ or dolt/, or anything inside a .dolt directory.
+// Names match in any case, as a case-insensitive file system opens them.
+func inDoltData(rel string) bool {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	return strings.EqualFold(parts[0], "embeddeddolt") || strings.EqualFold(parts[0], "dolt") ||
+		slices.ContainsFunc(parts, func(p string) bool { return strings.EqualFold(p, ".dolt") })
+}
+
+// vanished reports whether err says the entry at rel was removed after the
+// walk listed it, by a bd process writing outside the Dolt lock (a temp
+// file renamed into place, say), which counts as the entry being absent. A
+// file gone from the Dolt data is still an error: it could hold ledger
+// content the scan would then not see.
+func vanished(rel string, err error) bool {
+	return rel != "." && errors.Is(err, fs.ErrNotExist) && !inDoltData(rel)
+}
+
+// walkVisit, when set, is called with each entry's path relative to .beads
+// just before walkLedger hands it to fn: a test seam for changing the
+// ledger mid-walk. It is nil outside tests, and a test that sets it must
+// not run in parallel.
+var walkVisit func(rel string)
+
 // walkLedger calls fn for every entry under root's .beads that is not
-// skipped, with its path relative to .beads. A symlink anywhere in it,
-// .beads itself included, is an error: the copy would read through it to
-// the live, locked ledger, and the key would not see the data behind it.
+// skipped, with its path relative to .beads. A directory that vanished
+// before it was read counts as absent where vanished says so. A symlink
+// anywhere in it, .beads itself included, is an error: the copy would read
+// through it to the live, locked ledger, and the key would not see the data
+// behind it.
 func walkLedger(root string, fn func(p, rel string, d fs.DirEntry) error) error {
 	src := filepath.Join(root, ".beads")
 	if info, err := os.Lstat(src); err != nil {
@@ -91,15 +146,18 @@ func walkLedger(root string, fn func(p, rel string, d fs.DirEntry) error) error 
 	} else if info.Mode()&fs.ModeSymlink != 0 {
 		return fmt.Errorf("%s is a symlink, which doneness does not follow; make it a directory", src)
 	}
-	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, walkErr error) error {
 		rel, err := filepath.Rel(src, p)
 		if err != nil {
 			return err
 		}
-		if rel != "." && skipInSnapshot(d) {
+		if walkErr != nil {
+			if vanished(rel, walkErr) {
+				return nil
+			}
+			return walkErr
+		}
+		if rel != "." && skipInSnapshot(rel, d) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -108,13 +166,17 @@ func walkLedger(root string, fn func(p, rel string, d fs.DirEntry) error) error 
 		if d.Type()&fs.ModeSymlink != 0 {
 			return fmt.Errorf("%s is a symlink, which doneness does not follow; make it a plain file or directory", p)
 		}
+		if walkVisit != nil {
+			walkVisit(rel)
+		}
 		return fn(p, rel, d)
 	})
 }
 
 // Snapshot copies root's .beads directory into a new directory under tmp
 // and returns that directory, which holds the copy as its own .beads.
-// What skipInSnapshot names is left out; a symlink is an error.
+// What skipInSnapshot names is left out, and so is an entry that vanished
+// during the copy outside the Dolt data; a symlink is an error.
 func Snapshot(root, tmp string) (string, error) {
 	dst, err := os.MkdirTemp(tmp, "doneness-ledger-")
 	if err != nil {
@@ -125,7 +187,14 @@ func Snapshot(root, tmp string) (string, error) {
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o700)
 		}
-		return copyFile(p, target)
+		in, err := os.Open(p)
+		if err != nil {
+			if vanished(rel, err) {
+				return nil
+			}
+			return err
+		}
+		return copyFile(in, target)
 	})
 	if err != nil {
 		_ = os.RemoveAll(dst)
@@ -136,11 +205,8 @@ func Snapshot(root, tmp string) (string, error) {
 	return dst, nil
 }
 
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
+// copyFile copies in, which it closes, to a new file dst.
+func copyFile(in *os.File, dst string) error {
 	defer func() { _ = in.Close() }()
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -155,8 +221,9 @@ func copyFile(src, dst string) error {
 
 // LedgerKey fingerprints the ledger at root as Dolt stores it: the path,
 // size and modification time of every file in .beads except what
-// skipInSnapshot names. Dolt appends each change to its journal or rewrites its
-// manifest, so any change to the ledger changes the key. extra, whatever
+// skipInSnapshot names, and what vanished names absent. Dolt appends each
+// change to its journal or rewrites its manifest, so any change to the
+// ledger changes the key. extra, whatever
 // else the cached result depends on (the denylist, the scanner's version,
 // and for the push guard whether tags and wisp commits were checked), is
 // mixed in.
@@ -169,6 +236,9 @@ func LedgerKey(root string, extra ...[]byte) (string, error) {
 		}
 		info, err := d.Info()
 		if err != nil {
+			if vanished(rel, err) {
+				return nil
+			}
 			return err
 		}
 		lines = append(lines, fmt.Sprintf("%q %d %d", rel, info.Size(), info.ModTime().UnixNano()))
