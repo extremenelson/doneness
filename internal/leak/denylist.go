@@ -16,7 +16,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"unicode"
 )
 
 // PathEnv names the environment variable that overrides the denylist path.
@@ -30,6 +32,7 @@ var ErrNoDenylist = errors.New("no denylist")
 // the file it came from.
 type Denylist struct {
 	patterns []pattern
+	warnings []string
 }
 
 type pattern struct {
@@ -55,8 +58,13 @@ func DefaultPath() (string, error) {
 
 // Load reads the denylist at path. Blank lines and lines starting with '#'
 // are ignored; every other line is a regular expression (Go RE2 syntax,
-// matched case-insensitively). A missing file is ErrNoDenylist. An invalid
-// line is reported by number only, so the error does not print the pattern.
+// matched case-insensitively). A UTF-8 byte-order mark at the start of a
+// line is dropped. A pattern that begins with a literal '#', such as a
+// channel name, is written \#. A comment line whose '#' run is followed by
+// text with no space, which may be such a pattern left unescaped, is still
+// skipped, but recorded in Warnings. A missing file is ErrNoDenylist. An
+// invalid line is reported by number only, so the error does not print the
+// pattern.
 func Load(path string) (*Denylist, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -70,8 +78,18 @@ func Load(path string) (*Denylist, error) {
 	d := &Denylist{}
 	sc := bufio.NewScanner(f)
 	for n := 1; sc.Scan(); n++ {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		// A UTF-8 BOM (U+FEFF) opens the file, or a later line where two files
+		// were joined; TrimSpace keeps it, and no pattern means one at either end.
+		line := strings.TrimFunc(sc.Text(), func(r rune) bool { return unicode.IsSpace(r) || r == 0xFEFF })
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			if rest := strings.TrimLeft(line, "#"); rest != "" && rest == strings.TrimSpace(rest) {
+				d.warnings = append(d.warnings, fmt.Sprintf(
+					"denylist %s line %d starts with '#' and no space, so it is read as a comment; "+
+						`write \# to match a literal '#', or "# " for a comment`, path, n))
+			}
 			continue
 		}
 		re, err := regexp.Compile("(?i)" + line)
@@ -88,6 +106,10 @@ func Load(path string) (*Denylist, error) {
 
 // Len is the number of patterns.
 func (d *Denylist) Len() int { return len(d.patterns) }
+
+// Warnings lists the comment lines that may be patterns missing their \#
+// escape. Each names the line by number only, never its text.
+func (d *Denylist) Warnings() []string { return slices.Clone(d.warnings) }
 
 // Finding is one line of text that matches the denylist.
 type Finding struct {

@@ -141,7 +141,11 @@ that text before it is published, against a denylist that stays private.
 The denylist lives outside the repository: `$DONENESS_DENYLIST`, else
 `$XDG_CONFIG_HOME/doneness/denylist`, else `~/.config/doneness/denylist`, or
 `--denylist <path>`. Each line is a case-insensitive regular expression (Go
-RE2 syntax); blank lines and lines starting with `#` are ignored. With no
+RE2 syntax); blank lines and lines starting with `#` are ignored, so a
+pattern that begins with a literal `#`, such as a channel name, is written
+`\#`. A `#` line with no space after its `#`s warns, by line number, that it
+may be such a pattern left unescaped. A UTF-8 byte-order mark at the start of
+a line is ignored. With no
 denylist, or one with no patterns, every mode warns once and passes.
 
 | Mode | Scans |

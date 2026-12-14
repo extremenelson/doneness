@@ -130,6 +130,9 @@ func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Write
 	if err != nil {
 		return fmt.Errorf("the denylist at %s could not be loaded, and the push guard does not publish a ledger it cannot scan: %w", listPath, err)
 	}
+	for _, w := range d.Warnings() {
+		_, _ = fmt.Fprintln(stderr, "doneness leak: warning:", w)
+	}
 	if d.Len() == 0 {
 		return fmt.Errorf("the denylist at %s has no patterns, and the push guard does not publish a ledger it cannot scan", listPath)
 	}
@@ -449,7 +452,8 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 			listPath = p
 		}
 	}
-	switch d, err := leak.Load(listPath); {
+	d, err := leak.Load(listPath)
+	switch {
 	case err != nil:
 		say("NO LIST   %v, so every guarded push is refused until it exists", err)
 		missing++
@@ -458,6 +462,11 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 		missing++
 	default:
 		say("OK        denylist %s (%d patterns)", listPath, d.Len())
+	}
+	if err == nil {
+		for _, w := range d.Warnings() {
+			say("WARN      %s", w)
+		}
 	}
 
 	if *apply {
