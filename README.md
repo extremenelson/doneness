@@ -237,8 +237,15 @@ config:
 	pushInsteadOf = ssh://git@github.com/you/repo.git
 ```
 
-and links `git-remote-doneness` to the doneness binary, in the binary's own
-directory unless `--bin <dir>` says otherwise. From then on git hands every
+and links `git-remote-doneness` to the doneness binary, in the directory of
+the path it links unless `--bin <dir>` says otherwise. The link names the `doneness`
+on `PATH` when that is the same binary, else the path doneness was run as,
+with symlinks left unresolved. Where the package manager puts a symlink on
+`PATH` (Homebrew, say), the link names that symlink, not the versioned
+directory the next upgrade deletes; a link an earlier install left there is
+replaced. A shim or wrapper on `PATH` is not the same binary, so there the
+link may still name a versioned path, and install must run again after an
+upgrade. From then on git hands every
 push to that URL, from any program and any clone on the machine, to
 `git-remote-doneness`, a git remote helper. The helper finds the ledger that
 owns the push from the cache repository's path, scans a copy of it as
