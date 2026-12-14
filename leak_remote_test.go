@@ -62,6 +62,7 @@ func TestLeakInstall(t *testing.T) {
 	if err != nil || !strings.Contains(out, "ADDED") || !strings.Contains(out, "LINKED") {
 		t.Fatalf("apply = %v:\n%s", err, out)
 	}
+	noTempLinks(t, bin)
 	rule, _ := exec.Command("git", "config", "--global", "--get", "url.doneness::ssh://git@example.com/o/r.git.pushinsteadof").Output()
 	if strings.TrimSpace(string(rule)) != "ssh://git@example.com/o/r.git" {
 		t.Errorf("rule = %q", rule)
@@ -282,6 +283,227 @@ func TestLeakInstallRelativeLinkToSelf(t *testing.T) {
 	}
 	if out, err := runInstall(t, bd, "--check", "--bin", bin); err != nil || !strings.Contains(out, "OK        "+link) {
 		t.Errorf("check over a relative link to this binary = %v:\n%s", err, out)
+	}
+}
+
+// symlinkedInstall lays out a package-manager install: the binary in a
+// versioned directory off PATH, and a doneness symlink to it in a directory
+// on PATH. It returns both paths.
+func symlinkedInstall(t *testing.T) (onPath, versioned string) {
+	t.Helper()
+	root := t.TempDir()
+	versioned = filepath.Join(root, "Cellar", "doneness", "1.0", "bin", "doneness")
+	onPath = filepath.Join(root, "bin", "doneness")
+	for _, dir := range []string{filepath.Dir(versioned), filepath.Dir(onPath)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(versioned, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(versioned, onPath); err != nil {
+		t.Fatal(err)
+	}
+	git, _ := exec.LookPath("git")
+	t.Setenv("PATH", filepath.Dir(onPath)+string(os.PathListSeparator)+filepath.Dir(git))
+	return onPath, versioned
+}
+
+func withExecutable(t *testing.T, path string) {
+	t.Helper()
+	old := selfExecutable
+	selfExecutable = func() (string, error) { return path, nil }
+	t.Cleanup(func() { selfExecutable = old })
+}
+
+// A binary run through a symlink on PATH is linked by that path, in that
+// directory, not by the versioned path the next upgrade deletes. On Linux
+// os.Executable already gives the resolved path, so the doneness on PATH,
+// when it is this binary, is preferred to it.
+func TestLeakInstallSymlinkedBinary(t *testing.T) {
+	installEnv(t)
+	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
+	for _, tc := range []struct{ name, run string }{
+		{"run as the symlink", "onPath"},
+		{"run as the resolved path", "versioned"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			onPath, versioned := symlinkedInstall(t)
+			run := onPath
+			if tc.run == "versioned" {
+				run = versioned
+			}
+			withExecutable(t, run)
+			out, err := runInstall(t, bd, "--apply")
+			if err != nil {
+				t.Fatalf("apply = %v:\n%s", err, out)
+			}
+			link := filepath.Join(filepath.Dir(onPath), helperName)
+			if target, err := os.Readlink(link); err != nil || target != onPath {
+				t.Errorf("link %s -> %q (%v), want %s:\n%s", link, target, err, onPath, out)
+			}
+			if _, err := os.Lstat(filepath.Join(filepath.Dir(versioned), helperName)); err == nil {
+				t.Errorf("install linked the helper in the versioned directory:\n%s", out)
+			}
+			if out, err := runInstall(t, bd, "--check"); err != nil {
+				t.Errorf("check = %v:\n%s", err, out)
+			}
+		})
+	}
+}
+
+// A link an earlier install left on the versioned path resolves to this
+// binary today, but the next upgrade deletes its target: it is reported and
+// replaced, not taken as installed.
+func TestLeakInstallRelinksVersionedTarget(t *testing.T) {
+	installEnv(t)
+	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
+	onPath, versioned := symlinkedInstall(t)
+	withExecutable(t, onPath)
+	link := filepath.Join(filepath.Dir(onPath), helperName)
+	if err := os.Symlink(versioned, link); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runInstall(t, bd, "--check"); code(err) != 1 || !strings.Contains(out, "TO LINK") {
+		t.Errorf("check over a link to the versioned path = %v:\n%s", err, out)
+	}
+	if out, err := runInstall(t, bd, "--apply"); err != nil || !strings.Contains(out, "RELINKED") {
+		t.Fatalf("apply over a link to the versioned path = %v:\n%s", err, out)
+	}
+	if target, _ := os.Readlink(link); target != onPath {
+		t.Errorf("link -> %q, want %s", target, onPath)
+	}
+	noTempLinks(t, filepath.Dir(onPath))
+}
+
+// noTempLinks fails if a temporary link install renames into place is left
+// in dir.
+func noTempLinks(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Errorf("install left %s in %s", e.Name(), dir)
+		}
+	}
+}
+
+// A link whose own directory is reached through a symlink resolves ".." as
+// the kernel does: from the real directory, not the spelling.
+func TestLeakInstallRelativeTargetThroughSymlinkedBin(t *testing.T) {
+	installEnv(t)
+	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
+	onPath, versioned := symlinkedInstall(t)
+	withExecutable(t, onPath)
+	// alias, beside the PATH bin, is a symlink to the versioned bin. From a
+	// link in alias, "../bin/doneness" spells the PATH symlink, but the kernel
+	// takes ".." from the versioned directory and reaches the versioned file.
+	alias := filepath.Join(filepath.Dir(filepath.Dir(onPath)), "alias")
+	if err := os.Symlink(filepath.Dir(versioned), alias); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(alias, helperName)
+	if err := os.Symlink(filepath.Join("..", "bin", "doneness"), link); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runInstall(t, bd, "--check", "--bin", alias); strings.Contains(out, "OK        "+link) {
+		t.Errorf("check over a link the kernel resolves to the versioned binary = %v:\n%s", err, out)
+	}
+}
+
+// A link that names the PATH symlink by another spelling, a relative path or
+// a symlinked directory, already names it: it is current, not relinked.
+func TestLeakInstallOtherSpellingOfPathSymlink(t *testing.T) {
+	installEnv(t)
+	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
+	onPath, _ := symlinkedInstall(t)
+	withExecutable(t, onPath)
+	link := filepath.Join(filepath.Dir(onPath), helperName)
+	via := filepath.Join(t.TempDir(), "via")
+	if err := os.Symlink(filepath.Dir(onPath), via); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"doneness", filepath.Join("..", "bin", "doneness"), filepath.Join(via, "doneness")} {
+		_ = os.Remove(link)
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runInstall(t, bd, "--apply"); err != nil || strings.Contains(out, "RELINKED") || !strings.Contains(out, "OK        "+link) {
+			t.Errorf("apply over a link -> %s = %v:\n%s", target, err, out)
+		}
+	}
+}
+
+// A doneness on PATH that is another binary is not linked: the link names
+// this binary, in its own directory.
+func TestLeakInstallForeignDonenessOnPath(t *testing.T) {
+	installEnv(t)
+	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
+	onPath, versioned := symlinkedInstall(t)
+	if err := os.Remove(onPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(onPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	withExecutable(t, versioned)
+	out, _ := runInstall(t, bd, "--apply")
+	link := filepath.Join(filepath.Dir(versioned), helperName)
+	if target, err := os.Readlink(link); err != nil || target != versioned {
+		t.Errorf("link %s -> %q (%v), want %s:\n%s", link, target, err, versioned, out)
+	}
+	if _, err := os.Lstat(filepath.Join(filepath.Dir(onPath), helperName)); err == nil {
+		t.Errorf("linked beside a foreign doneness:\n%s", out)
+	}
+}
+
+// A --bin the shell did not tilde-expand is refused, not made into a
+// directory named ~ under the working directory.
+func TestLeakInstallRefusesUnexpandedTilde(t *testing.T) {
+	installEnv(t)
+	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
+	out, err := runInstall(t, bd, "--apply", "--bin", "~/bin")
+	if code(err) != 2 || !strings.Contains(out, "doneness leak install: --bin ~/bin starts with ~, which the shell did not expand; give the directory in full") {
+		t.Errorf("apply with an unexpanded ~ = %v:\n%s", err, out)
+	}
+	if _, err := os.Lstat("~"); err == nil {
+		t.Error("install made a directory named ~")
+	}
+	// A directory whose own name starts with ~ is not a tilde to expand.
+	if out, err := runInstall(t, bd, "--check", "--bin", "~build"); code(err) == 2 {
+		t.Errorf("check with --bin ~build = %v:\n%s", err, out)
+	}
+}
+
+// A relative --bin is made absolute: the link is made in it, not relative to
+// some other directory, and the PATH check does not read it as shadowed. Nor
+// does a PATH entry that reaches --bin through a symlink.
+func TestLeakInstallRelativeBin(t *testing.T) {
+	bin := installEnv(t)
+	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
+	out, err := runInstall(t, bd, "--apply", "--bin", "bin")
+	if err != nil || strings.Contains(out, "SHADOWED") {
+		t.Fatalf("apply with a relative --bin = %v:\n%s", err, out)
+	}
+	if !strings.Contains(out, "LINKED    "+bin+string(filepath.Separator)+helperName) {
+		t.Errorf("the link is not reported by its absolute path:\n%s", out)
+	}
+	if out, err := runInstall(t, bd, "--check", "--bin", "bin"); err != nil {
+		t.Errorf("check with a relative --bin = %v:\n%s", err, out)
+	}
+
+	via := filepath.Join(t.TempDir(), "via")
+	if err := os.Symlink(bin, via); err != nil {
+		t.Fatal(err)
+	}
+	git, _ := exec.LookPath("git")
+	t.Setenv("PATH", via+string(os.PathListSeparator)+filepath.Dir(git))
+	if out, err := runInstall(t, bd, "--check", "--bin", bin); err != nil || strings.Contains(out, "SHADOWED") {
+		t.Errorf("check with PATH reaching --bin through a symlink = %v:\n%s", err, out)
 	}
 }
 
