@@ -118,15 +118,16 @@ var probeSSH = func(argv []string) bool {
 
 var errFound = errors.New("found")
 
-// pushDolt gives the dolt CLI the push guard reads tags, wisp commits, the
-// issues with a committed version and the Dolt history with, or nil when
-// there is none on PATH. Tests replace it.
-var pushDolt = func() leak.DoltRunner {
-	if _, err := exec.LookPath("dolt"); err != nil {
-		return nil
-	}
-	return leak.RunDolt
-}
+// pushDolt gives the dolt CLI the push guard reads tags, branches, wisp
+// commits, the issues with a committed version and the Dolt history with, or
+// nil when there is none on PATH, and an error for one PATH finds only
+// through a relative entry (leak.DoltOnPath). Tests replace it.
+var pushDolt = func() (leak.DoltRunner, error) { return leak.DoltOnPath(exec.LookPath) }
+
+// noDoltNotice is the line every push made without the dolt CLI prints,
+// cached or not, so the checks it cannot make are not passed over in
+// silence.
+const noDoltNotice = "doneness leak: warning: no usable dolt on PATH, so the push guard does not check the ledger's Dolt tags, its branches beyond bd's own list, commits that hold wisp tables or Dolt history (see 'Limits' in the doneness README)"
 
 // withheld is err, a refusal the helper makes outside the scan, shown
 // through the denylist at listPath (the default where ""), or with every
@@ -203,7 +204,15 @@ func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Write
 func scanLoaded(ctx context.Context, root, db string, d *leak.Denylist, list []byte, stderr io.Writer, bd leak.BdRunner) error {
 	shown := d.WithholdPath(root)
 
-	dolt := pushDolt()
+	// A dolt the guard will not run refuses before the cache is read: a
+	// result cached by a dolt that ran is not this push's check.
+	dolt, err := pushDolt()
+	if err != nil {
+		return err
+	}
+	if dolt == nil {
+		_, _ = fmt.Fprintln(stderr, noDoltNotice)
+	}
 	cacheFile := ""
 	if key, err := pushCacheKey(root, db, list, dolt != nil); err == nil {
 		if dir, err := stateHome(); err == nil {

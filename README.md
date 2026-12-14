@@ -295,7 +295,14 @@ refuses a ledger whose Dolt history has a commit that holds wisp tables,
 which bd keeps out of commits and the scan does not vouch for; the hook
 on `bd dolt push` leaves that check to this guard. It reads
 tags and those commits with the `dolt` CLI, and checks them only where
-`dolt` is on `PATH`. It verifies only an embedded-mode ledger (`dolt_mode` `embedded` or
+`dolt` is on `PATH`; every push made without it prints a one-line warning
+saying so. A `dolt` found only through a relative `PATH` entry is not run,
+and refuses the push. Delete a tag with `dolt tag -d <name>`, run in
+`.beads/embeddeddolt/<db>`. With `dolt`, the guard also counts the
+branches itself, not only through bd, and refuses when `dolt` has another
+branch checked out than bd, since a `dolt` of another version than bd's
+embedded Dolt may then not read the database as bd does. It verifies only
+an embedded-mode ledger (`dolt_mode` `embedded` or
 unset in `metadata.json`), and refuses a push from any other. Like every
 `beads` scan, it also refuses when the scan may have seen less than the
 ledger holds (see the `beads` mode above).

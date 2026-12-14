@@ -197,6 +197,51 @@ func TestLedgerGuardEndToEnd(t *testing.T) {
 		}
 	})
 
+	// A real Dolt tag, made after the clean push cached its result, is
+	// refused for: the tag changes the ledger's key, so the cached clean
+	// result does not stand, and the dolt CLI counts it. The scan reads one
+	// branch, and a tag can hold commits outside it. The tag goes again after,
+	// so the later subtests' refusals are for what they plant.
+	t.Run("dolt tag", func(t *testing.T) {
+		if _, err := exec.LookPath("dolt"); err != nil {
+			t.Skip("dolt not on PATH")
+		}
+		db, err := filepath.Glob(filepath.Join(e.led, ".beads", "embeddeddolt", "*", ".dolt"))
+		if err != nil || len(db) != 1 {
+			t.Fatalf("expected one embedded database, got %v (%v)", db, err)
+		}
+		dir := filepath.Dir(db[0])
+		// The ledger's part of the push guard's cache key.
+		cached := func() string {
+			t.Helper()
+			key, err := leak.LedgerKey(e.led)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return key
+		}
+		// dolt tags with the identity in its own global config.
+		e.mustT(t, dir, "dolt", "config", "--global", "--add", "user.name", "Tester")
+		e.mustT(t, dir, "dolt", "config", "--global", "--add", "user.email", "tester@example.invalid")
+		before := cached()
+		e.mustT(t, dir, "dolt", "tag", "v1")
+		defer e.mustT(t, dir, "dolt", "tag", "-d", "v1")
+		if cached() == before {
+			t.Error("a Dolt tag did not change the ledger's key, so a cached clean result would let it through")
+		}
+		// A push with nothing new on the branch never reaches git, so the
+		// guard would not run: the branch gains a clean issue too.
+		e.mustT(t, e.led, "bd", "create", "another clean issue", "--quiet")
+		refsBefore := e.refs(t)
+		out, err := e.run(e.led, "bd", "dolt", "push")
+		if err == nil || !strings.Contains(out, "ledger push refused") || !strings.Contains(out, "1 tag(s)") || !strings.Contains(out, "dolt tag -d <name>") {
+			t.Errorf("a push with a Dolt tag was not refused for it (err %v):\n%s", err, out)
+		}
+		if after := e.refs(t); after != refsBefore {
+			t.Errorf("a push with a Dolt tag moved the remote:\nbefore:\n%s\nafter:\n%s", refsBefore, after)
+		}
+	})
+
 	id := strings.TrimSpace(e.must(e.led, "bd", "create", plantedText, "--silent"))
 	if id == "" {
 		t.Fatal("bd create printed no ID")
