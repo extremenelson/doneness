@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -21,8 +22,20 @@ const pipeGrace = 2 * time.Second
 // it after the command exits. A failure returns stdout too, with stderr in
 // the error, since bd reports some errors on stdout as JSON.
 func run(ctx context.Context, dir, name string, args ...string) ([]byte, error) {
+	return runInput(ctx, dir, nil, nil, name, args...)
+}
+
+// runInput is run with stdin as the command's standard input (none if nil)
+// and env added to its environment.
+func runInput(ctx context.Context, dir string, stdin []byte, env []string, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	if env != nil {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = pipeGrace
