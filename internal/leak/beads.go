@@ -53,6 +53,23 @@ func RunBd(ctx context.Context, dir string, args ...string) ([]byte, error) {
 // messages. DoltHistory reads the history with the dolt CLI, and the push
 // guard runs it; the README lists what is left out where it does not run.
 func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding, error) {
+	return BeadsWithCommitted(ctx, dir, d, bd, nil)
+}
+
+// CommittedIDs returns, in one read, the ID of every issue that has a
+// committed version: every issue bd history would return a version for.
+type CommittedIDs func(ctx context.Context) (map[string]bool, error)
+
+// BeadsWithCommitted is Beads, told by committed which issues have a
+// committed version, so a wisp without one costs no bd history call: one
+// call per wisp can spend the push guard's budget on a ledger with many. An
+// ID committed names still has its history read. With committed nil, or an
+// answer it cannot give, every issue's history is read, as Beads does.
+//
+// A wisp is trusted to the answer, so a caller passing committed must also
+// run DoltHistory on the same database: should the answer leave out an ID
+// bd history has versions for, those versions are then still scanned there.
+func BeadsWithCommitted(ctx context.Context, dir string, d *Denylist, bd BdRunner, committed CommittedIDs) ([]Finding, error) {
 	out, err := bd(ctx, dir, "export", "--all")
 	if err != nil {
 		return nil, d.SafeErr(err)
@@ -160,8 +177,24 @@ func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding
 		ephemeral[id] = ephemeral[id] && listEphemeral[id]
 	}
 	wisp := map[string]bool{}
+	// Only a wisp's history call can be skipped, so the committed IDs are
+	// read only where there is one. An answer that cannot be read skips
+	// nothing.
+	var known map[string]bool
+	for _, e := range ephemeral {
+		if e && committed != nil {
+			if ids, err := committed(ctx); err == nil {
+				known = ids
+			}
+			break
+		}
+	}
 
 	for _, id := range issues {
+		if ephemeral[id] && known != nil && !known[id] {
+			wisp[id] = true
+			continue
+		}
 		hout, err := bd(ctx, dir, "history", id, "--json")
 		if err != nil {
 			return findings, d.SafeErr(err)
@@ -216,6 +249,43 @@ func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding
 		return findings, fmt.Errorf("bd list shows %d issue(s) but bd count reports %d, so the scan cannot tell what the export left out", n, *count.Count)
 	}
 	return findings, nil
+}
+
+// DoltCommittedIDs reads the IDs of the issues with a committed version in
+// the Dolt database at dbDir with one dolt query: those in the history of
+// the issues table or of the wisps table on the checked-out branch, the
+// tables bd history reads (bd 1.3.4 moves an issue made ephemeral into
+// wisps, and its committed versions stay in the issues table's history).
+func DoltCommittedIDs(dbDir string, dolt DoltRunner) CommittedIDs {
+	return func(ctx context.Context) (map[string]bool, error) {
+		// The '' row is always returned, so output dolt changed, or its {}
+		// for no rows, cannot read as "nothing committed".
+		out, err := dolt(ctx, dbDir, "sql", "-r", "json", "-q",
+			"SELECT '' AS id UNION SELECT id FROM dolt_history_issues UNION SELECT id FROM dolt_history_wisps")
+		if err != nil {
+			return nil, err
+		}
+		var res struct {
+			Rows []struct {
+				ID *string `json:"id"`
+			}
+		}
+		if err := json.Unmarshal(out, &res); err != nil {
+			return nil, err
+		}
+		ids := map[string]bool{}
+		for _, r := range res.Rows {
+			if r.ID == nil {
+				return nil, errors.New("reading the committed issue IDs: a row without its id")
+			}
+			ids[*r.ID] = true
+		}
+		if !ids[""] {
+			return nil, errors.New("reading the committed issue IDs: dolt's output is not the query's")
+		}
+		delete(ids, "")
+		return ids, nil
+	}
 }
 
 // DoltHistory scans every committed row of every table in the Dolt database
