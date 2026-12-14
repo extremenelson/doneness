@@ -20,7 +20,8 @@ const leakUsage = `usage: doneness leak [--denylist <path>] <mode> [args]
 Finds text that must not be published, using a private denylist kept outside
 the repository (default: $DONENESS_DENYLIST, else
 $XDG_CONFIG_HOME/doneness/denylist, else ~/.config/doneness/denylist). One
-case-insensitive regular expression per line; '#' starts a comment.
+case-insensitive regular expression per line; '#' starts a comment, so write
+\# for a pattern that begins with a literal '#'.
 
 Findings name the place and the denylist line that matched, never the
 pattern or the matched text, so a report is safe in a public log.
@@ -223,6 +224,9 @@ func loadDenylist(path string, stderr io.Writer) (*leak.Denylist, error) {
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "doneness leak:", err)
 		return nil, exitCode(gate.ConfigError.ExitCode())
+	}
+	for _, w := range d.Warnings() {
+		_, _ = fmt.Fprintln(stderr, "doneness leak: warning:", w)
 	}
 	if d.Len() == 0 {
 		_, _ = fmt.Fprintf(stderr, "doneness leak: warning: the denylist at %s has no patterns; nothing to check\n", path)

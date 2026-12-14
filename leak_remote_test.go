@@ -197,6 +197,22 @@ func TestLeakInstallReportsWhatIsMissing(t *testing.T) {
 		t.Fatalf("apply over a dangling link = %v:\n%s", err, out)
 	}
 
+	// A '#' line that may be an unescaped literal is reported, by number.
+	if err := os.WriteFile(os.Getenv(leak.PathEnv), []byte("zebrafish-[0-9]+\n#zchannel\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runInstall(t, bd, "--check", "--bin", bin); err != nil ||
+		!strings.Contains(out, "WARN      denylist") || !strings.Contains(out, "line 2 starts with '#'") || strings.Contains(out, "zchannel") {
+		t.Errorf("check with a '#' literal = %v:\n%s", err, out)
+	}
+	if err := os.WriteFile(os.Getenv(leak.PathEnv), []byte("#zchannel\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runInstall(t, bd, "--check", "--bin", bin); code(err) != 1 ||
+		!strings.Contains(out, "NO LIST") || !strings.Contains(out, "line 1 starts with '#'") {
+		t.Errorf("check with only '#' lines = %v:\n%s", err, out)
+	}
+
 	// No denylist: every guarded push would be refused.
 	if err := os.Remove(os.Getenv(leak.PathEnv)); err != nil {
 		t.Fatal(err)

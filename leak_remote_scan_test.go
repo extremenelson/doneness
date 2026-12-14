@@ -151,6 +151,38 @@ func TestScanForPushFindings(t *testing.T) {
 	}
 }
 
+// The push guard warns, by line number, on a '#' line that may be an
+// unescaped literal, on a cached push as well as a fresh one.
+func TestScanForPushWarnsOnHashLiteral(t *testing.T) {
+	f := newPushFixture(t)
+	if err := os.WriteFile(f.list, []byte("zebrafish-[0-9]+\n#zchannel\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	for i := range 2 {
+		out, err := f.scan(t, pushBd("fine", &calls))
+		if err != nil || !strings.Contains(out, "warning: denylist") || !strings.Contains(out, "line 2 starts with '#'") {
+			t.Fatalf("scan = %v, want a pass that warns on line 2:\n%s", err, out)
+		}
+		if strings.Contains(out, "zchannel") {
+			t.Fatalf("the warning prints the line's text:\n%s", out)
+		}
+		if i == 1 && calls != bdPerScan {
+			t.Fatalf("second push made %d bd calls, want it served from the cache", calls-bdPerScan)
+		}
+	}
+
+	// A list of only '#' lines is refused for having no patterns, and the
+	// warning says why.
+	if err := os.WriteFile(f.list, []byte("#zchannel\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := f.scan(t, pushBd("fine", &calls))
+	if err == nil || !strings.Contains(err.Error(), "no patterns") || !strings.Contains(out, "line 1 starts with '#'") {
+		t.Fatalf("scan = %v, want a refusal that warns on line 1:\n%s", err, out)
+	}
+}
+
 func TestScanForPushCleanIsCached(t *testing.T) {
 	f := newPushFixture(t)
 	calls := 0

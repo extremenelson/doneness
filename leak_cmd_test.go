@@ -222,6 +222,26 @@ func TestLeakNoDenylistWarnsOnceAndPasses(t *testing.T) {
 	}
 }
 
+// A '#' line that may be an unescaped literal warns by line number, and the
+// scan still runs on the other patterns.
+func TestLeakWarnsOnHashLiteral(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "denylist")
+	if err := os.WriteFile(p, []byte("#zchannel\nacme\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	err := leakMain([]string{"--denylist", p, "beads"}, strings.NewReader(""), &stderr, ledgerBd)
+	if exitOf(err) != 1 || !strings.Contains(stderr.String(), "dn-1 notes:2: matches denylist line 2") {
+		t.Fatalf("exit %d, want 1 and the finding:\n%s", exitOf(err), &stderr)
+	}
+	if !strings.Contains(stderr.String(), "warning: denylist "+p+" line 1 starts with '#'") {
+		t.Fatalf("no warning naming line 1:\n%s", &stderr)
+	}
+	if strings.Contains(stderr.String(), "zchannel") {
+		t.Fatalf("the warning prints the line's text:\n%s", &stderr)
+	}
+}
+
 func TestLeakUsageErrors(t *testing.T) {
 	for _, args := range [][]string{{}, {"nope"}, {"files", "x"}, {"commits"}, {"pre-push"}} {
 		var stderr bytes.Buffer

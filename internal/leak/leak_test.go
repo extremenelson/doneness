@@ -98,6 +98,60 @@ func TestLoad(t *testing.T) {
 	}
 }
 
+// A UTF-8 byte-order mark, as some editors write, must not hide pattern 1.
+func TestLoadStripsBOM(t *testing.T) {
+	const bom = "\xef\xbb\xbf"
+	d := denylist(t, bom+"acme\nproj-[0-9]+\n")
+	equal(t, d.Scan("f", "acme corp"), "f:1: matches denylist line 1")
+	if len(d.Warnings()) != 0 {
+		t.Fatalf("warnings = %q, want none", d.Warnings())
+	}
+	// A BOM before a comment still leaves a comment.
+	d = denylist(t, bom+"# comment\nacme\n")
+	if d.Len() != 1 {
+		t.Fatalf("Len = %d, want 1", d.Len())
+	}
+	// Two files joined with cat leave the second one's BOM mid-file.
+	d = denylist(t, "acme\n"+bom+"zeta\n")
+	equal(t, d.Scan("f", "zeta"), "f:1: matches denylist line 2")
+	// A BOM after leading space, or doubled, is dropped too.
+	d = denylist(t, "acme\n  "+bom+"zeta\n"+bom+bom+"yak\n")
+	equal(t, d.Scan("f", "zeta yak"), "f:1: matches denylist line 2")
+	equal(t, d.Scan("f", "yak"), "f:1: matches denylist line 3")
+}
+
+// A '#' with no space after it reads as a comment but may be a literal, such
+// as a channel name: Load keeps skipping it, and warns by line number only.
+func TestLoadWarnsOnHashLiteral(t *testing.T) {
+	d := denylist(t, "# a comment\n#\n## heading\n#secret-channel\n\\#other-channel\nacme\n\t#tabbed\n")
+	if d.Len() != 2 {
+		t.Fatalf("Len = %d, want 2 (\\#other-channel and acme)", d.Len())
+	}
+	equal(t, d.Scan("f", "join #other-channel"), "f:1: matches denylist line 5")
+	w := strings.Join(d.Warnings(), "\n")
+	for _, n := range []string{"line 4", "line 7"} {
+		if !strings.Contains(w, n) {
+			t.Fatalf("warnings %q do not name %s", w, n)
+		}
+	}
+	for _, n := range []string{"line 1 ", "line 2 ", "line 3 "} {
+		if strings.Contains(w, n) {
+			t.Fatalf("warnings %q name a plain comment, %s", w, n)
+		}
+	}
+	if strings.Contains(w, "secret") || strings.Contains(w, "tabbed") {
+		t.Fatalf("warnings %q print the line's text", w)
+	}
+	if len(d.Warnings()) != 2 {
+		t.Fatalf("warnings = %q, want 2", d.Warnings())
+	}
+	// The caller gets a copy, not the Denylist's own slice.
+	d.Warnings()[0] = "changed"
+	if d.Warnings()[0] == "changed" {
+		t.Fatal("Warnings returned the internal slice")
+	}
+}
+
 func TestDefaultPath(t *testing.T) {
 	t.Setenv(PathEnv, "/x/list")
 	t.Setenv("XDG_CONFIG_HOME", "/cfg")
