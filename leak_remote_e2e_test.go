@@ -252,6 +252,45 @@ func TestLedgerGuardEndToEnd(t *testing.T) {
 		}
 		e.refused(t, e.led, "bd", "dolt", "push")
 	})
+	// A Dolt commit that holds wisp table data is refused for it, since the
+	// scan does not vouch for wisps' history. This is what keeps the push
+	// scope query honest if bd renames the wisp tables or Dolt changes what
+	// dolt_diff's data_change means: the query would then count 0 and pass.
+	// bd 1.3.4 re-seeds its dolt_ignore rules (and commits them) whenever it
+	// opens the database, so the wisp is created first, and the rule removed
+	// and the wisp committed with dolt before bd runs again. Its later
+	// re-seed commit does not take the wisp out of the history, so every
+	// later push is refused for it before the scan runs: this subtest stays
+	// after every one that expects a finding, and before only those whose
+	// refusal PushScope raises first (another Dolt branch).
+	t.Run("committed wisp", func(t *testing.T) {
+		if _, err := exec.LookPath("dolt"); err != nil {
+			t.Skip("dolt not on PATH")
+		}
+		db, err := filepath.Glob(filepath.Join(e.led, ".beads", "embeddeddolt", "*", ".dolt"))
+		if err != nil || len(db) != 1 {
+			t.Fatalf("expected one embedded database, got %v (%v)", db, err)
+		}
+		dir := filepath.Dir(db[0])
+		e.mustT(t, e.led, "bd", "create", "a committed wisp", "--ephemeral", "--quiet")
+		e.mustT(t, dir, "dolt", "sql", "-q", "DELETE FROM dolt_ignore WHERE pattern LIKE 'wisp%'")
+		e.mustT(t, dir, "dolt", "add", "-A")
+		e.mustT(t, dir, "dolt", "commit", "--author", "Tester <tester@example.invalid>", "-m", "commit a wisp")
+		// The commit holds the wisps table and its rows, so the refusal
+		// below is for a real wisp commit, not a failed setup.
+		n := strings.Fields(e.mustT(t, dir, "dolt", "sql", "-r", "csv", "-q", "SELECT COUNT(*) AS n FROM wisps AS OF 'HEAD'"))
+		if len(n) != 2 || n[1] == "0" {
+			t.Fatalf("the wisp was not committed: %q", n)
+		}
+		before := e.refs(t)
+		out, err := e.run(e.led, "bd", "dolt", "push")
+		if err == nil || !strings.Contains(out, "ledger push refused") || !strings.Contains(out, "commit(s) that hold wisp table data") {
+			t.Errorf("a push with a committed wisp was not refused for it (err %v):\n%s", err, out)
+		}
+		if after := e.refs(t); after != before {
+			t.Errorf("a push with a committed wisp moved the remote:\nbefore:\n%s\nafter:\n%s", before, after)
+		}
+	})
 	// Last, since bd cannot delete the branch again: a ledger with a second
 	// Dolt branch is refused before its beads are scanned, because the scan
 	// reads only the checked-out branch.

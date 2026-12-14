@@ -299,7 +299,11 @@ refused, because it is not a ledger push.
 ledger publishes through the guard, then with a denylisted bead planted,
 `bd dolt push`, `bd sync`, `dolt push`, `bops sync` and bd's auto-push are
 each refused and the remote's ledger refs do not move, and a push without the
-helper on `PATH` fails.
+helper on `PATH` fails. With `dolt` on `PATH`, it also commits a wisp with
+its `dolt_ignore` rule removed and shows the push refused for the wisp
+commit, so the test fails if bd's `wisps` table is renamed or `dolt_diff`
+stops reporting its data changes. A new ephemeral table whose name does not
+start with `wisp` is not caught.
 
 With the guard in place, bd's auto-push is scanned like any other push. The
 Claude Code hook below still asks for it to be off:
