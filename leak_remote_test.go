@@ -305,6 +305,16 @@ func TestLeakInstallReportsWhatIsMissing(t *testing.T) {
 		!strings.Contains(out, "WARN      denylist") || !strings.Contains(out, "line 2 starts with '#'") || strings.Contains(out, "zchannel") {
 		t.Errorf("check with a '#' literal = %v:\n%s", err, out)
 	}
+	// A list whose own path matches it is not named, on the OK line or in a
+	// warning; the line number still prints.
+	if err := os.WriteFile(os.Getenv(leak.PathEnv), []byte("/denylist$\n#zchannel\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runInstall(t, bd, "--check", "--bin", bin); err != nil ||
+		strings.Contains(out, os.Getenv(leak.PathEnv)) || !strings.Contains(out, "OK        denylist (path withheld) (1 patterns)") ||
+		!strings.Contains(out, "WARN      denylist (path withheld) line 2 starts with '#'") {
+		t.Errorf("check with a list matching its own path = %v:\n%s", err, out)
+	}
 	if err := os.WriteFile(os.Getenv(leak.PathEnv), []byte("#zchannel\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}

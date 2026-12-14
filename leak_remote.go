@@ -141,10 +141,7 @@ func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Write
 	if again, err := os.ReadFile(listPath); err != nil || !bytes.Equal(again, list) {
 		return errors.New("the denylist changed while it was read; push again")
 	}
-	shown := root
-	if len(d.Scan("", root)) > 0 {
-		shown = "(path withheld)"
-	}
+	shown := d.WithholdPath(root)
 
 	dolt := pushDolt()
 	cacheFile := ""
@@ -501,7 +498,7 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 		say("NO LIST   %s has no patterns, so every guarded push is refused until it has", listPath)
 		missing++
 	default:
-		say("OK        denylist %s (%d patterns)", listPath, d.Len())
+		say("OK        denylist %s (%d patterns)", d.WithholdPath(listPath), d.Len())
 	}
 	if err == nil {
 		for _, w := range d.Warnings() {
