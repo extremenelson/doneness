@@ -152,6 +152,61 @@ func TestLoadWarnsOnHashLiteral(t *testing.T) {
 	}
 }
 
+// A warning names the denylist by path, unless the path itself matches a
+// pattern of that list: then a stand-in prints, and the line number still
+// does.
+func TestHashWarningWithholdsMatchingPath(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "zebrafish")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "denylist")
+	write(t, p, "zebrafish\n#x\n")
+	d, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := strings.Join(d.Warnings(), "\n")
+	if strings.Contains(w, p) || strings.Contains(w, "zebrafish") {
+		t.Fatalf("warnings %q print a path that matches the list", w)
+	}
+	if !strings.Contains(w, "denylist (path withheld) line 2 starts with '#'") {
+		t.Fatalf("warnings %q lack the stand-in and line 2", w)
+	}
+	// A path that matches nothing still prints.
+	q := filepath.Join(t.TempDir(), "denylist")
+	write(t, q, "zebrafish\n#x\n")
+	if d, err = Load(q); err != nil {
+		t.Fatal(err)
+	}
+	if w := strings.Join(d.Warnings(), "\n"); !strings.Contains(w, "denylist "+q+" line 2 ") {
+		t.Fatalf("warnings %q do not name %s", w, q)
+	}
+	// A path holding a newline is checked line by line too, as Scan does, so
+	// an anchored pattern that matches one of its lines still withholds it.
+	nl := filepath.Join(t.TempDir(), "a\nzebrafish")
+	if err := os.Mkdir(nl, 0o755); err != nil {
+		t.Skip("the filesystem refuses a newline in a name:", err)
+	}
+	r := filepath.Join(nl, "denylist")
+	write(t, r, "^zebrafish\n#x\n")
+	if d, err = Load(r); err != nil {
+		t.Fatal(err)
+	}
+	if w := strings.Join(d.Warnings(), "\n"); strings.Contains(w, "zebrafish") || !strings.Contains(w, "(path withheld) line 2 ") {
+		t.Fatalf("warnings %q print a path one of whose lines matches", w)
+	}
+	// And whole, so a pattern that matches only across the newline withholds
+	// it too.
+	write(t, r, "(?s)a.zebrafish\n#x\n")
+	if d, err = Load(r); err != nil {
+		t.Fatal(err)
+	}
+	if w := strings.Join(d.Warnings(), "\n"); strings.Contains(w, "zebrafish") || !strings.Contains(w, "(path withheld) line 2 ") {
+		t.Fatalf("warnings %q print a path that matches only as a whole", w)
+	}
+}
+
 func TestDefaultPath(t *testing.T) {
 	t.Setenv(PathEnv, "/x/list")
 	t.Setenv("XDG_CONFIG_HOME", "/cfg")

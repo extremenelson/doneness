@@ -16,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"unicode"
 )
@@ -32,7 +31,8 @@ var ErrNoDenylist = errors.New("no denylist")
 // the file it came from.
 type Denylist struct {
 	patterns []pattern
-	warnings []string
+	path     string // the file Load read, for warnings
+	hashes   []int  // lines read as comments that may be \# literals
 }
 
 type pattern struct {
@@ -75,7 +75,7 @@ func Load(path string) (*Denylist, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	d := &Denylist{}
+	d := &Denylist{path: path}
 	sc := bufio.NewScanner(f)
 	for n := 1; sc.Scan(); n++ {
 		// A UTF-8 BOM (U+FEFF) opens the file, or a later line where two files
@@ -86,9 +86,7 @@ func Load(path string) (*Denylist, error) {
 		}
 		if strings.HasPrefix(line, "#") {
 			if rest := strings.TrimLeft(line, "#"); rest != "" && rest == strings.TrimSpace(rest) {
-				d.warnings = append(d.warnings, fmt.Sprintf(
-					"denylist %s line %d starts with '#' and no space, so it is read as a comment; "+
-						`write \# to match a literal '#', or "# " for a comment`, path, n))
+				d.hashes = append(d.hashes, n)
 			}
 			continue
 		}
@@ -108,8 +106,19 @@ func Load(path string) (*Denylist, error) {
 func (d *Denylist) Len() int { return len(d.patterns) }
 
 // Warnings lists the comment lines that may be patterns missing their \#
-// escape. Each names the line by number only, never its text.
-func (d *Denylist) Warnings() []string { return slices.Clone(d.warnings) }
+// escape. Each names the line by number only, never its text, and names the
+// denylist by path unless the path itself matches a pattern, since a warning
+// prints on every run and can reach a public CI log.
+func (d *Denylist) Warnings() []string {
+	shown := d.WithholdPath(d.path)
+	out := make([]string, 0, len(d.hashes))
+	for _, n := range d.hashes {
+		out = append(out, fmt.Sprintf(
+			"denylist %s line %d starts with '#' and no space, so it is read as a comment; "+
+				`write \# to match a literal '#', or "# " for a comment`, shown, n))
+	}
+	return out
+}
 
 // Finding is one line of text that matches the denylist.
 type Finding struct {
@@ -146,6 +155,18 @@ func (d *Denylist) name(s string) string {
 		return "(name withheld)"
 	}
 	return s
+}
+
+// WithholdPath returns path, or "(path withheld)" when a pattern matches it,
+// whole or on any of its lines, for output printed on a successful run. Both
+// checks are needed for a path holding a newline: patterns are compiled
+// without (?m), so an anchored one matches a single line only through Scan,
+// and one spanning the newline matches only the whole.
+func (d *Denylist) WithholdPath(path string) string {
+	if _, ok := d.match(path); ok || len(d.Scan("", path)) > 0 {
+		return "(path withheld)"
+	}
+	return path
 }
 
 // SafeErr returns err, or a stand-in when its text matches, since an error
