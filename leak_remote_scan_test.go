@@ -60,17 +60,11 @@ func noDolt(t *testing.T) {
 // branch, export, count, list and one history.
 const bdPerScan = 6
 
-// keepEnv restores, after the test, the variables scanForPush and
-// remoteHelper unset in this process.
+// keepEnv restores, after the test, the variables remoteHelper unsets in
+// this process. scanForPush puts back what it clears itself.
 func keepEnv(t *testing.T) {
 	t.Helper()
-	keys := append([]string{}, leak.LocalRepoEnv...)
-	for _, kv := range os.Environ() {
-		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "BEADS_") {
-			keys = append(keys, k)
-		}
-	}
-	for _, k := range keys {
+	for _, k := range leak.LocalRepoEnv {
 		if v, ok := os.LookupEnv(k); ok {
 			t.Setenv(k, v)
 		}
@@ -85,7 +79,7 @@ func (f pushFixture) cacheFile(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := pushCacheKey(f.root, list, pushDolt() != nil)
+	key, err := pushCacheKey(f.root, filepath.Join(".beads", "embeddeddolt", "tt"), list, pushDolt() != nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,6 +435,85 @@ func TestRemoteHelperRefusesOtherDatabase(t *testing.T) {
 	}
 	if calls != 0 || stdout.String() != "connect\n\n" {
 		t.Errorf("after %d bd calls, stdout = %q; want no scan and no connection", calls, stdout.String())
+	}
+}
+
+// remoteHelper checks the live metadata.json, but the scan reads its copy:
+// metadata.json changed in between names another database than the one
+// pushing, and the scan refuses rather than read that one.
+func TestScanForPushRechecksTheCopy(t *testing.T) {
+	f := newPushFixture(t)
+	meta := filepath.Join(f.root, ".beads", "metadata.json")
+	if err := os.WriteFile(meta, []byte(`{"dolt_mode":"embedded","dolt_database":"zz"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	_, err := f.scan(t, pushBd("fine", &calls))
+	if err == nil || errors.Is(err, errFound) || !strings.Contains(err.Error(), "changed") {
+		t.Fatalf("scan after metadata.json changed = %v, want a refusal", err)
+	}
+	if calls != 0 {
+		t.Errorf("bd ran %d times on a copy that names another database", calls)
+	}
+
+	// A copy whose metadata.json cannot be read is refused for that, not
+	// with advice to push again, which would not help.
+	if err := os.WriteFile(meta, []byte(`{`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.scan(t, pushBd("fine", &calls))
+	if err == nil || !strings.Contains(err.Error(), "cannot tell which Dolt database") || strings.Contains(err.Error(), "push again") {
+		t.Fatalf("scan with unreadable metadata.json = %v, want its own cause", err)
+	}
+}
+
+// A cached result is for the database that was pushing: the same ledger
+// state pushed from another database is checked again, not passed.
+func TestScanForPushCacheIsPerDatabase(t *testing.T) {
+	f := newPushFixture(t)
+	calls := 0
+	if _, err := f.scan(t, pushBd("fine", &calls)); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	err := scanForPush(context.Background(), f.root, filepath.Join(".beads", "embeddeddolt", "other"), f.list, &stderr, pushBd("fine", &calls))
+	if err == nil {
+		t.Fatal("a clean result for one database was reused for a push from another")
+	}
+}
+
+// The scan's bd runs with PATH, HOME and TMPDIR only: a BD_* or BEADS_*
+// variable in the pushing process (BD_DB moves bd 1.3.4's database) cannot
+// point it elsewhere. The environment comes back for the transport after.
+func TestScanForPushIsolatesBdEnv(t *testing.T) {
+	f := newPushFixture(t)
+	for k, v := range map[string]string{
+		"BD_DB": "/elsewhere", "BD_DOLT_HOST": "10.0.0.1", "BD_SOCKET": "/x.sock",
+		"BEADS_DIR": "/elsewhere/.beads", "SSH_AUTH_SOCK": "/agent.sock",
+	} {
+		t.Setenv(k, v)
+	}
+	calls := 0
+	inner := pushBd("fine", &calls)
+	var seen []string
+	spy := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		seen = append(seen, os.Environ()...)
+		return inner(ctx, dir, args...)
+	}
+	if _, err := f.scan(t, spy); err != nil {
+		t.Fatal(err)
+	}
+	if calls == 0 {
+		t.Fatal("bd never ran")
+	}
+	for _, kv := range seen {
+		k, _, _ := strings.Cut(kv, "=")
+		if k != "PATH" && k != "HOME" && k != "TMPDIR" {
+			t.Errorf("the scan's bd saw %s", k)
+		}
+	}
+	if os.Getenv("SSH_AUTH_SOCK") != "/agent.sock" {
+		t.Error("the environment was not restored after the scan")
 	}
 }
 

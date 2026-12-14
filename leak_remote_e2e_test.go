@@ -221,6 +221,25 @@ func TestLedgerGuardEndToEnd(t *testing.T) {
 			t.Errorf("a push without the helper moved the remote")
 		}
 	})
+	// bd imports BEADS_* and BD_* keys from .beads/.env, and this one moves
+	// bd 1.3.4 off the embedded database. The scan's copy leaves .env out, so
+	// it still reads the database pushing and refuses for the planted bead.
+	// dolt pushes it, since bd itself would now look for a server.
+	t.Run(".env override", func(t *testing.T) {
+		if _, err := exec.LookPath("dolt"); err != nil {
+			t.Skip("dolt not on PATH")
+		}
+		env := filepath.Join(e.led, ".beads", ".env")
+		if err := os.WriteFile(env, []byte("BEADS_DOLT_SERVER_MODE=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Remove(env) }()
+		db, err := filepath.Glob(filepath.Join(e.led, ".beads", "embeddeddolt", "*", ".dolt"))
+		if err != nil || len(db) != 1 {
+			t.Fatalf("expected one embedded database, got %v (%v)", db, err)
+		}
+		e.refused(t, filepath.Dir(db[0]), "dolt", "push", "origin", "main")
+	})
 	// Last, since bd cannot delete the branch again: a ledger with a second
 	// Dolt branch is refused before its beads are scanned, because the scan
 	// reads only the checked-out branch.

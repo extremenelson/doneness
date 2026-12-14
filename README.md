@@ -253,15 +253,23 @@ the scan takes over ten minutes (the ledger stays locked while it runs), and
 when `.beads` holds a symlink, which it does not follow.
 
 It also refuses when the push could carry what the scan did not read. bd
-reads one Dolt database, the one `.beads/metadata.json` names, and one
-branch, the one checked out. So the guard refuses a push from any other
-database, and a push when the database has another branch or a tag. A
+reads one Dolt database, the one `.beads/metadata.json` names (`beads`
+when it names none, as bd does), and one branch, the one checked out. So
+the guard refuses a push from any other database, and a push when the
+database has another branch or a tag. It checks the name again in the copy
+it scans, and refuses if `metadata.json` changed in between. A
 merged branch still counts, and bd cannot delete one: delete it with the
 `dolt` CLI (`dolt branch -d <name>`, or `-D` for an unmerged branch, run
 in `.beads/embeddeddolt/<db>`). It refuses a ledger with a
 `.beads/redirect`, one whose `metadata.json` sets `dolt_data_dir`, and
 any whose `bd where` names another database directory than the one
-pushing, since bd then reads a different database. It
+pushing, since bd then reads a different database. Settings elsewhere
+cannot move the scan: it runs bd with only `PATH`, `HOME` and `TMPDIR` from
+the environment, so no `BEADS_*` or `BD_*` variable reaches it, and its copy
+leaves out `.beads/.env`, whose `BEADS_*` and `BD_*` keys bd imports, and
+every other database in `.beads/embeddeddolt`. On bd 1.3.4, an embedded
+ledger's database does not move for `config.yaml`'s `dolt.mode`,
+`dolt.data-dir`, `dolt.host` or `dolt.database`. It
 refuses a ledger whose Dolt history has a commit that holds wisp tables,
 which bd keeps out of commits and the scan does not vouch for; the hook
 on `bd dolt push` leaves that check to this guard. It reads

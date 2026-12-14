@@ -33,7 +33,14 @@ func TestPushDatabase(t *testing.T) {
 	}{
 		{"the database bd reads", embedded, "dn", true, ""},
 		{"another database", embedded, "other", false, `bd reads "dn"`},
-		{"no dolt_database", `{"dolt_mode":"embedded"}`, "dn", false, "names no dolt_database"},
+		// bd 1.3.4 opens embeddeddolt/beads when dolt_database is unset or
+		// empty, so the guard takes that default rather than refusing.
+		{"no dolt_database", `{"dolt_mode":"embedded"}`, "beads", true, ""},
+		{"empty dolt_database", `{"dolt_mode":"embedded","dolt_database":""}`, "beads", true, ""},
+		{"no dolt_database, another database", `{"dolt_mode":"embedded"}`, "dn", false, `bd reads "beads"`},
+		{"dolt_database with a path", `{"dolt_database":"x/dn"}`, "dn", false, "not a plain name"},
+		{"dolt_database dot", `{"dolt_database":"."}`, "dn", false, "not a plain name"},
+		{"dolt_database dot-dot", `{"dolt_database":".."}`, "dn", false, "not a plain name"},
 		{"unreadable metadata", `{`, "dn", false, "cannot tell which Dolt database"},
 		{"no metadata", "", "dn", false, "cannot tell which Dolt database"},
 		{"mode unset, embedded layout", `{"dolt_database":"dn"}`, "dn", true, ""},
@@ -93,6 +100,86 @@ func TestPushDatabaseRefusesARedirect(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), "elsewhere") {
 		t.Errorf("the error names a path: %v", err)
+	}
+}
+
+// LedgerDatabase is the check PushDatabase makes of the ledger itself, which
+// the push guard repeats on its copy: the database bd reads there.
+func TestLedgerDatabase(t *testing.T) {
+	root := t.TempDir()
+	writeMeta(t, root, `{"dolt_mode":"embedded","dolt_database":"dn"}`)
+	if rel, err := LedgerDatabase(root); err != nil || rel != filepath.Join(".beads", "embeddeddolt", "dn") {
+		t.Fatalf("LedgerDatabase = %q, %v", rel, err)
+	}
+	writeMeta(t, root, `{"dolt_mode":"server","dolt_database":"dn"}`)
+	if _, err := LedgerDatabase(root); err == nil {
+		t.Fatal("a server-mode ledger was given a database")
+	}
+}
+
+// IsolateSnapshot leaves the copy only what the scan of the pushing database
+// needs: bd imports BEADS_* and BD_* keys from .beads/.env (bd 1.3.4), which
+// could point it elsewhere, and with no other database in embeddeddolt/ bd
+// can read only the one pushing.
+func TestIsolateSnapshot(t *testing.T) {
+	snap := t.TempDir()
+	beads := filepath.Join(snap, ".beads")
+	for _, p := range []string{
+		"embeddeddolt/dn/.dolt/noms/manifest",
+		"embeddeddolt/other/.dolt/noms/manifest",
+		"embeddeddolt/.doltcfg/privileges.db",
+		"embeddeddolt/.keep",
+		".env",
+		"metadata.json",
+		"config.yaml",
+	} {
+		full := filepath.Join(beads, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := IsolateSnapshot(snap, filepath.Join(".beads", "embeddeddolt", "dn")); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]bool{
+		"embeddeddolt/dn/.dolt/noms/manifest": true,
+		"embeddeddolt/other":                  false,
+		"embeddeddolt/.doltcfg":               true, // not a database
+		"embeddeddolt/.keep":                  true,
+		".env":                                false,
+		"metadata.json":                       true,
+		"config.yaml":                         true,
+	} {
+		_, err := os.Lstat(filepath.Join(beads, p))
+		if got := err == nil; got != want {
+			t.Errorf("%s present = %v, want %v", p, got, want)
+		}
+	}
+}
+
+// IsolateSnapshot never leaves the copy without the database it keeps: a
+// name spelled in another case than the directory (which a case-insensitive
+// file system, macOS's default, opens all the same) keeps that directory or
+// fails, and a database missing from the copy fails, so bd is never left to
+// scan nothing.
+func TestIsolateSnapshotKeepsOrFails(t *testing.T) {
+	snap := t.TempDir()
+	manifest := filepath.Join(snap, ".beads", "embeddeddolt", "dn", ".dolt", "noms", "manifest")
+	if err := os.MkdirAll(filepath.Dir(manifest), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifest, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := IsolateSnapshot(snap, filepath.Join(".beads", "embeddeddolt", "DN"))
+	if _, statErr := os.Stat(manifest); err == nil && statErr != nil {
+		t.Fatal("IsolateSnapshot removed the database it was told to keep, and reported success")
+	}
+	if err := IsolateSnapshot(snap, filepath.Join(".beads", "embeddeddolt", "gone")); err == nil {
+		t.Fatal("IsolateSnapshot passed a copy without the database to scan")
 	}
 }
 
