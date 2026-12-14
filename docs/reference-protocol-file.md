@@ -4,7 +4,7 @@ The format of a repo's protocol file, `docs/agent-protocol.md`: the per-repo val
 orchestrator and its agents read, such as the gate, the landing path and the close
 contract. The copy the skills read is the one home for the format, and this file is a
 published copy of it (below). The shared conventions those values plug into are in
-`reference-agent-dispatch.md`, and this repo's own protocol file is
+[reference-agent-dispatch.md](reference-agent-dispatch.md), and this repo's own protocol file is
 [`docs/agent-protocol.md`](agent-protocol.md).
 
 **This is a published copy.** The skills read their reference files from their own
@@ -15,8 +15,8 @@ reference" as winning over it, that is the copy the skill reads, not this one.
 Likewise, every instruction below about changing this file (changing it in one commit with
 the skills, telling other repos' owners, bumping `v:`) applies to the copy the skills read.
 The dates below are when each rule was decided or each format version set.
-`reference-agent-dispatch.md` is not in `docs/` yet, so its sections are named here by
-heading rather than linked.
+[reference-agent-dispatch.md](reference-agent-dispatch.md) is a published copy in the same
+way.
 
 **Format version: `v:3`** (2026-12-11). [Each key](#each-key-of-v3) specifies the keys this
 version holds, and [Version history](#version-history) says what each version changed. No
@@ -93,14 +93,14 @@ what is ours.
 
 A repo with a Pools line also needs each machine to name its pool, with
 `git config bead-loop.pool <name>` in its clone
-(`reference-agent-dispatch.md`, "Pool labels").
+([Pool labels](reference-agent-dispatch.md#pool-labels)).
 
 It must not repeat the machine budget, the label definitions, the shared rules, or the
 report line. If it needs a different value for one of them, it says so and why, in one line.
 
 `/land-mr` carries a copy of the Landing path values above, so change them together with
 it, `/bead-loop` and, where a repo has one, its own landing command, in one commit
-(`reference-agent-dispatch.md`, "The `/land-mr` skill").
+([The `/land-mr` skill](reference-agent-dispatch.md#the-land-mr-skill)).
 
 **A change to this template reaches no other repo by itself.** Each protocol file is
 committed in its own repo, and a line it leaves out takes the behaviour [each key of
@@ -259,9 +259,9 @@ with names a value for each host, so the default needs no Host line to land.
   cannot disagree about it. If it fails or prints no `origin/` name, stop before claiming,
   and say that `git remote set-head origin --auto` sets it. That is a write to the clone,
   so the user runs it.
-- **It never arms auto-merge**, whatever
-  arming (`reference-agent-dispatch.md`, "The `/bead-loop` skill") comes to allow for a
-  protocol file. On the default, `/bead-loop` step 0 prints
+- **It never arms auto-merge**, whatever arming
+  ([The `/bead-loop` skill](reference-agent-dispatch.md#the-bead-loop-skill)) comes to
+  allow for a protocol file. On the default, `/bead-loop` step 0 prints
   `loop auto-merge: off (default protocol)` without reading further: a default has no
   reviewed Routine or Carve-out paths to arm against.
   `/land-mr` never arms on any protocol.
