@@ -120,7 +120,7 @@ func pushBdWith(notes string, calls *int, branches string) leak.BdRunner {
 func (f pushFixture) scan(t *testing.T, bd leak.BdRunner) (string, error) {
 	t.Helper()
 	var stderr bytes.Buffer
-	err := scanForPush(context.Background(), f.root, filepath.Join(".beads", "embeddeddolt", "tt"), f.list, &stderr, bd)
+	_, err := scanForPush(context.Background(), f.root, filepath.Join(".beads", "embeddeddolt", "tt"), f.list, &stderr, bd)
 	return stderr.String(), err
 }
 
@@ -499,6 +499,90 @@ func TestScanForPushRechecksTheCopy(t *testing.T) {
 	}
 }
 
+// The scan checks the copy's metadata.json again, so a dolt_mode there
+// that the denylist matches is withheld, with the rest of the refusal kept;
+// so is a ledger copy that cannot be made, for a path the denylist matches.
+func TestScanForPushWithholdsTheCopysNames(t *testing.T) {
+	f := newPushFixture(t)
+	meta := filepath.Join(f.root, ".beads", "metadata.json")
+	if err := os.WriteFile(meta, []byte(`{"dolt_mode":"zebrafish-6","dolt_database":"tt"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	out, err := f.scan(t, pushBd("fine", &calls))
+	if err == nil {
+		t.Fatal("a copy whose dolt_mode is not embedded was scanned")
+	}
+	if got := err.Error(); strings.Contains(got, "zebrafish") || !strings.Contains(got, `has dolt_mode "(withheld)"`) {
+		t.Errorf("scan = %q, want the dolt_mode alone withheld", got)
+	}
+	if strings.Contains(out, "zebrafish") {
+		t.Errorf("the scan printed the denylisted dolt_mode:\n%s", out)
+	}
+
+	// A file the copy cannot read stops Snapshot, whose error names it.
+	f = newPushFixture(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file without its read permission")
+	}
+	secret := filepath.Join(f.root, ".beads", "zebrafish-7")
+	if err := os.WriteFile(secret, []byte("x"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	out, err = f.scan(t, pushBd("fine", &calls))
+	if err == nil || strings.Contains(err.Error(), "zebrafish") || strings.Contains(out, "zebrafish") {
+		t.Fatalf("scan of an uncopyable ledger = %v, printed:\n%s", err, out)
+	}
+	// Only the cause, which names the file, is withheld: the ledger's path,
+	// which the denylist does not match, is still named.
+	if want := "copying the ledger at " + f.root + ": (withheld)"; err.Error() != want {
+		t.Errorf("scan of an uncopyable ledger = %q, want %q", err, want)
+	}
+}
+
+// A refusal after a clean scan, such as an ssh program that takes no port,
+// is shown through the denylist the scan used: a name it matches is
+// withheld, and one it does not is still named.
+func TestRemoteHelperWithholdsAfterTheScan(t *testing.T) {
+	t.Setenv("GIT_SSH_COMMAND", "")
+	t.Setenv("GIT_SSH", "/opt/zebrafish-1")
+	t.Setenv("GIT_SSH_VARIANT", "simple")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	const url = "ssh://zebrafish-9.example:22/r.git"
+	run := func(t *testing.T, list string) string {
+		t.Helper()
+		f := newPushFixture(t)
+		if list != "" {
+			if err := os.WriteFile(f.list, []byte(list), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("GIT_DIR", filepath.Join(f.root, ".beads", "embeddeddolt", "tt", ".dolt", "git-remote-cache", "h", "repo.git"))
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.WriteString("capabilities\nconnect git-receive-pack\n")
+		_ = w.Close()
+		calls := 0
+		var out, errb bytes.Buffer
+		if err := remoteHelper([]string{"origin", url}, f.list, r, &out, &errb, pushBd("fine", &calls)); code(err) != 2 {
+			t.Fatalf("remoteHelper = %v: %s", err, errb.String())
+		}
+		if calls == 0 {
+			t.Fatalf("the push was refused before the scan: %s", errb.String())
+		}
+		return errb.String()
+	}
+	if got := run(t, ""); strings.Contains(got, "zebrafish") || !strings.Contains(got, "simple variant") {
+		t.Errorf("denylisted: the refusal printed a denylisted name or lost its reason:\n%s", got)
+	}
+	if got := run(t, "nomatch-[0-9]+\n"); !strings.Contains(got, "zebrafish-9") {
+		t.Errorf("clean denylist: the refusal withheld a URL it may print:\n%s", got)
+	}
+}
+
 // A cached result is for the database that was pushing: the same ledger
 // state pushed from another database is checked again, not passed.
 func TestScanForPushCacheIsPerDatabase(t *testing.T) {
@@ -508,7 +592,7 @@ func TestScanForPushCacheIsPerDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stderr bytes.Buffer
-	err := scanForPush(context.Background(), f.root, filepath.Join(".beads", "embeddeddolt", "other"), f.list, &stderr, pushBd("fine", &calls))
+	_, err := scanForPush(context.Background(), f.root, filepath.Join(".beads", "embeddeddolt", "other"), f.list, &stderr, pushBd("fine", &calls))
 	if err == nil {
 		t.Fatal("a clean result for one database was reused for a push from another")
 	}
@@ -719,7 +803,7 @@ func TestScanForPushWarnsWhenCommittedIDsUnreadable(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	var stderr bytes.Buffer
-	err = scanForPush(ctx, f.root, filepath.Join(".beads", "embeddeddolt", "tt"), f.list, &stderr, func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	_, err = scanForPush(ctx, f.root, filepath.Join(".beads", "embeddeddolt", "tt"), f.list, &stderr, func(ctx context.Context, dir string, args ...string) ([]byte, error) {
 		if len(args) > 2 && strings.Join(args[2:], " ") == "history tt-wisp-1 --json" {
 			return nil, ctx.Err()
 		}
