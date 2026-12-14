@@ -161,8 +161,10 @@ func TestLedgerGuardEndToEnd(t *testing.T) {
 	e := newLedgerEnv(t)
 	e.install()
 
-	// A clean ledger publishes through the guard.
+	// A clean ledger publishes through the guard, a wisp in it included:
+	// bd keeps wisps out of commits, so the scope check and the scan pass.
 	e.must(e.led, "bd", "create", "a clean issue", "--quiet")
+	e.must(e.led, "bd", "create", "a clean wisp", "--ephemeral", "--quiet")
 	e.must(e.led, "bd", "dolt", "push")
 	clean := e.refs(t)
 	if !strings.Contains(clean, "refs/dolt/data") {

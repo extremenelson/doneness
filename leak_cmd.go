@@ -174,19 +174,34 @@ func leakMain(args []string, stdin io.Reader, stderr io.Writer, bd leak.BdRunner
 	case "beads":
 		findings, err = leak.Beads(ctx, dir, d, bd)
 		if err != nil {
-			return usageErr(err.Error())
+			// A refused scan still reports what it found before refusing,
+			// and a finding outranks the refusal: it exits 1, as any does.
+			if len(findings) == 0 {
+				return usageErr(err.Error())
+			}
+			_, _ = fmt.Fprintf(stderr, "doneness leak: %s\n", err)
+			_, _ = io.WriteString(stderr, findingsReport(findings, "beads, before the scan stopped"))
+			return exitCode(1)
 		}
 	}
 
 	if len(findings) == 0 {
 		return nil
 	}
-	report := fmt.Sprintf("doneness leak: %d finding(s) in %s; remove them before publishing:\n", len(findings), mode)
+	_, _ = io.WriteString(stderr, findingsReport(findings, mode))
+	return exitCode(1)
+}
+
+// findingsReport is the report of findings in where, or "" for none.
+func findingsReport(findings []leak.Finding, where string) string {
+	if len(findings) == 0 {
+		return ""
+	}
+	report := fmt.Sprintf("doneness leak: %d finding(s) in %s; remove them before publishing:\n", len(findings), where)
 	for _, f := range findings {
 		report += "  " + f.String() + "\n"
 	}
-	_, _ = io.WriteString(stderr, report)
-	return exitCode(1)
+	return report
 }
 
 // loadDenylist loads the denylist from path, or the default location. A
@@ -287,7 +302,7 @@ func guard(ctx context.Context, command, dir string, d *leak.Denylist, bd leak.B
 	}
 	findings, err := leak.Beads(ctx, dirs[0], d, bd)
 	if err != nil {
-		return blockHook(stderr, "could not scan the ledger: "+d.SafeErr(err).Error(), nil)
+		return blockHook(stderr, "could not scan the ledger: "+d.SafeErr(err).Error(), findings)
 	}
 	if len(findings) > 0 {
 		return blockHook(stderr, "the ledger holds text the denylist forbids", findings)

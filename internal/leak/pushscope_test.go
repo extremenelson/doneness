@@ -136,7 +136,7 @@ func tagDolt(out string, err error) DoltRunner {
 func TestPushScope(t *testing.T) {
 	d := denylist(t, "acme\n")
 	one := `{"branches":["main"],"current":"main","schema_version":1}`
-	noTags := tagDolt(`{"rows": [{"tag_count":0}]}`, nil)
+	noTags := tagDolt(`{"rows": [{"tag_count":0,"wisp_commits":0}]}`, nil)
 	for _, c := range []struct {
 		name     string
 		branches string
@@ -152,8 +152,12 @@ func TestPushScope(t *testing.T) {
 		{"no branch list", `{"schema_version":1}`, noTags, "no branch list", ""},
 		// A failing bd refuses, and its denylisted text is withheld.
 		{"bd branch fails", "", noTags, "(withheld)", ""},
-		{"tags", one, tagDolt(`{"rows": [{"tag_count":2}]}`, nil), "2 tag(s)", ""},
-		{"no rows", one, tagDolt(`{}`, nil), "no tag count", ""},
+		{"tags", one, tagDolt(`{"rows": [{"tag_count":2,"wisp_commits":0}]}`, nil), "2 tag(s)", ""},
+		// A commit that holds wisp tables (their dolt_ignore rule removed)
+		// publishes wisps, which the scan does not vouch for.
+		{"wisp commits", one, tagDolt(`{"rows": [{"tag_count":0,"wisp_commits":3}]}`, nil), "3 commit(s) that hold wisp table data", ""},
+		{"no wisp count", one, tagDolt(`{"rows": [{"tag_count":0}]}`, nil), "no tag or wisp count", ""},
+		{"no rows", one, tagDolt(`{}`, nil), "no tag or wisp count", ""},
 		{"dolt fails", one, tagDolt("", errors.New("boom")), "reading the ledger's Dolt tags", ""},
 		// dolt's error can quote a denylisted name; it is withheld.
 		{"dolt fails with denylisted text", one, tagDolt("", errors.New("dolt: database acme-x locked")), "(withheld)", ""},
