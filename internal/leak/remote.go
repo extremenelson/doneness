@@ -155,7 +155,8 @@ func copyFile(src, dst string) error {
 // skipInSnapshot names. Dolt appends each change to its journal or rewrites its
 // manifest, so any change to the ledger changes the key. extra, whatever
 // else the cached result depends on (the denylist, the scanner's version,
-// and for the push guard whether tags were checked), is mixed in.
+// and for the push guard whether tags and wisp commits were checked), is
+// mixed in.
 func LedgerKey(root string, extra ...[]byte) (string, error) {
 	h := sha256.New()
 	var lines []string

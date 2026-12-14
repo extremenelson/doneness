@@ -223,12 +223,15 @@ func TestPrePushRevs(t *testing.T) {
 }
 
 // listOf is what bd list prints for a ledger whose export is export: every
-// record with an ID.
+// issue record with an ID (bd lists no memories).
 func listOf(export string) []byte {
 	var ids []string
 	for _, line := range strings.Split(export, "\n") {
-		var rec struct{ ID string }
-		if json.Unmarshal([]byte(line), &rec) == nil && rec.ID != "" {
+		var rec struct {
+			ID   string
+			Type string `json:"_type"`
+		}
+		if json.Unmarshal([]byte(line), &rec) == nil && rec.ID != "" && (rec.Type == "issue" || rec.Type == "") {
 			ids = append(ids, `{"id":"`+rec.ID+`"}`)
 		}
 	}
@@ -764,6 +767,7 @@ func TestBeadsRefusesAScanThatSawLess(t *testing.T) {
 	issue := `{"_type":"issue","id":"dn-1","notes":"fine"}` + "\n"
 	version := `[{"CommitHash":"abc123","Issue":{"id":"dn-1"}}]`
 	infra := `{"_type":"issue","id":"dn-a1","issue_type":"agent"}` + "\n"
+	wisp := `{"_type":"issue","id":"dn-w","ephemeral":true}` + "\n"
 	both := `[{"id":"dn-1"},{"id":"dn-2"}]`
 	for _, c := range []struct {
 		name, export, count, list, history, want string
@@ -782,8 +786,31 @@ func TestBeadsRefusesAScanThatSawLess(t *testing.T) {
 		// counts as left out, so the scan refuses rather than passing.
 		{"list without ids", issue, `{"count":1}`, `[{"issue_id":"dn-1"}]`, version, "left out 1 of the 1 issue(s)"},
 		{"bd list fails", issue, `{"count":1}`, "fail", version, "(withheld)"},
+		// A repeated or ephemeral list row must not stand in for an issue
+		// the list left out, as the padded export would then pass.
+		{"list repeats a row", issue + infra, `{"count":2}`, `[{"id":"dn-1"},{"id":"dn-1"}]`, version, "bd list shows 1 issue(s) but bd count reports 2"},
+		{"list padded with a wisp", issue + infra + wisp, `{"count":2}`, `[{"id":"dn-1"},{"id":"dn-w","ephemeral":true}]`, version, "bd list shows 1 issue(s) but bd count reports 2"},
+		// bd count leaves wisps out, so a wisp cannot make up the count.
+		{"export padded with a wisp", issue + wisp, `{"count":2}`, `[{"id":"dn-1"},{"id":"dn-w","ephemeral":true}]`, version, "wrote 1 issue(s) but bd count reports 2"},
+		// A memory whose ID is a left-out issue's is not that issue.
+		{"memory stands in", issue + infra + `{"_type":"memory","id":"dn-2","value":"x"}` + "\n", `{"count":2}`, both, version, "left out 1 of the 2 issue(s)"},
+		// The refusal counts each left-out issue once, against the distinct
+		// issues listed.
+		{"list repeats a left-out row", issue + infra, `{"count":2}`, `[{"id":"dn-1"},{"id":"dn-2"},{"id":"dn-2"}]`, version, "left out 1 of the 2 issue(s)"},
 		{"empty history", issue, `{"count":1}`, "", `[]`, "no committed version"},
 		{"null history", issue, `{"count":1}`, "", `null`, "no committed version"},
+		// An issue is a wisp only if every record of it says so: one
+		// ephemeral record ahead of a committed one must not excuse its
+		// missing history.
+		{"export disagrees on ephemeral", `{"_type":"issue","id":"dn-1","ephemeral":true}` + "\n" + issue, `{"count":0}`, "", `[]`, "no committed version"},
+		// The list must agree too: a wisp the list calls committed needs
+		// its history.
+		{"list disagrees on ephemeral", `{"_type":"issue","id":"dn-1","ephemeral":true}` + "\n", `{"count":0}`, `[{"id":"dn-1"}]`, `[]`, "no committed version"},
+		// The list must show a wisp: one it leaves out needs its history.
+		{"wisp not listed", wisp, `{"count":0}`, `[]`, version, "no committed version"},
+		// Every list row must agree: a repeated row that calls it committed
+		// makes it an issue that needs its history.
+		{"list rows disagree", wisp, `{"count":0}`, `[{"id":"dn-w","ephemeral":true},{"id":"dn-w"}]`, version, "no committed version"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			bd := func(_ context.Context, _ string, args ...string) ([]byte, error) {
@@ -804,6 +831,9 @@ func TestBeadsRefusesAScanThatSawLess(t *testing.T) {
 					}
 					return []byte(c.list), nil
 				case "history":
+					if args[1] == "dn-w" {
+						return []byte(`null`), nil // bd 1.3.4 has no history for a wisp
+					}
 					return []byte(c.history), nil
 				}
 				return nil, fmt.Errorf("unexpected bd %v", args)
@@ -816,6 +846,147 @@ func TestBeadsRefusesAScanThatSawLess(t *testing.T) {
 				t.Errorf("the error repeats denylisted text: %v", err)
 			}
 		})
+	}
+}
+
+// TestBeadsWispWithoutHistory: a wisp is never committed, so it has no
+// history and a push does not carry it; that is not a refusal, and its
+// current text is still scanned. bd 1.3.4 lists it under --include-infra.
+func TestBeadsWispWithoutHistory(t *testing.T) {
+	d := denylist(t, "acme\n")
+	export := `{"_type":"issue","id":"dn-1","notes":"fine"}
+{"_type":"issue","id":"dn-wisp-1","ephemeral":true,"title":"for Acme"}
+`
+	bd := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "export":
+			return []byte(export), nil
+		case "count":
+			return []byte(`{"count":1}`), nil
+		case "list":
+			return []byte(`[{"id":"dn-1"},{"id":"dn-wisp-1","ephemeral":true}]`), nil
+		case "history":
+			if args[1] == "dn-1" {
+				return []byte(`[{"CommitHash":"abc123","Issue":{"id":"dn-1"}}]`), nil
+			}
+			return []byte(`null`), nil
+		}
+		return nil, fmt.Errorf("unexpected bd %v", args)
+	}
+	got, err := Beads(context.Background(), t.TempDir(), d, bd)
+	if err != nil {
+		t.Fatalf("a ledger with a wisp was refused: %v", err)
+	}
+	equal(t, got, "dn-wisp-1 title:1: matches denylist line 1")
+}
+
+// TestBeadsWispHistoryScanned: a wisp that does have committed versions (an
+// issue made ephemeral after it was committed) has them scanned, each
+// finding labelled with its commit.
+func TestBeadsWispHistoryScanned(t *testing.T) {
+	d := denylist(t, "acme\n")
+	bd := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "export":
+			return []byte(`{"_type":"issue","id":"dn-w","ephemeral":true,"title":"fine"}` + "\n"), nil
+		case "count":
+			return []byte(`{"count":1}`), nil
+		case "list":
+			return []byte(`[{"id":"dn-w","ephemeral":true}]`), nil
+		case "history":
+			return []byte(`[{"CommitHash":"abc123","Issue":{"id":"dn-w","title":"for Acme"}}]`), nil
+		}
+		return nil, fmt.Errorf("unexpected bd %v", args)
+	}
+	got, err := Beads(context.Background(), t.TempDir(), d, bd)
+	if err != nil {
+		t.Fatalf("Beads = %v", err)
+	}
+	equal(t, got, "dn-w @abc123 title:1: matches denylist line 1")
+}
+
+// TestBeadsEphemeralWithHistoryIsAnIssue: an issue flagged ephemeral that
+// has committed versions is a committed issue, not a wisp: bd count counts
+// it (a row in the issues table with its flag set, as an import or direct
+// SQL leaves it), and its history is scanned. A row only the list calls
+// ephemeral is the same.
+func TestBeadsEphemeralWithHistoryIsAnIssue(t *testing.T) {
+	d := denylist(t, "acme\n")
+	for name, c := range map[string]struct{ export, list string }{
+		"flagged in both":          {`{"_type":"issue","id":"dn-1","ephemeral":true,"title":"fine"}` + "\n", `[{"id":"dn-1","ephemeral":true}]`},
+		"flagged in the list only": {`{"_type":"issue","id":"dn-1","title":"fine"}` + "\n", `[{"id":"dn-1","ephemeral":true}]`},
+	} {
+		bd := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch args[0] {
+			case "export":
+				return []byte(c.export), nil
+			case "count":
+				return []byte(`{"count":1}`), nil
+			case "list":
+				return []byte(c.list), nil
+			case "history":
+				return []byte(`[{"CommitHash":"abc123","Issue":{"id":"dn-1","title":"for Acme"}}]`), nil
+			}
+			return nil, fmt.Errorf("unexpected bd %v", args)
+		}
+		got, err := Beads(context.Background(), t.TempDir(), d, bd)
+		if err != nil {
+			t.Fatalf("%s: Beads = %v", name, err)
+		}
+		equal(t, got, "dn-1 @abc123 title:1: matches denylist line 1")
+	}
+}
+
+// TestBeadsReportsFindingsBeforeRefusing: a refusal still returns what the
+// scan found before it, so the user hears about it now.
+func TestBeadsReportsFindingsBeforeRefusing(t *testing.T) {
+	d := denylist(t, "acme\n")
+	export := `{"_type":"issue","id":"dn-1","notes":"for Acme"}` + "\n"
+	version := `[{"CommitHash":"abc123","Issue":{"id":"dn-1"}}]`
+	for name, c := range map[string]struct{ count, history, want string }{
+		"count":   {`{"count":2}`, version, "bd count reports 2"},
+		"history": {`{"count":1}`, `[]`, "no committed version"},
+	} {
+		bd := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			switch args[0] {
+			case "export":
+				return []byte(export), nil
+			case "count":
+				return []byte(c.count), nil
+			case "list":
+				return listOf(export), nil
+			case "history":
+				return []byte(c.history), nil
+			}
+			return nil, fmt.Errorf("unexpected bd %v", args)
+		}
+		got, err := Beads(context.Background(), t.TempDir(), d, bd)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("%s: Beads = %v, want a refusal naming %q", name, err, c.want)
+		}
+		equal(t, got, "dn-1 notes:1: matches denylist line 1")
+	}
+}
+
+// TestBeadsShortExportRefusedBeforeHistory: an export with fewer issues than
+// bd count is refused before any history call, so a large ledger gets the
+// actionable reason rather than running out of the push guard's budget.
+func TestBeadsShortExportRefusedBeforeHistory(t *testing.T) {
+	export := `{"_type":"issue","id":"dn-1","notes":"fine"}` + "\n"
+	bd := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "export":
+			return []byte(export), nil
+		case "count":
+			return []byte(`{"count":2}`), nil
+		case "list":
+			return listOf(export), nil
+		}
+		return nil, fmt.Errorf("unexpected bd %v", args)
+	}
+	_, err := Beads(context.Background(), t.TempDir(), denylist(t, "acme\n"), bd)
+	if err == nil || !strings.Contains(err.Error(), "wrote 1 issue(s) but bd count reports 2") {
+		t.Fatalf("Beads = %v, want the count refusal before any history call", err)
 	}
 }
 

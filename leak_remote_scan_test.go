@@ -273,6 +273,35 @@ func TestRemoteHelperRefusesFinding(t *testing.T) {
 	}
 }
 
+// A scan refused part way still reports what it found before it stopped,
+// with the advice a finding gets: the text must leave the history.
+func TestScanForPushRefusalReportsFindings(t *testing.T) {
+	f := newPushFixture(t)
+	calls := 0
+	inner := pushBd("planted zebrafish-42", &calls)
+	short := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "--sandbox --readonly count --json" {
+			return []byte(`{"count":2}`), nil
+		}
+		return inner(ctx, dir, args...)
+	}
+	out, err := f.scan(t, short)
+	if err == nil || errors.Is(err, errFound) || !strings.Contains(err.Error(), "bd count reports 2") {
+		t.Fatalf("scan = %v, want the count refusal", err)
+	}
+	for _, s := range []string{"tt-1 notes:1", "rewritten out of the history", "before the scan stopped"} {
+		if !strings.Contains(out, s) {
+			t.Errorf("the refusal's report lacks %q:\n%s", s, out)
+		}
+	}
+	if strings.Contains(out+err.Error(), "zebrafish") {
+		t.Errorf("the refusal repeats the denylisted text: %v\n%s", err, out)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(f.state, "doneness", "leak-push")); len(entries) != 0 {
+		t.Error("a refused scan was cached")
+	}
+}
+
 // A scan that fails refuses the push and caches nothing, so the next push
 // scans again.
 func TestScanForPushBdErrorRefusesUncached(t *testing.T) {
@@ -345,6 +374,38 @@ func TestRemoteHelperScanBudget(t *testing.T) {
 	}
 }
 
+// A scan that runs out of budget part way still reports what it found.
+func TestRemoteHelperScanBudgetReportsFindings(t *testing.T) {
+	f := newPushFixture(t)
+	gitDir := filepath.Join(f.root, ".beads/embeddeddolt/tt/.dolt/git-remote-cache/h/repo.git")
+	if err := os.MkdirAll(gitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_DIR", gitDir)
+	// History blocks until the budget runs out, so the budget only has to
+	// outlast the steps before it, which take milliseconds.
+	old := pushScanBudget
+	pushScanBudget = time.Second
+	t.Cleanup(func() { pushScanBudget = old })
+	calls := 0
+	inner := pushBd("planted zebrafish-42", &calls)
+	slow := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if len(args) > 2 && args[2] == "history" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return inner(ctx, dir, args...)
+	}
+	var stdout, stderr bytes.Buffer
+	err := remoteHelper([]string{"origin", "file://" + filepath.Join(t.TempDir(), "remote.git")}, f.list, helperStdin(t), &stdout, &stderr, slow)
+	if code(err) == 0 || !strings.Contains(stderr.String(), "did not finish within") || !strings.Contains(stderr.String(), "tt-1 notes:1") {
+		t.Fatalf("remoteHelper = %v, want the budget refusal and the finding:\n%s", err, &stderr)
+	}
+	if strings.Contains(stderr.String(), "zebrafish") {
+		t.Errorf("the refusal repeats the denylisted text:\n%s", &stderr)
+	}
+}
+
 // helperStdin is git's side of a connect session, as a file remoteHelper
 // can read.
 func helperStdin(t *testing.T) *os.File {
@@ -407,7 +468,7 @@ func TestScanForPushCacheDoesNotOutliveTheScope(t *testing.T) {
 	}
 	pushDolt = func() leak.DoltRunner {
 		return func(context.Context, string, ...string) ([]byte, error) {
-			return []byte(`{"rows": [{"tag_count":1}]}`), nil
+			return []byte(`{"rows": [{"tag_count":1,"wisp_commits":0}]}`), nil
 		}
 	}
 	if _, err := f.scan(t, pushBd("fine", &calls)); err == nil || !strings.Contains(err.Error(), "1 tag(s)") {
@@ -432,7 +493,7 @@ func TestScanForPushRefusesOtherRefs(t *testing.T) {
 	pushDolt = func() leak.DoltRunner {
 		return func(_ context.Context, dir string, _ ...string) ([]byte, error) {
 			doltDir = dir
-			return []byte(`{"rows": [{"tag_count":1}]}`), nil
+			return []byte(`{"rows": [{"tag_count":1,"wisp_commits":0}]}`), nil
 		}
 	}
 	if _, err := f.scan(t, pushBd("fine", &calls)); err == nil || !strings.Contains(err.Error(), "1 tag(s)") {
@@ -445,7 +506,7 @@ func TestScanForPushRefusesOtherRefs(t *testing.T) {
 
 	pushDolt = func() leak.DoltRunner {
 		return func(context.Context, string, ...string) ([]byte, error) {
-			return []byte(`{"rows": [{"tag_count":0}]}`), nil
+			return []byte(`{"rows": [{"tag_count":0,"wisp_commits":0}]}`), nil
 		}
 	}
 	if out, err := f.scan(t, pushBd("fine", &calls)); err != nil {

@@ -187,6 +187,29 @@ func TestLeakHookFailureModes(t *testing.T) {
 	}
 }
 
+// TestLeakRefusedScanReportsFindings: the beads mode and the hook report
+// what a refused scan found before it stopped, and why it stopped. The beads
+// mode exits 1, as for any finding; the hook blocks with 2.
+func TestLeakRefusedScanReportsFindings(t *testing.T) {
+	short := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "count --json" {
+			return []byte(`{"count":2}`), nil
+		}
+		return ledgerBd(ctx, dir, args...)
+	}
+	cmd := "bd dolt " + "push"
+	payload := fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":%q}}`, t.TempDir(), cmd)
+	for _, mode := range []string{"beads", "hook"} {
+		var stderr bytes.Buffer
+		err := leakMain([]string{"--denylist", leakList(t), mode}, strings.NewReader(payload), &stderr, short)
+		want := map[string]int{"beads": 1, "hook": 2}[mode]
+		if exitOf(err) != want || !strings.Contains(stderr.String(), "dn-1 notes:2: matches denylist line 2") ||
+			!strings.Contains(stderr.String(), "bd count reports 2") {
+			t.Errorf("%s: exit %d, want %d and a refusal naming the finding and its reason:\n%s", mode, exitOf(err), want, &stderr)
+		}
+	}
+}
+
 func TestLeakNoDenylistWarnsOnceAndPasses(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "absent")
 	var stderr bytes.Buffer

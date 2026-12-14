@@ -160,7 +160,14 @@ when it leaves out an issue `bd list` shows (as `export.exclude_owners` in
 `.beads/config.yaml` makes it do), or when an issue has no committed version, as a new issue does under
 `dolt.auto-commit` `batch` or `off` until the next commit. A commit is
 permanent, so remove any denylisted text from the uncommitted issues first,
-then commit (`bd vc commit`) and scan again.
+then commit (`bd vc commit`) and scan again. Wisps (ephemeral issues) are
+the exception: bd keeps them out of Dolt's commits, so a push does not carry
+them, `bd count` leaves them out, and a wisp with no committed version is not
+refused. An issue is a wisp only when both `bd export` and `bd list` mark it
+ephemeral and it has no committed version. Its text is still scanned, and one
+the export leaves out is still refused. A
+refusal also lists any findings the scan made before it stopped; the `beads`
+mode then exits 1, as for any finding.
 
 A finding names the place (`file:line`, a short commit and file, or a bead
 and field) and the denylist line that matched. It never prints the pattern or
@@ -255,8 +262,11 @@ in `.beads/embeddeddolt/<db>`). It refuses a ledger with a
 `.beads/redirect`, one whose `metadata.json` sets `dolt_data_dir`, and
 any whose `bd where` names another database directory than the one
 pushing, since bd then reads a different database. It
-reads tags with the `dolt` CLI too, and checks them only where `dolt` is on
-`PATH`. It verifies only an embedded-mode ledger (`dolt_mode` `embedded` or
+refuses a ledger whose Dolt history has a commit that holds wisp tables,
+which bd keeps out of commits and the scan does not vouch for; the hook
+on `bd dolt push` leaves that check to this guard. It reads
+tags and those commits with the `dolt` CLI, and checks them only where
+`dolt` is on `PATH`. It verifies only an embedded-mode ledger (`dolt_mode` `embedded` or
 unset in `metadata.json`), and refuses a push from any other. Like every
 `beads` scan, it also refuses when the scan may have seen less than the
 ledger holds (see the `beads` mode above).
@@ -361,15 +371,17 @@ the guard was in place is already public. What the checks do not see:
   cloud storage), a `git+https://` remote (`install` reports both as
   unguarded), or a push run with the global config bypassed
   (`GIT_CONFIG_GLOBAL`, another `HOME`) or with a rewritten push URL.
-  `--check` reads the global rules; it does not ask git what a push from
+  There, only the hook's scan runs, which neither checks Dolt tags nor
+  commits that hold wisp table data. `--check` reads the global rules; it does not ask git what a push from
   Dolt's cache repository resolves to, so a `pushurl` or a longer matching
   rule in another config goes unnoticed. git matches `pushInsteadOf` as a
   prefix, so the rule also catches pushes to a URL that starts with the
   ledger's (`…/repo.git-old`), and the helper refuses those. It
   guards against mistakes, not against someone removing the rule. It scans
   the checked-out branch as it is on disk, so an uncommitted leak blocks a
-  push as well. Where `dolt` is not on `PATH` it cannot see Dolt tags, and a
-  tag pointing at commits outside that branch is published unscanned.
+  push as well. Where `dolt` is not on `PATH` it cannot see Dolt tags or
+  commits that hold wisp tables, and a tag pointing at commits outside that
+  branch, or a committed wisp's history, is published unscanned.
 - bd's auto-backup (`backup.enabled`) can also copy the ledger to a remote
   destination; the hook does not check it, so keep it off or local.
 - bops's claim lock pushes its own git refs with `--no-verify`, so the

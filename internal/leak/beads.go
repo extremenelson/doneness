@@ -31,9 +31,18 @@ func RunBd(ctx context.Context, dir string, args ...string) ([]byte, error) {
 // A scan that may have seen less than the ledger holds is an error, not a
 // clean result: an export with fewer issues than `bd count` reports, an
 // issue `bd list` shows that the export left out (as export.exclude_owners
-// makes it do), a list shorter than the count, or an issue whose history
-// has no version (a ledger with uncommitted issues, or a bd whose output
-// changed).
+// makes it do), a list with fewer distinct issues than the count, or an
+// issue whose history has no version (a ledger with uncommitted issues, or a
+// bd whose output changed). The findings gathered before such a refusal are
+// returned with it.
+//
+// Wisps are kept out of Dolt's commits, so a push does not carry them: bd
+// count leaves them out, and a wisp's missing history is not refused. An
+// issue is a wisp only when every export record and every list row of it
+// says ephemeral and it has no committed version; bd 1.3.4 lists wisps
+// under --include-infra. One with committed versions is a committed issue
+// whatever its flag says, and is counted. A wisp's current text is still
+// scanned, and one the export leaves out is still refused.
 //
 // Not covered: past versions of deleted issues, the history of comments,
 // memories, labels and dependencies, bd's other tables, Dolt branches other
@@ -58,26 +67,34 @@ func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding
 
 	var issues []string
 	isIssue := map[string]bool{}
-	exported := map[string]bool{}
+	ephemeral := map[string]bool{}
 	for _, line := range bytes.Split(out, []byte("\n")) {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
 		var rec map[string]any
 		if err := json.Unmarshal(line, &rec); err != nil {
-			return nil, d.SafeErr(fmt.Errorf("reading bd export: %w", err))
+			return findings, d.SafeErr(fmt.Errorf("reading bd export: %w", err))
 		}
 		id, _ := rec["id"].(string)
+		// Only an issue record stands for an issue: a memory or other record
+		// whose ID equals a left-out issue's must not hide it from the list
+		// check below. Distinct IDs only, so a repeated record cannot make
+		// up for a missing one. An issue is a wisp only if every record of
+		// it says so, whatever their order.
+		if t, _ := rec["_type"].(string); id != "" && (t == "issue" || t == "") {
+			e, _ := rec["ephemeral"].(bool)
+			switch {
+			case !isIssue[id]:
+				isIssue[id] = true
+				issues = append(issues, id)
+				ephemeral[id] = e
+			case !e:
+				ephemeral[id] = false
+			}
+		}
 		if id == "" {
 			id = "(record without id)"
-		} else {
-			exported[id] = true
-		}
-		// Distinct IDs only: a repeated record must not make up for a
-		// missing one in the count check below.
-		if t, _ := rec["_type"].(string); (t == "issue" || t == "") && !isIssue[id] {
-			isIssue[id] = true
-			issues = append(issues, id)
 		}
 		fs := walk(id, rec, d)
 		add(fs, func(f Finding) string { return id + "|" + f.String() })
@@ -85,47 +102,65 @@ func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding
 
 	cout, err := bd(ctx, dir, "count", "--json")
 	if err != nil {
-		return nil, d.SafeErr(err)
+		return findings, d.SafeErr(err)
 	}
 	var count struct{ Count *int }
 	if err := json.Unmarshal(cout, &count); err != nil || count.Count == nil {
-		return nil, d.SafeErr(fmt.Errorf("reading bd count: no count in its output"))
+		return findings, d.SafeErr(fmt.Errorf("reading bd count: no count in its output"))
 	}
+	// Excluding wisps below only lowers the export's total, so a short
+	// export is refused now, before a history call per issue.
 	if len(issues) < *count.Count {
-		return nil, fmt.Errorf("bd export wrote %d issue(s) but bd count reports %d, so the scan would miss some", len(issues), *count.Count)
+		return findings, fmt.Errorf("bd export wrote %d issue(s) but bd count reports %d, so the scan would miss some", len(issues), *count.Count)
 	}
-	// The export also writes infra, template and gate records, which the
-	// count leaves out, so they could make up for issues the export dropped
-	// (export.exclude_owners drops some by design). Every issue bd lists,
-	// templates included, must be one the export wrote. Wisps are not listed:
-	// they are never committed, so a push cannot carry them.
+	// The export also writes records the count may leave out, so they could
+	// make up for issues the export dropped (export.exclude_owners drops
+	// some by design). Every issue bd lists, in every tier, must be one the
+	// export wrote. bd 1.3.4's count covers templates and gates but not
+	// wisps, so the list's distinct non-wisp issues must reach it: repeated
+	// rows and wisps cannot make up for a missing one. An ephemeral issue
+	// with committed versions still counts as listed.
 	lout, err := bd(ctx, dir, "list", "--all", "--include-infra", "--include-gates", "--include-templates", "--limit", "0", "--brief", "--json")
 	if err != nil {
-		return nil, d.SafeErr(err)
+		return findings, d.SafeErr(err)
 	}
 	var listed []struct {
-		ID *string `json:"id"`
+		ID        *string `json:"id"`
+		Ephemeral bool    `json:"ephemeral"`
 	}
 	if err := json.Unmarshal(lout, &listed); err != nil {
-		return nil, fmt.Errorf("reading bd list: no issue list in its output")
+		return findings, fmt.Errorf("reading bd list: no issue list in its output")
 	}
-	if len(listed) < *count.Count {
-		return nil, fmt.Errorf("bd list shows %d issue(s) but bd count reports %d, so the scan cannot tell what the export left out", len(listed), *count.Count)
-	}
-	missing := 0
+	// Rows without an ID are counted one by one; they cannot be told apart.
+	// listEphemeral holds, for each listed ID, whether every row of it says
+	// ephemeral.
+	missing, listEphemeral := map[string]bool{}, map[string]bool{}
+	noID := 0
 	for _, l := range listed {
-		if l.ID == nil || !exported[*l.ID] {
-			missing++
+		if l.ID == nil {
+			noID++
+			continue
 		}
+		if !isIssue[*l.ID] {
+			missing[*l.ID] = true
+		}
+		e, seen := listEphemeral[*l.ID]
+		listEphemeral[*l.ID] = l.Ephemeral && (e || !seen)
 	}
-	if missing > 0 {
-		return nil, fmt.Errorf("bd export left out %d of the %d issue(s) bd list shows (is export.exclude_owners set?), so the scan would miss them", missing, len(listed))
+	if n := len(missing) + noID; n > 0 {
+		return findings, fmt.Errorf("bd export left out %d of the %d issue(s) bd list shows (is export.exclude_owners set?), so the scan would miss them", n, len(listEphemeral)+noID)
 	}
+	// A wisp only if the export and the list agree and it has no committed
+	// version; an ID the list leaves out is not one.
+	for id := range ephemeral {
+		ephemeral[id] = ephemeral[id] && listEphemeral[id]
+	}
+	wisp := map[string]bool{}
 
 	for _, id := range issues {
 		hout, err := bd(ctx, dir, "history", id, "--json")
 		if err != nil {
-			return nil, d.SafeErr(err)
+			return findings, d.SafeErr(err)
 		}
 		var versions []struct {
 			CommitHash string
@@ -133,17 +168,21 @@ func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding
 			Issue      map[string]any
 		}
 		if err := json.Unmarshal(hout, &versions); err != nil {
-			return nil, d.SafeErr(fmt.Errorf("reading bd history %s: %w", id, err))
+			return findings, d.SafeErr(fmt.Errorf("reading bd history %s: %w", id, err))
+		}
+		if len(versions) == 0 && ephemeral[id] {
+			wisp[id] = true
+			continue
 		}
 		if len(versions) == 0 {
 			// A commit is permanent, so the advice puts removing leaks first.
-			return nil, d.SafeErr(fmt.Errorf("bd history %s has no committed version, so its history cannot be scanned; "+
+			return findings, d.SafeErr(fmt.Errorf("bd history %s has no committed version, so its history cannot be scanned; "+
 				"remove any denylisted text from the uncommitted issues, then commit (bd vc commit) and try again", d.name(id)))
 		}
 		for _, v := range versions {
 			if v.Issue == nil {
 				// A renamed field would otherwise scan nothing, silently.
-				return nil, d.SafeErr(fmt.Errorf("reading bd history %s: a version without its issue", id))
+				return findings, d.SafeErr(fmt.Errorf("reading bd history %s: a version without its issue", id))
 			}
 			short := v.CommitHash[:min(12, len(v.CommitHash))]
 			fs := walk(id, v.Issue, d)
@@ -158,6 +197,19 @@ func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding
 				return id + "|" + strings.Replace(f.String(), " @"+short, "", 1)
 			})
 		}
+	}
+
+	if n := len(issues) - len(wisp); n < *count.Count {
+		return findings, fmt.Errorf("bd export wrote %d issue(s) but bd count reports %d, so the scan would miss some", n, *count.Count)
+	}
+	shown := 0
+	for id := range listEphemeral {
+		if !wisp[id] {
+			shown++
+		}
+	}
+	if n := shown + noID; n < *count.Count {
+		return findings, fmt.Errorf("bd list shows %d issue(s) but bd count reports %d, so the scan cannot tell what the export left out", n, *count.Count)
 	}
 	return findings, nil
 }

@@ -98,8 +98,8 @@ func remoteHelper(args []string, listPath string, stdin *os.File, stdout, stderr
 
 var errFound = errors.New("found")
 
-// pushDolt gives the dolt CLI the push guard reads tags with, or nil when
-// there is none on PATH. Tests replace it.
+// pushDolt gives the dolt CLI the push guard reads tags and wisp commits
+// with, or nil when there is none on PATH. Tests replace it.
 var pushDolt = func() leak.DoltRunner {
 	if _, err := exec.LookPath("dolt"); err != nil {
 		return nil
@@ -182,19 +182,30 @@ func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Write
 	}
 	findings, err := leak.Beads(ctx, snap, d, sandboxed)
 	if err != nil {
+		// Report what the scan found before it stopped, a budget that ran
+		// out included: those must go too, whatever else is wrong.
+		_, _ = io.WriteString(stderr, pushReport(findings, shown, " before the scan stopped"))
 		return fmt.Errorf("scanning the ledger at %s: %w", shown, err)
 	}
-	text := ""
-	if len(findings) > 0 {
-		text = fmt.Sprintf("doneness leak: ledger push refused: %d finding(s) in the ledger at %s. A push publishes the ledger's whole history, so editing or deleting the bead does not clear it; the text must be rewritten out of the history first (see 'Limits' in the doneness README):\n", len(findings), shown)
-		for _, f := range findings {
-			text += "  " + f.String() + "\n"
-		}
-	}
+	text := pushReport(findings, shown, "")
 	if cacheFile != "" {
 		writeCached(cacheFile, text)
 	}
 	return reportPush(text, stderr)
+}
+
+// pushReport is the push guard's report of findings in the ledger at shown,
+// or "" for none. partial qualifies the count of a scan that stopped early,
+// which may have more.
+func pushReport(findings []leak.Finding, shown, partial string) string {
+	if len(findings) == 0 {
+		return ""
+	}
+	text := fmt.Sprintf("doneness leak: ledger push refused: %d finding(s) in the ledger at %s%s. A push publishes the ledger's whole history, so editing or deleting the bead does not clear it; the text must be rewritten out of the history first (see 'Limits' in the doneness README):\n", len(findings), shown, partial)
+	for _, f := range findings {
+		text += "  " + f.String() + "\n"
+	}
+	return text
 }
 
 // A cached result is cacheClean, or cacheFindings followed by the report.
@@ -488,12 +499,12 @@ func stateHome() (string, error) {
 }
 
 // pushCacheKey names the cached result for a ledger state and denylist. It
-// records whether dolt could check tags, so a clean result cached without
-// that check does not stand once dolt is found.
-func pushCacheKey(root string, list []byte, tagsChecked bool) (string, error) {
-	mode := []byte("tags unchecked")
-	if tagsChecked {
-		mode = []byte("tags checked")
+// records whether dolt could check tags and wisp commits, so a clean result
+// cached without that check does not stand once dolt is found.
+func pushCacheKey(root string, list []byte, doltChecked bool) (string, error) {
+	mode := []byte("dolt unchecked")
+	if doltChecked {
+		mode = []byte("dolt checked")
 	}
 	return leak.LedgerKey(root, list, selfStamp(), mode)
 }
