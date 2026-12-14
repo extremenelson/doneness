@@ -169,14 +169,21 @@ func (d *Denylist) WithholdPath(path string) string {
 	return path
 }
 
-// SafeErr returns err, or a stand-in when its text matches, since an error
-// from bd or git can quote an ID, a path or bead text.
+// SafeErr returns err, or a stand-in when its text matches, whole or on any
+// of its lines, since an error from bd or git can quote an ID, a path or bead
+// text. Both checks are needed, as in WithholdPath: an anchored pattern
+// matches one line of a multi-line error only through Scan, and one whose
+// match spans a line break only the whole text.
 func (d *Denylist) SafeErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if fs := d.Scan("", err.Error()); len(fs) > 0 {
+	text := err.Error()
+	if fs := d.Scan("", text); len(fs) > 0 {
 		return fmt.Errorf("an error whose text matches denylist line %d (withheld)", fs[0].Pattern)
+	}
+	if p, ok := d.match(text); ok {
+		return fmt.Errorf("an error whose text matches denylist line %d (withheld)", p)
 	}
 	return err
 }
