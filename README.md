@@ -155,7 +155,7 @@ denylist, or one with no patterns, every mode warns once and passes.
 | `beads` | every record of `bd export --all` (comments and memories included), keys and values, and every past version of each current issue from `bd history`, with its committer |
 | `pre-push <remote> [<url>]` | git's pre-push hook: what the push would publish: the pushed ref names, annotated tags' text and the commits the remote does not hold yet (read from the URL with `git ls-remote`; without a URL, or where that fails, every commit the pushed refs reach that the remote does not hold at a ref pushed, the failure with a warning); a ref at a tree or blob is refused |
 | `install [--apply \| --check] [--bin <dir>]` | sets up the publish-time ledger guard for the ledger in the current directory (see "At publish time" below) |
-| `hook` | Claude Code PreToolUse hook for Bash, an early warning and not a guarantee: blocks any `bd`, `bops` or `dolt` command it sees while bd auto-push is on, and lets a ledger publish it sees run only on its own and only after a clean `beads` scan |
+| `hook` | Claude Code PreToolUse hook for Bash and Monitor, an early warning and not a guarantee: blocks any `bd`, `bops` or `dolt` command it sees while bd auto-push is on, and lets a ledger publish it sees run only on its own and only after a clean `beads` scan |
 
 A `beads` scan, and so the hook and the publish-time guard, refuses with an
 error rather than a clean result when it may have seen less than the ledger
@@ -321,10 +321,17 @@ room for a large ledger's scan, since a hook that times out lets the command
 run:
 
 ```json
-{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
-  "command": "if doneness leak -h >/dev/null 2>&1; then exec doneness leak hook; fi",
+{"hooks": {"PreToolUse": [{"matcher": "Bash|Monitor", "hooks": [{"type": "command",
+  "command": "if doneness leak -h >/dev/null 2>&1; then doneness leak hook; s=$?; if [ $s -ne 0 ] && [ $s -ne 2 ]; then echo 'doneness leak hook did not finish, so this command is blocked; try it once more, and if it is blocked again, stop and tell the user' >&2; s=2; fi; exit $s; fi",
   "timeout": 600}]}]}}
 ```
+
+The matcher covers the Monitor tool, which runs a shell command as Bash
+does, so a Monitor watch loop that runs `bd` is blocked while auto-push is
+on, as a Bash command is. The exit-status check blocks the command, and
+says why, when the hook itself dies (a SIGKILL, an out-of-memory kill),
+which Claude Code would otherwise read as a non-blocking error. A timeout
+that kills the shell as well still lets the command run.
 
 The hook blocks a publish that is not one line on its own, optionally after
 `cd <dir> &&` or with `-C <dir>` before the subcommand, so that nothing writes
@@ -359,8 +366,10 @@ that turns it off. It checks each ledger the command may write, following
 `cd <dir>` and `-C <dir>`; a directory that does not exist yet has no ledger.
 It blocks a command that names a ledger in a way it cannot follow: `--db`,
 `--global`, `--database`, `--data-dir`, a `BEADS_` variable set anywhere
-(`export BEADS_DIR=…` included), `pushd`, `cd -`, or a wrapper that changes
-directory (`env -C`, `sudo -D`, `find -execdir`).
+(`export BEADS_DIR=…` included), `pushd`, `cd -`, a relative `cd <dir>`
+while `CDPATH` is set in the hook's environment or the command mentions
+`CDPATH`, zsh's `cdpath`, or `cdable_vars` anywhere (write `cd ./<dir>`),
+or a wrapper that changes directory (`env -C`, `sudo -D`, `find -execdir`).
 
 Without the publish-time guard, people pushing the ledger by hand run
 `doneness leak beads && bd dolt push`.
@@ -387,9 +396,11 @@ the guard was in place is already public. What the checks do not see:
   time (split quotes, `PREPARE`, a query piped in); a script on stdin
   (`bash <<<`, `| sh`) or an alias; a quoted `"bd"` behind a wrapper's flag
   value; a glob or brace expansion forming a word; `env -S`; a `BEADS_DIR`
-  set in the shell's profile; `bd init` in the same command; another tool, a
-  script or Makefile the command runs, or a second agent between the scan and
-  the push. A `-C` path through a symlink is read as text, not followed. The
+  set in the shell's profile, or a `CDPATH` set there but not in the
+  hook's environment, or `cdable_vars` turned on there; `bd init` in the
+  same command; another tool, a script or Makefile the command runs, a
+  file it sources (`. ./env.sh`, which can set `CDPATH`), or a second
+  agent between the scan and the push. A `-C` path through a symlink is read as text, not followed. The
   publish-time guard does not depend on the command text and covers all of
   these.
 - The publish-time guard covers the remotes `install` found, in the global

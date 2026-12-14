@@ -2,11 +2,11 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|Monitor",
         "hooks": [
           {
             "type": "command",
-            "command": "if doneness leak -h >/dev/null 2>&1; then exec doneness leak hook; fi",
+            "command": "if doneness leak -h >/dev/null 2>&1; then doneness leak hook; s=$?; if [ $s -ne 0 ] && [ $s -ne 2 ]; then echo 'doneness leak hook did not finish, so this command is blocked; try it once more, and if it is blocked again, stop and tell the user' >&2; s=2; fi; exit $s; fi",
             "timeout": 600
           }
         ]

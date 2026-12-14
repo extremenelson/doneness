@@ -9,10 +9,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 )
+
+// TestMain clears CDPATH, which a developer's shell may export: with it
+// set, the hook refuses the bare `cd <dir>` some tests send it.
+func TestMain(m *testing.M) {
+	_ = os.Unsetenv("CDPATH")
+	os.Exit(m.Run())
+}
 
 // leakList is a denylist file: line 2 is "acme".
 func leakList(t *testing.T) string {
@@ -368,7 +376,8 @@ func TestSettingsHookSkipsAnOldDoneness(t *testing.T) {
 	var s struct {
 		Hooks struct {
 			PreToolUse []struct {
-				Hooks []struct {
+				Matcher string
+				Hooks   []struct {
 					Command string
 					Timeout int
 				}
@@ -379,10 +388,38 @@ func TestSettingsHookSkipsAnOldDoneness(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := s.Hooks.PreToolUse[0].Hooks[0]
+	// The Monitor tool runs a shell command as Bash does. The matcher is a
+	// regular expression over the tool name.
+	for _, tool := range []string{"Bash", "Monitor"} {
+		if !regexp.MustCompile("^(?:" + s.Hooks.PreToolUse[0].Matcher + ")$").MatchString(tool) {
+			t.Errorf("hook matcher %q does not cover %s", s.Hooks.PreToolUse[0].Matcher, tool)
+		}
+	}
 	// The hook blocks when its own budget runs out; Claude Code must not kill
 	// it first, which would let the command run.
 	if time.Duration(h.Timeout)*time.Second < hookBudget+30*time.Second {
 		t.Errorf("hook timeout %d s does not leave room past hookBudget %v: a slow scan would be killed and the push let through", h.Timeout, hookBudget)
+	}
+
+	// A hook killed mid-scan (SIGKILL, an out-of-memory kill) exits with
+	// neither 0 nor 2, which Claude Code reads as a non-blocking error and
+	// runs the command: the settings command must turn that into a block.
+	killed := t.TempDir()
+	selfKill := "#!/bin/sh\n[ \"$2\" = -h ] && exit 0\nkill -9 $$\n"
+	if err := os.WriteFile(filepath.Join(killed, "doneness"), []byte(selfKill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	kc := exec.Command("/bin/sh", "-c", h.Command)
+	kc.Env = append(os.Environ(), "PATH="+killed+":/usr/bin:/bin")
+	kc.Stdin = strings.NewReader(`{"tool_name":"Bash","cwd":"/tmp","tool_input":{"command":"bd dolt push"}}`)
+	out, err := kc.CombinedOutput()
+	if kc.ProcessState.ExitCode() != 2 {
+		t.Errorf("killed hook: exit %d (%v), want 2: the command would run unscanned\n%s", kc.ProcessState.ExitCode(), err, out)
+	}
+	// The block says why, so the agent does not retry blind.
+	const why = "doneness leak hook did not finish, so this command is blocked; try it once more, and if it is blocked again, stop and tell the user"
+	if !strings.Contains(string(out), why) {
+		t.Errorf("killed hook: block gives no reason, want %q\n%s", why, out)
 	}
 
 	stub := t.TempDir()
@@ -426,9 +463,12 @@ esac
 	cmd := exec.Command("/bin/sh", "-c", h.Command)
 	cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin", "DONENESS_DENYLIST="+leakList(t))
 	cmd.Stdin = strings.NewReader(fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"bd dolt push"}}`, t.TempDir()))
-	out, _ := cmd.CombinedOutput()
+	out, _ = cmd.CombinedOutput()
 	if code := cmd.ProcessState.ExitCode(); code != 2 || !strings.Contains(string(out), "dn-1 notes:2: matches denylist line 2") {
 		t.Fatalf("current doneness: exit %d, want 2 naming dn-1 notes:2\n%s", code, out)
+	}
+	if strings.Contains(string(out), why) {
+		t.Fatalf("current doneness: a hook that finished and blocked is reported as not finishing\n%s", out)
 	}
 }
 
@@ -448,6 +488,34 @@ func TestLeakHookFollowsTheLedgerABdCommandWrites(t *testing.T) {
 		var stderr bytes.Buffer
 		if got := exitOf(leakMain([]string{"--denylist", list, "hook"}, strings.NewReader(p), &stderr, bd)); got != 2 {
 			t.Errorf("%s: exit %d, want 2\n%s", cmd, got, &stderr)
+		}
+	}
+}
+
+// TestLeakHookCDPATHRemedy: under CDPATH a bare `cd <dir>` is refused, and
+// the refusal names the form that passes; it never echoes the directory,
+// which may be denylisted text.
+func TestLeakHookCDPATHRemedy(t *testing.T) {
+	t.Setenv("CDPATH", "/elsewhere")
+	for cmd, remedy := range map[string]string{
+		"cd acme && bd create y":   "`cd <dir>` while CDPATH is set or the command mentions CDPATH or cdable_vars (write `cd ./<dir>`)",
+		"cd acme && bd dolt push":  "While CDPATH is set, write the cd as `cd ./<dir>` or with an absolute path.",
+		"cd ./acme && bd create y": "",
+	} {
+		p := fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":%q}}`, t.TempDir(), cmd)
+		var stderr bytes.Buffer
+		got := exitOf(leakMain([]string{"--denylist", leakList(t), "hook"}, strings.NewReader(p), &stderr, cleanBd))
+		if remedy == "" {
+			if got != 0 {
+				t.Errorf("%s: exit %d, want 0\n%s", cmd, got, &stderr)
+			}
+			continue
+		}
+		if got != 2 || !strings.Contains(stderr.String(), remedy) {
+			t.Errorf("%s: exit %d, want 2 naming %q\n%s", cmd, got, remedy, &stderr)
+		}
+		if strings.Contains(strings.ToLower(stderr.String()), "acme") {
+			t.Errorf("%s: block message echoes the command:\n%s", cmd, &stderr)
 		}
 	}
 }

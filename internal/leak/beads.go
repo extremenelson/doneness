@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
@@ -26,7 +27,7 @@ func RunBd(ctx context.Context, dir string, args ...string) ([]byte, error) {
 // memories and the rest), and every past version of each issue from
 // `bd history`, because an edit that removes a leak leaves it in history.
 //
-// Every string value and every key is scanned, whatever its field, so a
+// Every string and number value and every key is scanned, whatever its field, so a
 // field bd adds later is covered, and so is each version's committer. A
 // leak on the same field and line of several versions is reported once, at
 // the newest version that holds it.
@@ -77,7 +78,7 @@ func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding
 			continue
 		}
 		var rec map[string]any
-		if err := json.Unmarshal(line, &rec); err != nil {
+		if err := unmarshalNumbers(line, &rec); err != nil {
 			return findings, d.SafeErr(fmt.Errorf("reading bd export: %w", err))
 		}
 		id, _ := rec["id"].(string)
@@ -171,7 +172,7 @@ func Beads(ctx context.Context, dir string, d *Denylist, bd BdRunner) ([]Finding
 			Committer  string
 			Issue      map[string]any
 		}
-		if err := json.Unmarshal(hout, &versions); err != nil {
+		if err := unmarshalNumbers(hout, &versions); err != nil {
 			return findings, d.SafeErr(fmt.Errorf("reading bd history %s: %w", id, err))
 		}
 		if len(versions) == 0 && ephemeral[id] {
@@ -354,6 +355,22 @@ func DoltHistory(ctx context.Context, dbDir string, d *Denylist, dolt DoltRunner
 	return findings, nil
 }
 
+// unmarshalNumbers is json.Unmarshal with each number kept as the
+// json.Number bd wrote, so walk scans its digits: a denylisted account or
+// phone number can be a number, and float64 would drop it from the scan and
+// lose digits past 2^53. Text after the value is an error, as Unmarshal's.
+func unmarshalNumbers(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("invalid character after top-level value")
+	}
+	return nil
+}
+
 // plainTable matches a table name that is safe inside backticks in a query.
 var plainTable = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
@@ -396,8 +413,8 @@ func walk(id string, v any, d *Denylist) []Finding {
 		case string:
 			out = append(out, d.Scan(id+" "+path, x)...)
 		case json.Number:
-			// A number decoded with UseNumber (Dolt history) keeps its digits,
-			// which a denylisted account or phone number can match.
+			// A number decoded with UseNumber keeps its digits, which a
+			// denylisted account or phone number can match.
 			out = append(out, d.Scan(id+" "+path, string(x))...)
 		case map[string]any:
 			keys := make([]string, 0, len(x))
