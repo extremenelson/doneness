@@ -2058,9 +2058,23 @@ func TestRemoteHeadsSSHBatchMode(t *testing.T) {
 	ctx := context.Background()
 	bin := t.TempDir()
 	log := filepath.Join(bin, "args")
-	script := "#!/bin/sh\necho \"$*\" >> " + log + "\nexit 1\n"
-	for _, name := range []string{"ssh", "myssh"} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+	// Each fake ssh logs its arguments; all but ssh itself log a tag first,
+	// so a row can tell which program ran. Two have names sh reads otherwise
+	// than strings.Fields: one in a directory named "ssh dir", and one whose
+	// name holds a no-break space.
+	spaced := filepath.Join(bin, "ssh dir")
+	if err := os.Mkdir(spaced, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nbsp := filepath.Join(bin, "ssh"+string(rune(0xa0))+"nb")
+	for path, tag := range map[string]string{
+		filepath.Join(bin, "ssh"):    "",
+		filepath.Join(bin, "myssh"):  "myssh ",
+		filepath.Join(spaced, "ssh"): "spaced ",
+		nbsp:                         "nbsp ",
+	} {
+		s := "#!/bin/sh\necho \"" + tag + "$*\" >> " + log + "\nexit 1\n"
+		if err := os.WriteFile(path, []byte(s), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -2082,6 +2096,9 @@ func TestRemoteHeadsSSHBatchMode(t *testing.T) {
 			t.Fatal("the fake ssh fails: want an error")
 		}
 		b, err := os.ReadFile(log)
+		if errors.Is(err, fs.ErrNotExist) {
+			return "(no ssh ran)"
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2114,13 +2131,50 @@ func TestRemoteHeadsSSHBatchMode(t *testing.T) {
 	}
 	// A command that is not OpenSSH's ssh is left alone.
 	t.Setenv("GIT_SSH_COMMAND", filepath.Join(bin, "myssh")+" -v")
-	if got := args(); strings.Contains(got, "BatchMode") {
-		t.Errorf("non-OpenSSH GIT_SSH_COMMAND: %q, want it left alone", got)
+	if got := args(); !strings.HasPrefix(got, "myssh -v ") || strings.Contains(got, "BatchMode") {
+		t.Errorf("non-OpenSSH GIT_SSH_COMMAND: %q, want myssh run as written", got)
 	}
 	unset("GIT_SSH_COMMAND")
 	t.Setenv("GIT_SSH", filepath.Join(bin, "myssh"))
-	if got := args(); strings.Contains(got, "BatchMode") {
-		t.Errorf("GIT_SSH program: %q, want it left alone", got)
+	if got := args(); !strings.HasPrefix(got, "myssh ") || strings.Contains(got, "BatchMode") {
+		t.Errorf("GIT_SSH program: %q, want myssh run as written", got)
+	}
+	unset("GIT_SSH")
+
+	// Commands strings.Fields splits otherwise than sh. Each is left alone,
+	// so sh runs it as the user wrote it, without BatchMode.
+	for _, row := range []struct{ name, cmd, want string }{
+		// An assignment-prefixed command: an option after the assignment
+		// would be the command sh runs.
+		{"assignment prefix", "X=" + filepath.Join(bin, "ssh") + " ssh -o Port=2225", "-o Port=2225 "},
+		// A quoted program: its first field is not the program sh runs.
+		{"quoted program", `"` + filepath.Join(spaced, "ssh") + `" -o Port=2226`, "spaced -o Port=2226 "},
+		// A no-break space is part of a word to sh, not a separator.
+		{"no-break space", nbsp + " -o Port=2227", "nbsp -o Port=2227 "},
+	} {
+		t.Setenv("GIT_SSH_COMMAND", row.cmd)
+		if got := args(); !strings.HasPrefix(got, row.want) || strings.Contains(got, "BatchMode") {
+			t.Errorf("%s: %q, want it run as written: %q, no BatchMode", row.name, got, row.want)
+		}
+	}
+	// git runs a set but empty GIT_SSH_COMMAND as the command, not
+	// core.sshCommand, so the environment is left alone; the same for a set
+	// but empty core.sshCommand rather than plain ssh.
+	gitIn(t, root, "config", "core.sshCommand", "ssh -o Port=2228")
+	t.Setenv("GIT_SSH_COMMAND", "")
+	if got := batchSSH(ctx, root); got != "" {
+		t.Errorf("empty GIT_SSH_COMMAND: batchSSH = %q, want \"\"", got)
+	}
+	unset("GIT_SSH_COMMAND")
+	gitIn(t, root, "config", "core.sshCommand", "")
+	if got := batchSSH(ctx, root); got != "" {
+		t.Errorf("empty core.sshCommand: batchSSH = %q, want \"\"", got)
+	}
+	gitIn(t, root, "config", "--unset", "core.sshCommand")
+	// The same for a set but empty GIT_SSH, which git runs rather than ssh.
+	t.Setenv("GIT_SSH", "")
+	if got := batchSSH(ctx, root); got != "" {
+		t.Errorf("empty GIT_SSH: batchSSH = %q, want \"\"", got)
 	}
 	unset("GIT_SSH")
 

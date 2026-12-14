@@ -16,7 +16,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode"
 )
 
 // binarySniff is how many leading bytes decide that a file is binary (it
@@ -351,35 +350,53 @@ func lsRemoteErr(ctx context.Context, what string, err error) error {
 // (GIT_SSH_COMMAND, else core.sshCommand, else GIT_SSH, else ssh), with
 // "-o BatchMode=yes" added, so a passphrase or keyboard-interactive prompt
 // fails at once. It is "" where the command is not OpenSSH's ssh (a GIT_SSH
-// program, or another command such as plink), which is then left alone, and
-// where git cannot read its configuration, which may name the command.
+// program, or another command such as plink), which is then left alone;
+// where git cannot read its configuration, which may name the command; where
+// the command or GIT_SSH is set but empty, which git runs as it is; and
+// where the command's first word holds an assignment, quoting or other
+// shell syntax, which sh would not read as the program's name.
 func batchSSH(ctx context.Context, root string) string {
-	c := os.Getenv("GIT_SSH_COMMAND")
-	if c == "" {
+	c, set := os.LookupEnv("GIT_SSH_COMMAND")
+	if !set {
 		out, err := git(ctx, root, "config", "--get", "core.sshCommand")
 		var exit *exec.ExitError
 		switch {
 		case err == nil:
-			c = strings.TrimSpace(string(out))
+			c, set = strings.TrimSuffix(string(out), "\n"), true
 		case !errors.As(err, &exit) || exit.ExitCode() != 1: // 1: not set
 			return ""
 		}
 	}
-	if c == "" {
-		if os.Getenv("GIT_SSH") != "" {
+	if !set {
+		if _, ok := os.LookupEnv("GIT_SSH"); ok {
 			return ""
 		}
 		c = "ssh"
 	}
-	f := strings.Fields(c)
-	if len(f) == 0 || filepath.Base(f[0]) != "ssh" {
+	if c == "" {
+		return ""
+	}
+	// Words as sh splits them: on its default IFS only.
+	c = strings.TrimLeft(c, shIFS)
+	prog := c
+	if i := strings.IndexAny(c, shIFS); i >= 0 {
+		prog = c[:i]
+	}
+	if prog == "" || strings.ContainsAny(prog, shSyntax) || filepath.Base(prog) != "ssh" {
 		return ""
 	}
 	// Right after the program: ssh keeps an option's first value, and a
 	// trailing comment in the command would swallow anything appended.
-	rest := strings.TrimPrefix(strings.TrimLeftFunc(c, unicode.IsSpace), f[0])
-	return f[0] + " -o BatchMode=yes" + rest
+	return prog + " -o BatchMode=yes" + c[len(prog):]
 }
+
+// shIFS is sh's default IFS, the only characters it splits words on.
+const shIFS = " \t\n"
+
+// shSyntax is what makes a word more than a plain name to sh: git's own
+// list of shell metacharacters (run-command.c's prepare_shell_cmd), less
+// the IFS; its = catches an assignment prefix.
+const shSyntax = "|&;<>()$`\\\"'*?[#~=%"
 
 var hexSHA = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
