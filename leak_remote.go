@@ -148,7 +148,7 @@ func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Write
 
 	dolt := pushDolt()
 	cacheFile := ""
-	if key, err := pushCacheKey(root, list, dolt != nil); err == nil {
+	if key, err := pushCacheKey(root, db, list, dolt != nil); err == nil {
 		if dir, err := stateHome(); err == nil {
 			cacheFile = filepath.Join(dir, "leak-push", key)
 		}
@@ -168,18 +168,27 @@ func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Write
 		return d.SafeErr(err)
 	}
 	defer func() { _ = os.RemoveAll(snap) }()
+	// The pushing database was checked against the live metadata.json, but
+	// the scan reads the copy's, which may have changed since.
+	switch again, err := leak.LedgerDatabase(snap); {
+	case err != nil:
+		return fmt.Errorf("checking the ledger at %s: %w", shown, d.SafeErr(err))
+	case again != db:
+		return fmt.Errorf("the ledger at %s changed which Dolt database bd reads while the push ran; push again", shown)
+	}
+	if err := leak.IsolateSnapshot(snap, db); err != nil {
+		return d.SafeErr(err)
+	}
 	// The copy is scanned read-only and without auto-push, so the scan can
 	// never publish anything itself.
 	sandboxed := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
 		return bd(ctx, dir, append([]string{"--sandbox", "--readonly"}, args...)...)
 	}
-	// The scan must read the copy and nothing else, so no BEADS_ setting
-	// from the pushing process may point bd somewhere.
-	for _, kv := range os.Environ() {
-		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "BEADS_") {
-			_ = os.Unsetenv(k)
-		}
-	}
+	// The scan must read the copy and nothing else, so no BEADS_* or BD_*
+	// setting from the pushing process may point bd somewhere: bd and dolt
+	// run with only scanEnv. The rest comes back for the transport.
+	restore := isolateEnv(scanEnv)
+	defer restore()
 	if err := leak.PushScope(ctx, snap, filepath.Join(snap, db), d, sandboxed, dolt); err != nil {
 		return fmt.Errorf("checking the ledger at %s: %w", shown, err)
 	}
@@ -195,6 +204,37 @@ func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Write
 		writeCached(cacheFile, text)
 	}
 	return reportPush(text, stderr)
+}
+
+// scanEnv is the environment the scan runs bd and dolt with: enough to find
+// them and their temporary and home directories, and no BEADS_* or BD_*
+// setting (bd 1.3.4 reads both, and BD_DB moves the database it opens).
+var scanEnv = []string{"PATH", "HOME", "TMPDIR"}
+
+// isolateEnv clears this process's environment but for the variables named
+// in keep, and returns a function that puts the whole environment back. The
+// helper is one goroutine running one command at a time, so the commands
+// the scan starts in between inherit only keep.
+func isolateEnv(keep []string) (restore func()) {
+	saved := os.Environ()
+	kept := map[string]string{}
+	for _, k := range keep {
+		if v, ok := os.LookupEnv(k); ok {
+			kept[k] = v
+		}
+	}
+	os.Clearenv()
+	for k, v := range kept {
+		_ = os.Setenv(k, v)
+	}
+	return func() {
+		os.Clearenv()
+		for _, kv := range saved {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				_ = os.Setenv(k, v)
+			}
+		}
+	}
 }
 
 // pushReport is the push guard's report of findings in the ledger at shown,
@@ -507,13 +547,14 @@ func stateHome() (string, error) {
 	return filepath.Join(home, ".local", "state", "doneness"), nil
 }
 
-// pushCacheKey names the cached result for a ledger state and denylist. It
-// records whether dolt could check tags and wisp commits, so a clean result
-// cached without that check does not stand once dolt is found.
-func pushCacheKey(root string, list []byte, doltChecked bool) (string, error) {
+// pushCacheKey names the cached result for a ledger state, the pushing
+// database db (relative to root) and the denylist. It records whether dolt
+// could check tags and wisp commits, so a clean result cached without that
+// check does not stand once dolt is found.
+func pushCacheKey(root, db string, list []byte, doltChecked bool) (string, error) {
 	mode := []byte("dolt unchecked")
 	if doltChecked {
 		mode = []byte("dolt checked")
 	}
-	return leak.LedgerKey(root, list, selfStamp(), mode)
+	return leak.LedgerKey(root, list, selfStamp(), mode, []byte(db))
 }
