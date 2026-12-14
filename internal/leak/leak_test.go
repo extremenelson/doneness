@@ -338,6 +338,180 @@ func TestBeads(t *testing.T) {
 		"dn-1 @aaaaaaaaaaaa committer:1: matches denylist line 3")
 }
 
+// fakeDolt serves canned dolt sql output: the table list, each table's
+// dolt_diff_<table> rows by name, and the commit log.
+func fakeDolt(tables string, diffs map[string]string, log string) DoltRunner {
+	return func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) != 5 || args[0] != "sql" || args[1] != "-r" || args[2] != "json" || args[3] != "-q" {
+			return nil, fmt.Errorf("unexpected dolt %v", args)
+		}
+		q := args[4]
+		switch {
+		case strings.Contains(q, "DISTINCT table_name FROM dolt_diff "):
+			return []byte(tables), nil
+		case strings.Contains(q, "FROM dolt_log"):
+			return []byte(log), nil
+		}
+		for t, out := range diffs {
+			if strings.Contains(q, "FROM `dolt_diff_"+t+"` ") {
+				return []byte(out), nil
+			}
+		}
+		return nil, fmt.Errorf("unexpected query %q", q)
+	}
+}
+
+// TestDoltHistory: a deleted bead's text, an edited-away version and a
+// comment's text are found in Dolt's commits, each once, at the newest
+// commit that holds it; so is a commit message.
+func TestDoltHistory(t *testing.T) {
+	d := denylist(t, testList)
+	tables := `{"rows": [{"table_name":"issues"},{"table_name":"comments"},{"table_name":"labels"}]}`
+	diffs := map[string]string{
+		// Newest first: tt-2 deleted at c (its old text in from_, held by
+		// b), then created at a with the same text; tt-1 edited away from a
+		// leak at b (the leak held by a). A comment with a numeric id and no
+		// issue is named by its id, as the integer it is.
+		"issues": `{"rows": [
+			{"diff_type":"removed","from_id":"tt-2","from_title":"for ACME","from_metadata":{"k":"proj-1"},"from_commit":"bbbbbbbbbbbbbbbb","to_commit":"cccccccccccccccc"},
+			{"diff_type":"modified","from_id":"tt-1","from_description":"a\nfixes proj-3","to_id":"tt-1","to_description":"a","from_commit":"aaaaaaaaaaaaaaaa","to_commit":"bbbbbbbbbbbbbbbb"},
+			{"diff_type":"added","to_id":"tt-2","to_title":"for ACME","to_metadata":{"k":"proj-1"},"to_commit":"aaaaaaaaaaaaaaaa"}]}`,
+		"comments": `{"rows": [{"diff_type":"added","to_id":"c-uuid","to_issue_id":"tt-1","to_text":"acme says hi","to_commit":"bbbbbbbbbbbbbbbb"},
+			{"diff_type":"added","to_id":12345678,"to_text":"acme again","to_commit":"bbbbbbbbbbbbbbbb"}]}`,
+		"labels": `{}`,
+	}
+	log := `{"rows": [{"commit_hash":"cccccccccccccccc","committer":"beads","message":"bd: delete 1 issue(s)"},
+		{"commit_hash":"aaaaaaaaaaaaaaaa","committer":"beads","message":"import from proj-12"}]}`
+	dolt := fakeDolt(tables, diffs, log)
+	got, err := DoltHistory(context.Background(), "", d, dolt, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got,
+		"dolt issues tt-2 @bbbbbbbbbbbb metadata.k:1: matches denylist line 4",
+		"dolt issues tt-2 @bbbbbbbbbbbb title:1: matches denylist line 3",
+		"dolt issues tt-1 @aaaaaaaaaaaa description:2: matches denylist line 4",
+		"dolt comments tt-1 @bbbbbbbbbbbb text:1: matches denylist line 3",
+		"dolt comments 12345678 @bbbbbbbbbbbb text:1: matches denylist line 3",
+		"dolt commit @aaaaaaaaaaaa message:1: matches denylist line 4")
+
+	// What Beads already reported of a current issue, from its current text
+	// or its bd history, is not repeated; other tables' findings are.
+	reported := []Finding{
+		{Where: "tt-1 @aaaaaaaaaaaa description", Line: 2, Pattern: 4},
+		{Where: "tt-2 title", Line: 1, Pattern: 3},
+		{Where: "tt-1 comments[0].text", Line: 1, Pattern: 3},
+	}
+	got, err = DoltHistory(context.Background(), "", d, dolt, reported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got,
+		"dolt issues tt-2 @bbbbbbbbbbbb metadata.k:1: matches denylist line 4",
+		"dolt comments tt-1 @bbbbbbbbbbbb text:1: matches denylist line 3",
+		"dolt comments 12345678 @bbbbbbbbbbbb text:1: matches denylist line 3",
+		"dolt commit @aaaaaaaaaaaa message:1: matches denylist line 4")
+}
+
+// TestDoltHistoryWithholdsRowNames: a row name or table name that matches
+// only on its own, as an anchored pattern does, is still withheld, and the
+// finding keeps its table and commit. A line break in a name is quoted.
+func TestDoltHistoryWithholdsRowNames(t *testing.T) {
+	d := denylist(t, "^tt-9$\n^secret_tbl$\nacme\n^hidden\tx$\n^99887766$\n")
+	tables := `{"rows": [{"table_name":"issues"},{"table_name":"secret_tbl"},{"table_name":"labels"}]}`
+	diffs := map[string]string{
+		"issues":     `{"rows": [{"to_id":"tt-9","to_title":"for acme","to_commit":"aaaaaaaaaaaaaaaa"}]}`,
+		"secret_tbl": `{"rows": [{"to_id":"x","to_v":"acme","to_commit":"aaaaaaaaaaaaaaaa"}]}`,
+		// A name matched only on its second line, by a pattern quoting
+		// would hide (\t), is withheld; a number's digits are scanned.
+		"labels": `{"rows": [{"to_name":"a\nb","to_v":"acme","to_commit":"aaaaaaaaaaaaaaaa"},
+			{"to_name":"y\nhidden\tx","to_n":99887766,"to_commit":"aaaaaaaaaaaaaaaa"}]}`,
+	}
+	log := `{"rows": [{"commit_hash":"aaaaaaaaaaaaaaaa","message":"fine"}]}`
+	got, err := DoltHistory(context.Background(), "", d, fakeDolt(tables, diffs, log), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got,
+		"dolt issues (name withheld) @aaaaaaaaaaaa id:1: matches denylist line 1",
+		"dolt issues (name withheld) @aaaaaaaaaaaa title:1: matches denylist line 3",
+		"dolt (name withheld) x @aaaaaaaaaaaa v:1: matches denylist line 3",
+		`dolt labels "a\nb" @aaaaaaaaaaaa v:1: matches denylist line 3`,
+		"dolt labels (name withheld) @aaaaaaaaaaaa n:1: matches denylist line 5",
+		"dolt labels (name withheld) @aaaaaaaaaaaa name:2: matches denylist line 4")
+}
+
+// TestDoltHistoryReturnsFindingsBeforeAnError: a scan that stops returns
+// what it found before, so the refusal can report it.
+func TestDoltHistoryReturnsFindingsBeforeAnError(t *testing.T) {
+	d := denylist(t, testList)
+	tables := `{"rows": [{"table_name":"issues"}]}`
+	diffs := map[string]string{"issues": `{"rows": [{"to_id":"tt-1","to_title":"acme","to_commit":"aaaaaaaaaaaaaaaa"}]}`}
+	got, err := DoltHistory(context.Background(), "", d, fakeDolt(tables, diffs, `{}`), nil)
+	if err == nil {
+		t.Fatal("no error for an empty commit log")
+	}
+	equal(t, got, "dolt issues tt-1 @aaaaaaaaaaaa title:1: matches denylist line 3")
+}
+
+// TestDoltHistorySkipsWhatBeadsReported pins the two label formats together:
+// what Beads reports of a current issue, from its current text or from bd
+// history, is not reported again from the issues table's Dolt history.
+func TestDoltHistorySkipsWhatBeadsReported(t *testing.T) {
+	d := denylist(t, testList)
+	export := `{"_type":"issue","id":"dn-1","title":"clean","description":"line one\nfixes proj-3"}` + "\n"
+	history := map[string]string{
+		"dn-1": `[{"CommitHash":"bbbbbbbbbbbbbbbb","Issue":{"id":"dn-1","description":"line one\nfixes proj-3"}},
+		          {"CommitHash":"aaaaaaaaaaaaaaaa","Issue":{"id":"dn-1","title":"for ACME"}}]`,
+	}
+	reported, err := Beads(context.Background(), "", d, fakeBd(export, history))
+	if err != nil || len(reported) != 2 {
+		t.Fatalf("Beads = %v, %v; want 2 findings", strs(reported), err)
+	}
+	tables := `{"rows": [{"table_name":"issues"}]}`
+	diffs := map[string]string{"issues": `{"rows": [
+		{"to_id":"dn-1","to_title":"clean","to_description":"line one\nfixes proj-3","from_id":"dn-1","from_title":"for ACME","from_commit":"aaaaaaaaaaaaaaaa","to_commit":"bbbbbbbbbbbbbbbb"}]}`}
+	log := `{"rows": [{"commit_hash":"bbbbbbbbbbbbbbbb","message":"fine"}]}`
+	got, err := DoltHistory(context.Background(), "", d, fakeDolt(tables, diffs, log), reported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got)
+}
+
+// TestDoltHistoryFailsClosed: output the scan cannot read, or a table it
+// cannot name safely, is an error, not a clean result.
+func TestDoltHistoryFailsClosed(t *testing.T) {
+	d := denylist(t, testList)
+	ok := `{"rows": [{"table_name":"issues"}]}`
+	diff := map[string]string{"issues": `{}`}
+	log := `{"rows": [{"commit_hash":"aaaaaaaaaaaaaaaa","message":"fine"}]}`
+	cases := map[string]DoltRunner{
+		"no table list":    fakeDolt(`{"tables":[]}`, diff, log),
+		"no tables at all": fakeDolt(`{}`, diff, log),
+		"odd table name":   fakeDolt(`{"rows": [{"table_name":"is`+"`"+`sues"}]}`, diff, log),
+		"unreadable diff":  fakeDolt(ok, map[string]string{"issues": `not json`}, log),
+		"unreadable diff of a denylisted table": fakeDolt(`{"rows": [{"table_name":"proj-4tbl"}]}`,
+			map[string]string{"proj-4tbl": `not json`}, log),
+		"no rows key":       fakeDolt(ok, map[string]string{"issues": `{"tables":[]}`}, log),
+		"no commit log":     fakeDolt(ok, diff, `{}`),
+		"commit without id": fakeDolt(ok, diff, `{"rows": [{"message":"fine"}]}`),
+		"dolt fails": func(context.Context, string, ...string) ([]byte, error) {
+			return nil, errors.New("dolt broke on proj-4")
+		},
+	}
+	for name, dolt := range cases {
+		_, err := DoltHistory(context.Background(), "", d, dolt, nil)
+		if err == nil {
+			t.Errorf("%s: no error", name)
+			continue
+		}
+		if strings.Contains(err.Error(), "proj-4") {
+			t.Errorf("%s: the error repeats denylisted text: %v", name, err)
+		}
+	}
+}
+
 func TestPublishesLedger(t *testing.T) {
 	yes := []string{
 		"bd dolt push",

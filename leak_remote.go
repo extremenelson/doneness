@@ -98,8 +98,8 @@ func remoteHelper(args []string, listPath string, stdin *os.File, stdout, stderr
 
 var errFound = errors.New("found")
 
-// pushDolt gives the dolt CLI the push guard reads tags and wisp commits
-// with, or nil when there is none on PATH. Tests replace it.
+// pushDolt gives the dolt CLI the push guard reads tags, wisp commits and
+// the Dolt history with, or nil when there is none on PATH. Tests replace it.
 var pushDolt = func() leak.DoltRunner {
 	if _, err := exec.LookPath("dolt"); err != nil {
 		return nil
@@ -198,6 +198,16 @@ func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Write
 		// out included: those must go too, whatever else is wrong.
 		_, _ = io.WriteString(stderr, pushReport(findings, shown, " before the scan stopped"))
 		return fmt.Errorf("scanning the ledger at %s: %w", shown, err)
+	}
+	// A push publishes every commit's rows, deleted issues and bd's other
+	// tables included, which bd does not show.
+	if dolt != nil {
+		hist, err := leak.DoltHistory(ctx, filepath.Join(snap, db), d, dolt, findings)
+		findings = append(findings, hist...)
+		if err != nil {
+			_, _ = io.WriteString(stderr, pushReport(findings, shown, " before the scan stopped"))
+			return fmt.Errorf("scanning the ledger's Dolt history at %s: %w", shown, err)
+		}
 	}
 	text := pushReport(findings, shown, "")
 	if cacheFile != "" {
@@ -563,8 +573,8 @@ func stateHome() (string, error) {
 
 // pushCacheKey names the cached result for a ledger state, the pushing
 // database db (relative to root) and the denylist. It records whether dolt
-// could check tags and wisp commits, so a clean result cached without that
-// check does not stand once dolt is found.
+// could check tags, wisp commits and the Dolt history, so a clean result
+// cached without that check does not stand once dolt is found.
 func pushCacheKey(root, db string, list []byte, doltChecked bool) (string, error) {
 	mode := []byte("dolt unchecked")
 	if doltChecked {
