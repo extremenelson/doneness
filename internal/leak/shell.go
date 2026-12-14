@@ -10,7 +10,7 @@ import (
 type word struct {
 	text   string
 	quoted bool // some part of it was quoted
-	dyn    bool // the shell would expand part of it: a variable, a substitution or an escape
+	dyn    bool // the shell would expand part of it: a variable, a substitution or an escape in $'...'
 }
 
 // dynWord stands for a command substitution that splits a simple command:
@@ -128,12 +128,29 @@ type invocation struct {
 	at    int    // the index of the command name in words
 	name  string // the command name's base name, lower case
 	args  []word
+	// lookup marks a name lookup (command -v or -V, type, which, hash),
+	// which runs none of its arguments.
+	lookup bool
+}
+
+// nameLookups are the commands that only look names up and never run them.
+var nameLookups = map[string]bool{"type": true, "which": true, "hash": true}
+
+// lookupFlag reports whether a flag given to command makes it a lookup:
+// -v or -V, alone or with -p (-pv). command takes no other flag.
+func lookupFlag(f string) bool {
+	if len(f) < 2 || f[0] != '-' || strings.Trim(f[1:], "pvV") != "" {
+		return false
+	}
+	return strings.ContainsAny(f, "vV")
 }
 
 var assignRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 
 // wrappers run the command that follows them. Their flags are skipped, and
-// so is a leading number (timeout 60, nice 5).
+// so is a leading number (timeout 60, nice 5), except after command, which
+// takes no number. command -v or -V is a name lookup that runs nothing (see
+// invocation.lookup).
 var wrappers = map[string]bool{
 	"env": true, "time": true, "nohup": true, "exec": true, "command": true, "builtin": true,
 	"sudo": true, "xargs": true, "timeout": true, "nice": true, "caffeinate": true,
@@ -162,15 +179,39 @@ func invocationsDepth(s string, depth int) []invocation {
 			}
 		}
 		inv := invocation{words: ws}
+		// optioned is set once a wrapper other than command has taken a
+		// flag or a number. Such a flag may take a value (env -u NAME, sudo
+		// -u USER, exec -a NAME, xargs -I STR) that this reader takes for
+		// the command name, so past it no name is trusted to be a lookup.
+		// An assignment before the name (PATH=dir which) may change what
+		// the name runs, so it counts the same way.
+		optioned := false
 		i := 0
 		for ; i < len(ws); i++ {
 			w := ws[i]
 			if !w.quoted && assignRE.MatchString(w.text) {
+				optioned = true
 				continue // an assignment before the command name
 			}
 			if !w.quoted && wrappers[w.text] {
-				for i+1 < len(ws) && (strings.HasPrefix(ws[i+1].text, "-") || isNumberish(ws[i+1].text)) {
+				flagsEnded := false
+				// command takes no number: a word after it that is no flag
+				// is the command it runs (command sh -v).
+				for i+1 < len(ws) && (strings.HasPrefix(ws[i+1].text, "-") ||
+					(w.text != "command" && isNumberish(ws[i+1].text))) {
 					i++
+					f := ws[i]
+					if w.text != "command" {
+						optioned = true
+						continue
+					}
+					if f.text == "--" {
+						flagsEnded = true
+					}
+					// command -v and -V print what a name is, and run nothing.
+					if !optioned && !flagsEnded && !f.quoted && !f.dyn && lookupFlag(f.text) {
+						inv.lookup = true
+					}
 				}
 				continue
 			}
@@ -183,6 +224,10 @@ func invocationsDepth(s string, depth int) []invocation {
 		inv.at = i
 		inv.name = strings.ToLower(path.Base(ws[i].text))
 		inv.args = ws[i+1:]
+		// Only the bare builtin name: a path may name any binary.
+		if !optioned && !ws[i].quoted && !ws[i].dyn && nameLookups[ws[i].text] && !binds(inv) {
+			inv.lookup = true
+		}
 		out = append(out, inv)
 		switch {
 		case inv.name == "eval":
@@ -202,6 +247,26 @@ func invocationsDepth(s string, depth int) []invocation {
 		}
 	}
 	return out
+}
+
+// plainArg is a hash argument the shell passes as written: no quote,
+// variable, brace, glob or = that could turn it into -p or NAME=PATH.
+var plainArg = regexp.MustCompile(`^[A-Za-z0-9_.+-]+$`)
+
+// binds reports whether a hash call may bind a name rather than look it up:
+// bash's hash -p PATH NAME, zsh's hash NAME=PATH, or any argument the shell
+// builds when it runs (${P:--p}, {-p,PATH,NAME}), which may become either.
+func binds(inv invocation) bool {
+	if inv.name != "hash" {
+		return false
+	}
+	for _, a := range inv.args {
+		if a.quoted || a.dyn || !plainArg.MatchString(a.text) ||
+			(strings.HasPrefix(a.text, "-") && strings.Contains(a.text, "p")) {
+			return true
+		}
+	}
+	return false
 }
 
 func isNumberish(s string) bool {
@@ -228,16 +293,29 @@ type ledgerCall struct {
 // It fails closed: an unquoted bd word anywhere in a simple command counts,
 // not only in command position (xargs -I {} bd, sudo -u me bd, find -exec
 // bd), and so does a command name the shell would expand ($BD,
-// "$(command -v bd)").
+// "$(command -v bd)"). A line made only of name lookups (command -v or -V,
+// type, which, hash) runs none of their words, so it has none. Anything else
+// on the line, such as a function, an alias, hash -p or cd, could change what
+// a lookup name runs, so then every word counts as before.
 func ledgerCalls(command string) []ledgerCall {
+	invs := invocations(command)
+	onlyLookups := len(invs) > 0
+	for _, inv := range invs {
+		onlyLookups = onlyLookups && inv.lookup
+	}
+	if onlyLookups {
+		return nil // their words are names they print, not commands they run
+	}
 	var out []ledgerCall
-	for _, inv := range invocations(command) {
+	for _, inv := range invs {
 		out = append(out, inv.ledgerCalls()...)
 	}
 	return out
 }
 
 // ledgerCalls finds the places one simple command may run bd, bops or dolt.
+// It reads a lookup like any other command: the whole-line rule above is the
+// only exemption.
 func (inv invocation) ledgerCalls() []ledgerCall {
 	var out []ledgerCall
 	ws := inv.words
