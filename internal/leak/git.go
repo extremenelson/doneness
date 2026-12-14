@@ -115,12 +115,14 @@ func isBinary(b []byte) bool {
 // commit object as git stores it (every header, mergetag and other extra
 // headers included, and the whole message, past any NUL), and the paths and
 // lines it adds. revs is passed to git rev-list, e.g. {"origin/main..HEAD"}.
-// Removed lines are not scanned, so a commit that deletes a leak passes.
-// A merge is read against its first parent. Every file is read as text,
-// whatever git or .gitattributes would say, and without textconv. Object
-// names and timestamps in the headers, and the base64 lines of a signature
-// there, are not scanned (see scrubHeaders and stripSignatures). A commit
-// with an encoding header is scanned again as git log re-encodes it to UTF-8.
+// Removed lines, and the path of a file the commit deletes, are not scanned,
+// so a commit that deletes a leak passes. A merge is read against its first
+// parent, so its diff carries what the second parent brought in. Every file
+// is read as text, whatever git or .gitattributes would say, and without
+// textconv. Object names and timestamps in the headers, and the base64 lines
+// of a signature there, are not scanned (see scrubHeaders and
+// stripSignatures). A commit with an encoding header is scanned again as git
+// log re-encodes it to UTF-8.
 func Commits(ctx context.Context, root string, revs []string, d *Denylist) ([]Finding, error) {
 	out, err := git(ctx, root, append([]string{"rev-list"}, revs...)...)
 	if err != nil {
@@ -154,8 +156,14 @@ func scanCommits(ctx context.Context, root string, shas []string, d *Denylist) (
 			findings = append(findings, d.Scan(short+" (people and message, re-encoded)", string(enc))...)
 		}
 
+		// The flags pin every diff setting scanAdded reads, so no user or
+		// repository config (diff.noprefix, diff.submodule, diff.relative,
+		// diff.ignoreSubmodules or a .gitmodules ignore, diff.interHunkContext,
+		// log.showSignature) changes the paths, headers or lines it sees.
 		diff, err := git(ctx, root, "-c", "core.quotePath=false", "-c", "log.showRoot=true", "show", "--format=", "--no-color",
-			"--no-ext-diff", "--no-textconv", "--text", "--no-renames", "--diff-merges=first-parent", "-U0", sha)
+			"--no-ext-diff", "--no-textconv", "--text", "--no-renames", "--diff-merges=first-parent", "-U0",
+			"--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short",
+			"--ignore-submodules=none", "--no-relative", "--no-show-signature", sha)
 		if err != nil {
 			return nil, err
 		}
@@ -174,9 +182,17 @@ var hunkRE = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
 // each line by its line in the new file. "diff --git" starts a file and
 // "@@" a hunk; inside a hunk every "+" line is text, even one that reads
 // like a "+++" header. A path that matches is withheld and named by its
-// place in the diff.
+// place in the diff; a deleted file's path is not reported, since the
+// commit no longer holds it.
 func scanAdded(short string, diff []byte, d *Denylist) ([]Finding, error) {
 	var findings []Finding
+	var pathHit *Finding // the current file's path finding, kept until its header shows it is not a deletion
+	flush := func() {
+		if pathHit != nil {
+			findings = append(findings, *pathHit)
+			pathHit = nil
+		}
+	}
 	label, next, nfile, inHunk := "", 0, 0, false
 	sc := bufio.NewScanner(bytes.NewReader(diff))
 	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
@@ -184,14 +200,18 @@ func scanAdded(short string, diff []byte, d *Denylist) ([]Finding, error) {
 		line := sc.Text()
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
+			flush()
 			nfile++
 			inHunk = false
 			label = diffPath(strings.TrimPrefix(line, "diff --git "))
 			if p, ok := d.match(label); ok {
 				label = fmt.Sprintf("(path withheld: file %d of the commit)", nfile)
-				findings = append(findings, Finding{Where: short + " " + label, Pattern: p})
+				pathHit = &Finding{Where: short + " " + label, Pattern: p}
 			}
+		case !inHunk && strings.HasPrefix(line, "deleted file mode "):
+			pathHit = nil
 		case strings.HasPrefix(line, "@@"):
+			flush()
 			inHunk = true
 			if m := hunkRE.FindStringSubmatch(line); m != nil {
 				next, _ = strconv.Atoi(m[1])
@@ -203,6 +223,7 @@ func scanAdded(short string, diff []byte, d *Denylist) ([]Finding, error) {
 			next++
 		}
 	}
+	flush()
 	return findings, sc.Err()
 }
 

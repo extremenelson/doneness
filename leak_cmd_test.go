@@ -210,15 +210,53 @@ func TestLeakRefusedScanReportsFindings(t *testing.T) {
 	}
 }
 
+// Every scanning mode warns once and passes without a denylist, or with one
+// that has no patterns, even over a repository and ledger that hold a leak.
+// (The push guard refuses instead: TestScanForPushWithoutDenylistRefuses.)
 func TestLeakNoDenylistWarnsOnceAndPasses(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "absent")
-	var stderr bytes.Buffer
-	err := leakMain([]string{"--denylist", missing, "beads"}, strings.NewReader(""), &stderr, ledgerBd)
-	if exitOf(err) != 0 {
-		t.Fatalf("exit %d, want 0", exitOf(err))
+	isolateGit(t)
+	repo := t.TempDir()
+	gitOut(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "a.md"), []byte("for ACME\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if n := strings.Count(stderr.String(), "warning:"); n != 1 {
-		t.Fatalf("want exactly one warning, got %d:\n%s", n, &stderr)
+	gitOut(t, repo, "add", "-A")
+	gitOut(t, repo, "commit", "-q", "-m", "leak")
+	head := gitOut(t, repo, "rev-parse", "HEAD")
+	t.Chdir(repo)
+
+	empty := filepath.Join(t.TempDir(), "denylist")
+	if err := os.WriteFile(empty, []byte("# nothing yet\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lists := map[string]struct{ path, warning string }{
+		"no denylist":    {filepath.Join(t.TempDir(), "absent"), "warning: no denylist"},
+		"empty denylist": {empty, "has no patterns"},
+	}
+	pushLine := fmt.Sprintf("refs/heads/x %s refs/heads/x %s\n", head, strings.Repeat("0", 40))
+	hookPush := fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"bd dolt push"}}`, repo)
+	modes := []struct {
+		args  []string
+		stdin string
+	}{
+		{[]string{"files"}, ""},
+		{[]string{"commits", "HEAD"}, ""},
+		{[]string{"pre-push", "origin"}, pushLine},
+		{[]string{"beads"}, ""},
+		{[]string{"hook"}, hookPush},
+	}
+	for name, l := range lists {
+		for _, m := range modes {
+			var stderr bytes.Buffer
+			args := append([]string{"--denylist", l.path}, m.args...)
+			err := leakMain(args, strings.NewReader(m.stdin), &stderr, ledgerBd)
+			if exitOf(err) != 0 {
+				t.Errorf("%s, %s: exit %d, want 0:\n%s", name, m.args[0], exitOf(err), &stderr)
+			}
+			if n := strings.Count(stderr.String(), "warning:"); n != 1 || !strings.Contains(stderr.String(), l.warning) {
+				t.Errorf("%s, %s: want exactly one warning holding %q, got %d:\n%s", name, m.args[0], l.warning, n, &stderr)
+			}
+		}
 	}
 }
 
