@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"syscall"
 	"testing"
@@ -300,6 +301,229 @@ func TestCommits(t *testing.T) {
 		t.Fatal(err)
 	}
 	equal(t, got)
+}
+
+// equalSorted is equal for findings whose order git does not fix, such as
+// commits made in the same second.
+func equalSorted(t *testing.T, got []Finding, want ...string) {
+	t.Helper()
+	g := strs(got)
+	sort.Strings(g)
+	w := append([]string(nil), want...)
+	sort.Strings(w)
+	if strings.Join(g, "\n") != strings.Join(w, "\n") {
+		t.Fatalf("findings:\n  got  %q\n  want %q", g, w)
+	}
+}
+
+// mergeRepo builds base, then a side branch adding side.txt and main adding
+// main.txt, each with a leak, and a merge of side into main whose resolution
+// adds evil.txt, a leak in neither parent. It returns the base and the merge
+// as full shas, and the short shas the findings name.
+func mergeRepo(t *testing.T) (root, base, merge, sideShort, mainShort, mergeShort string) {
+	t.Helper()
+	root = newRepo(t)
+	base = gitIn(t, root, "rev-parse", "HEAD")
+	gitIn(t, root, "checkout", "-q", "-b", "side")
+	write(t, filepath.Join(root, "side.txt"), "for ACME\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "side")
+	sideShort = gitIn(t, root, "rev-parse", "--short=12", "HEAD")
+	gitIn(t, root, "checkout", "-q", "main")
+	write(t, filepath.Join(root, "main.txt"), "one\nproj-1\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "main")
+	mainShort = gitIn(t, root, "rev-parse", "--short=12", "HEAD")
+	gitIn(t, root, "merge", "-q", "--no-ff", "--no-commit", "side")
+	write(t, filepath.Join(root, "evil.txt"), "acme in the resolution\n")
+	gitIn(t, root, "add", "evil.txt")
+	gitIn(t, root, "commit", "-q", "-m", "merge side")
+	merge = gitIn(t, root, "rev-parse", "HEAD")
+	return root, base, merge, sideShort, mainShort, merge[:12]
+}
+
+// A merge publishes both parents' work: a range scan reads each side's
+// commits, and the merge's own diff, against its first parent, carries what
+// the second parent brought in and what the resolution added.
+func TestCommitsMerges(t *testing.T) {
+	root, base, merge, side, main, m := mergeRepo(t)
+	d := denylist(t, testList)
+	got, err := Commits(context.Background(), root, []string{base + "..HEAD"}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equalSorted(t, got,
+		side+" side.txt:1: matches denylist line 3",
+		main+" main.txt:2: matches denylist line 4",
+		m+" evil.txt:1: matches denylist line 3",
+		m+" side.txt:1: matches denylist line 3")
+
+	// The merge alone still carries the second parent's lines.
+	got, err = Commits(context.Background(), root, []string{merge + "^!"}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equalSorted(t, got,
+		m+" evil.txt:1: matches denylist line 3",
+		m+" side.txt:1: matches denylist line 3")
+}
+
+// A pushed merge publishes both parents' commits the remote does not hold.
+func TestPrePushScanMerges(t *testing.T) {
+	root, base, merge, side, main, m := mergeRepo(t)
+	d := denylist(t, testList)
+	in := []byte(fmt.Sprintf("refs/heads/main %s refs/heads/main %s\n", merge, base))
+	got, err := PrePushScan(context.Background(), root, in, nil, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equalSorted(t, got,
+		side+" side.txt:1: matches denylist line 3",
+		main+" main.txt:2: matches denylist line 4",
+		m+" evil.txt:1: matches denylist line 3",
+		m+" side.txt:1: matches denylist line 3")
+}
+
+// A symlink's target text is what a commit publishes for it, so it is
+// scanned as an added line; the file it points at is not. A commit that
+// deletes a file publishes neither its lines nor its path.
+func TestCommitsSymlinksAndDeletions(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	outside := filepath.Join(t.TempDir(), "notes.md")
+	write(t, outside, "for ACME\n")
+	write(t, filepath.Join(root, "proj-8.md"), "proj-8 notes\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "a file to delete")
+	base := gitIn(t, root, "rev-parse", "HEAD")
+
+	if err := os.Symlink("../acme/notes", filepath.Join(root, "named")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "pointer")); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "links")
+	links := gitIn(t, root, "rev-parse", "--short=12", "HEAD")
+
+	gitIn(t, root, "rm", "-q", "proj-8.md", "named")
+	gitIn(t, root, "commit", "-q", "-m", "delete")
+
+	got, err := Commits(context.Background(), root, []string{base + "..HEAD"}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got, links+" named:1: matches denylist line 3")
+}
+
+// A path with no hunk (an empty file) is still reported, whether another
+// file follows it or it ends the diff, and a file replaced by a symlink at a
+// matching path is reported though git writes the change as a deletion and
+// an addition.
+func TestCommitsHunklessAndTypeChangedPaths(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	base := gitIn(t, root, "rev-parse", "HEAD")
+	write(t, filepath.Join(root, "proj-9.md"), "")
+	write(t, filepath.Join(root, "z.txt"), "ok\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "empty, then clean")
+	first := gitIn(t, root, "rev-parse", "--short=12", "HEAD")
+	write(t, filepath.Join(root, "proj-7.md"), "")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "empty, last")
+	last := gitIn(t, root, "rev-parse", "--short=12", "HEAD")
+	if err := os.Remove(filepath.Join(root, "proj-9.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("elsewhere", filepath.Join(root, "proj-9.md")); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "type change")
+	typ := gitIn(t, root, "rev-parse", "--short=12", "HEAD")
+
+	got, err := Commits(context.Background(), root, []string{base + "..HEAD"}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equalSorted(t, got,
+		first+" (path withheld: file 1 of the commit): matches denylist line 4",
+		last+" (path withheld: file 1 of the commit): matches denylist line 4",
+		typ+" (path withheld: file 2 of the commit): matches denylist line 4")
+}
+
+// The diff is read the same whatever the user's or the repository's diff
+// settings: no prefix setting hides a path from an anchored pattern, no
+// submodule format or ignore setting (even one a commit's .gitmodules sets)
+// hides a gitlink's path, and merged hunks do not shift line numbers.
+func TestCommitsIgnoresDiffConfig(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, "^secret\\.md$\n^vendor-[0-9]+$\nacme\n")
+	write(t, filepath.Join(root, "notes.txt"), "a\nb\nc\nd\ne\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "notes")
+	base := gitIn(t, root, "rev-parse", "HEAD")
+	for _, kv := range [][2]string{{"diff.noprefix", "true"}, {"diff.submodule", "log"}, {"diff.mnemonicPrefix", "true"},
+		{"diff.ignoreSubmodules", "all"}, {"diff.interHunkContext", "10"}} {
+		gitIn(t, root, "config", kv[0], kv[1])
+	}
+	write(t, filepath.Join(root, "secret.md"), "fine\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "a named file")
+	named := gitIn(t, root, "rev-parse", "--short=12", "HEAD")
+	write(t, filepath.Join(root, ".gitmodules"), "[submodule \"v\"]\n\tpath = vendor-1\n\turl = ./v\n\tignore = all\n")
+	gitIn(t, root, "add", ".gitmodules")
+	gitIn(t, root, "update-index", "--add", "--cacheinfo", "160000,"+base+",vendor-1")
+	gitIn(t, root, "commit", "-q", "-m", "a gitlink")
+	link := gitIn(t, root, "rev-parse", "--short=12", "HEAD")
+	write(t, filepath.Join(root, "notes.txt"), "a\nB\nc\nfor acme\ne\n")
+	gitIn(t, root, "commit", "-q", "-am", "two close edits")
+	edits := gitIn(t, root, "rev-parse", "--short=12", "HEAD")
+
+	got, err := Commits(context.Background(), root, []string{base + "..HEAD"}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equalSorted(t, got,
+		named+" (path withheld: file 1 of the commit): matches denylist line 1",
+		link+" (path withheld: file 2 of the commit): matches denylist line 2",
+		edits+" notes.txt:4: matches denylist line 3")
+}
+
+// Files reads the working tree: a symlink is not followed, though its path
+// is scanned, and a file deleted from the tree has no text to scan, though
+// its path, still in the index, is.
+func TestFilesSymlinksAndDeletions(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	outside := filepath.Join(t.TempDir(), "notes.md")
+	write(t, outside, "for ACME\n")
+	if err := os.Symlink(outside, filepath.Join(root, "link.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "proj-5-link")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(root, "gone.md"), "acme\n")
+	write(t, filepath.Join(root, "proj-6.md"), "acme\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "links and files")
+	for _, f := range []string{"gone.md", "proj-6.md"} {
+		if err := os.Remove(filepath.Join(root, f)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// git ls-files: README.md, gone.md, link.md, proj-5-link, proj-6.md.
+	got, err := Files(context.Background(), root, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got,
+		"(path withheld: git ls-files entry 4): matches denylist line 4",
+		"(path withheld: git ls-files entry 5): matches denylist line 4")
 }
 
 func TestPrePushRevs(t *testing.T) {
