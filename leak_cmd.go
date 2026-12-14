@@ -45,12 +45,12 @@ modes:
   remote-helper <remote> <url>
                       git-remote-doneness, the remote helper git runs for a
                       doneness:: URL; not run by hand
-  hook                Claude Code PreToolUse hook for Bash, an early warning
-                      and not a guarantee (see the README's limits). Blocks
-                      any bd, bops or dolt command it sees while bd auto-push
-                      is on; lets a ledger publish it sees (bd dolt push, bd
-                      sync, a bops write) run only on its own, and only after
-                      a clean ledger scan
+  hook                Claude Code PreToolUse hook for Bash and Monitor, an
+                      early warning and not a guarantee (see the README's
+                      limits). Blocks any bd, bops or dolt command it sees
+                      while bd auto-push is on; lets a ledger publish it
+                      sees (bd dolt push, bd sync, a bops write) run only on
+                      its own, and only after a clean ledger scan
 
 Exit status: 0 clean (or no denylist or an empty one, with a warning), 1 found,
 2 usage or setup error. The hook mode exits 2 to block, as Claude Code expects.
@@ -106,9 +106,8 @@ func leakMain(args []string, stdin io.Reader, stderr io.Writer, bd leak.BdRunner
 		return usageErr(fmt.Sprintf("unknown mode %q", mode))
 	}
 
-	// A hook that outlives Claude Code's timeout (600 s in this repository's
-	// settings) is killed and the command runs, so the hook gives up first
-	// and blocks.
+	// A hook that outlives Claude Code's timeout is killed and the command
+	// runs, so the hook gives up first and blocks (see hookBudget).
 	budget := time.Duration(0)
 	if mode == "hook" {
 		budget = hookBudget
@@ -270,11 +269,13 @@ func prePush(ctx context.Context, root string, args []string, stdin io.Reader, s
 	return leak.PrePushScan(ctx, root, in, held, d)
 }
 
-// hookBudget is how long the hook may take before it blocks unfinished.
+// hookBudget is how long the hook may take before it blocks unfinished. It
+// must end well inside the hook's timeout in .claude/settings.json, which
+// TestSettingsHookSkipsAnOldDoneness checks; raise the two together.
 const hookBudget = 540 * time.Second
 
-// guard is the hook's decision for a Bash command that may run bd, bops or
-// dolt, run from dir. A lone bd config command always passes, so auto-push
+// guard is the hook's decision for a shell command (Bash or Monitor tool)
+// that may run bd, bops or dolt, run from dir. A lone bd config command always passes, so auto-push
 // can be turned off. Otherwise, while auto-push is on in the ledger the
 // command touches, it is blocked: any write could publish unscanned. A
 // command that publishes the ledger must have the one shape the guard
@@ -292,8 +293,9 @@ func guard(ctx context.Context, command, dir string, d *leak.Denylist, bd leak.B
 				"`bd sync` or a bops write such as `bops claim <id>` (plain words, --flags or quoted text without $ "+
 				"or backticks), optionally after `cd <dir> &&` or with `-C <dir>` before the subcommand, so the scan "+
 				"sees exactly what it pushes. A word the guard cannot read where bd takes its subcommand ($VAR, "+
-				"$(...)) counts as a publish too. If the command only mentions one in text, such as a commit "+
-				"message, put that text in a file", nil)
+				"$(...)) counts as a publish too. While CDPATH is set, write the cd as `cd ./<dir>` or with an "+
+				"absolute path. If the command only mentions one in text, such as a commit message, put that "+
+				"text in a file", nil)
 		}
 		// bops writes the command's own text (a note, a reason) before it
 		// pushes, where the ledger scan cannot see it yet.
@@ -305,7 +307,8 @@ func guard(ctx context.Context, command, dir string, d *leak.Denylist, bd leak.B
 		var ok bool
 		if dirs, ok = leak.LedgerDirs(command, dir); !ok {
 			return blockHook(stderr, "this command names its ledger in a form the guard cannot follow (--db, --global, "+
-				"--database, --data-dir, a BEADS_ variable, pushd or popd, `cd -`, ~user, env -C or another wrapper "+
+				"--database, --data-dir, a BEADS_ variable, pushd or popd, `cd -`, `cd <dir>` while CDPATH is set "+
+				"or the command mentions CDPATH or cdable_vars (write `cd ./<dir>`), ~user, env -C or another wrapper "+
 				"that changes directory, or a path holding $, a backtick or a glob); run it from the ledger's "+
 				"directory, or after a plain `cd <dir> &&`", nil)
 		}

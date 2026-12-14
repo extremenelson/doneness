@@ -16,6 +16,13 @@ import (
 	"time"
 )
 
+// TestMain clears CDPATH, which a developer's shell may export: with it
+// set, the guard refuses the bare `cd sub` many tests follow.
+func TestMain(m *testing.M) {
+	_ = os.Unsetenv("CDPATH")
+	os.Exit(m.Run())
+}
+
 // isolate points git at a temp config so tests never read the developer's.
 func isolate(t *testing.T) {
 	t.Helper()
@@ -1855,5 +1862,158 @@ func TestFilesSkipsPathUnderReplacedDir(t *testing.T) {
 	write(t, filepath.Join(root, "sub"), "x\n")
 	if _, err := Files(context.Background(), root, denylist(t, testList)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestBeadsScansNumbers: a number in the export or a past version is
+// scanned with every digit it was written with, since a denylisted account
+// or phone number can be one, and float notation would lose digits.
+func TestBeadsScansNumbers(t *testing.T) {
+	d := denylist(t, "# c\n\nacme\n12345678901234567\n")
+	export := `{"_type":"issue","id":"dn-1","metadata":{"account":12345678901234567}}` + "\n"
+	history := map[string]string{
+		"dn-1": `[{"CommitHash":"bbbbbbbbbbbbbbbb","Issue":{"id":"dn-1","metadata":{"account":12345678901234567}}},
+		          {"CommitHash":"aaaaaaaaaaaaaaaa","Issue":{"id":"dn-1","estimate":12345678901234567}}]`,
+	}
+	got, err := Beads(context.Background(), "", d, fakeBd(export, history))
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got,
+		"dn-1 metadata.account:1: matches denylist line 4",
+		"dn-1 @aaaaaaaaaaaa estimate:1: matches denylist line 4")
+}
+
+// TestUnmarshalNumbersRejectsTrailingText: anything after the value is an
+// error, as json.Unmarshal makes it, a stray closing bracket included.
+func TestUnmarshalNumbersRejectsTrailingText(t *testing.T) {
+	for _, in := range []string{`{"a":1} x`, `{"a":1}}`, `[1]]`, `{"a":1}{}`} {
+		var v any
+		if err := unmarshalNumbers([]byte(in), &v); err == nil {
+			t.Errorf("%q: no error", in)
+		}
+	}
+	var v any
+	if err := unmarshalNumbers([]byte("{\"a\":1}\n "), &v); err != nil {
+		t.Errorf("trailing whitespace: %v", err)
+	}
+}
+
+// TestGuardedCoversMonitor: the Monitor tool runs a shell command as Bash
+// does, so the guard reads it too.
+func TestGuardedCoversMonitor(t *testing.T) {
+	tc, err := ReadToolCall(strings.NewReader(`{"tool_name":"Monitor","cwd":"/x","tool_input":{"command":"bd dolt push","description":"d","timeout_ms":1000}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tc.Guarded() {
+		t.Error("a Monitor command that pushes the ledger is not guarded")
+	}
+	tc.ToolName = "Read"
+	if tc.Guarded() {
+		t.Error("a Read call is guarded")
+	}
+}
+
+// TestCdUnderCDPATH: with CDPATH set, the shell resolves `cd sub` against
+// CDPATH before the working directory, so the guard cannot tell which
+// ledger the command reaches and refuses; ./sub, ../sub and absolute paths
+// skip CDPATH and are followed. CDPATH set by the command itself counts too.
+func TestCdUnderCDPATH(t *testing.T) {
+	t.Setenv("CDPATH", "/elsewhere")
+	for _, c := range []string{"cd sub && bd ready", "cd sub/x && bd create y"} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("CDPATH set: LedgerDirs(%q) = %q, want refused", c, got)
+		}
+	}
+	if got, ok := PublishTarget("cd sub && bd dolt push", "/cwd"); ok {
+		t.Errorf("CDPATH set: PublishTarget = %q, want refused", got)
+	}
+	t.Setenv("HOME", "/h")
+	follow := map[string][]string{
+		"cd ./sub && bd ready": {"/cwd", "/cwd/sub"},
+		"cd ../o && bd ready":  {"/cwd", "/o"},
+		"cd /r && bd ready":    {"/cwd", "/r"},
+		"cd ~/r && bd ready":   {"/cwd", "/h/r"}, // home, not CDPATH
+		"cd && bd ready":       {"/cwd", "/h"},
+	}
+	for c, want := range follow {
+		got, ok := LedgerDirs(c, "/cwd")
+		if !ok || strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("CDPATH set: LedgerDirs(%q) = %q, %v; want %q", c, got, ok, want)
+		}
+	}
+	if got, ok := PublishTarget("cd ./sub && bd dolt push", "/cwd"); !ok || got != "/cwd/sub" {
+		t.Errorf("CDPATH set: PublishTarget(cd ./sub) = %q, %v", got, ok)
+	}
+
+	t.Setenv("CDPATH", "")
+	for _, c := range []string{
+		"CDPATH=/x; cd sub && bd ready",
+		"export CDPATH=/x && cd sub && bd ready",
+		"CDPATH+=/x; cd sub && bd ready",
+		"cdpath=(/x); cd sub && bd ready",
+		": ${CDPATH:=/x}; cd sub && bd ready",
+		"read CDPATH < f; cd sub && bd ready",
+		"shopt -s cdable_vars; cd sub && bd ready",
+		"setopt cdablevars; cd sub && bd ready",
+		"BEADS_DIR+=/x; bd create y",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused", c, got)
+		}
+	}
+	// A cd flag is not a directory the push could be read from.
+	if got, ok := PublishTarget("cd -P && bd dolt push", "/cwd"); ok {
+		t.Errorf("PublishTarget(cd -P) = %q, want refused", got)
+	}
+	if got, ok := LedgerDirs("cd sub && bd ready", "/cwd"); !ok || strings.Join(got, " ") != "/cwd /cwd/sub" {
+		t.Errorf("CDPATH unset: LedgerDirs = %q, %v", got, ok)
+	}
+}
+
+// TestRunKillsTheGroupAtTheDeadline: when the context ends, run kills the
+// command and every process it started, and returns within the pipe grace.
+func TestRunKillsTheGroupAtTheDeadline(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := run(ctx, t.TempDir(), "/bin/sh", "-c", `sleep 30 & echo $! > "$0.tmp" && mv "$0.tmp" "$0"; wait`, pidFile)
+		done <- err
+	}()
+	// The deadline is the cancel, made once the child exists, so a slow
+	// start on a loaded machine cannot fail the test.
+	var pid int
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if _, err := fmt.Sscan(string(raw), &pid); err != nil || pid <= 0 {
+				t.Fatalf("pid file %q", raw)
+			}
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("the command never started its child")
+		}
+	}
+	start := time.Now()
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("run past its deadline returned no error")
+	}
+	if d := time.Since(start); d > pipeGrace+5*time.Second {
+		t.Fatalf("run took %v after its context ended", d)
+	}
+	// The orphan is reaped by init once killed; allow it a moment.
+	for end := time.Now().Add(5 * time.Second); ; {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if time.Now().After(end) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("the command's child %d outlived the deadline", pid)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

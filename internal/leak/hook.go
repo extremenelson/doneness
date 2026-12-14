@@ -117,11 +117,17 @@ func PublishTarget(command, cwd string) (string, bool) {
 		return "", false
 	}
 	dir := cwd
-	for _, p := range m[1:] {
+	for i, p := range m[1:] {
 		if p == "" {
 			continue
 		}
-		next, ok := resolve(dir, p)
+		var next string
+		var ok bool
+		if i == 0 { // the cd target; the shape leaves no room to set CDPATH
+			next, ok = resolveCd(dir, p, false)
+		} else {
+			next, ok = resolve(dir, p)
+		}
 		if !ok {
 			return "", false
 		}
@@ -142,7 +148,34 @@ func countSet(ss ...string) int {
 
 // beadsVarRE is a BEADS_ variable being set, in any position (BEADS_DIR=x
 // bd, export BEADS_DIR=x, declare -x BEADS_DIR=x).
-var beadsVarRE = regexp.MustCompile(`^BEADS_\w*=`)
+var beadsVarRE = regexp.MustCompile(`^BEADS_\w*\+?=`)
+
+// mayCDPATH reports whether a command may redirect a relative cd: by
+// setting CDPATH in any form (an assignment, +=, ${CDPATH:=…}, read,
+// export, zsh's tied cdpath array), or by turning on bash's cdable_vars or
+// zsh's cdablevars, which send `cd name` to $name. Any mention counts,
+// since a reading of each form would miss one.
+func mayCDPATH(command string) bool {
+	c := strings.ToLower(command)
+	return strings.Contains(c, "cdpath") || strings.Contains(c, "cdable")
+}
+
+// resolveCd is resolve for a cd target. The shell looks a relative target
+// that does not start with ./ or ../ up in CDPATH before the working
+// directory, so while CDPATH is set, in the hook's environment or by the
+// command itself (setByCommand), such a target is not resolved. Nor is a
+// flag (-P, -L), which is no directory.
+func resolveCd(dir, p string, setByCommand bool) (string, bool) {
+	if strings.HasPrefix(p, "-") {
+		return "", false
+	}
+	viaCDPATH := p != "" && p != "." && p != ".." && !strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "~") &&
+		!strings.HasPrefix(p, "./") && !strings.HasPrefix(p, "../")
+	if viaCDPATH && (setByCommand || os.Getenv("CDPATH") != "") {
+		return "", false
+	}
+	return resolve(dir, p)
+}
 
 // chdirFlag reports whether a word before bd moves the directory it runs
 // in: env -C, sudo -D, --chdir, find -execdir.
@@ -155,8 +188,9 @@ func chdirFlag(w string) bool {
 // each -C or --directory value given to bd, bops or dolt. It returns false
 // when the command names a ledger in a form the guard cannot resolve: --db,
 // --global, --database, dolt's --data-dir, a BEADS_* variable set anywhere,
-// pushd or popd, `cd -`, a wrapper that changes directory (env -C, sudo -D,
-// find -execdir), or a path holding a variable, substitution or glob.
+// pushd or popd, `cd -`, a `cd` CDPATH may redirect (see resolveCd), a
+// wrapper that changes directory (env -C, sudo -D, find -execdir), or a path
+// holding a variable, substitution or glob.
 func LedgerDirs(command, cwd string) ([]string, bool) {
 	dirs, cur := []string{cwd}, cwd
 	add := func(d string) {
@@ -167,6 +201,7 @@ func LedgerDirs(command, cwd string) ([]string, bool) {
 		}
 		dirs = append(dirs, d)
 	}
+	cdpath := mayCDPATH(command)
 	for _, inv := range invocations(command) {
 		for _, w := range inv.words {
 			if beadsVarRE.MatchString(w.text) {
@@ -185,7 +220,7 @@ func LedgerDirs(command, cwd string) ([]string, bool) {
 			if len(args) > 0 {
 				target = args[0].text
 			}
-			next, ok := resolve(cur, target)
+			next, ok := resolveCd(cur, target, cdpath)
 			if !ok {
 				return nil, false
 			}
@@ -324,8 +359,9 @@ func ReadToolCall(r io.Reader) (ToolCall, error) {
 }
 
 // Guarded reports whether the tool call is one the guard must look at: a
-// Bash command that may run bd, bops or dolt, or publish a ledger.
+// shell command, run by the Bash or the Monitor tool, that may run bd, bops
+// or dolt, or publish a ledger.
 func (tc ToolCall) Guarded() bool {
 	c := tc.ToolInput.Command
-	return tc.ToolName == "Bash" && (MentionsBd(c) || PublishesLedger(c))
+	return (tc.ToolName == "Bash" || tc.ToolName == "Monitor") && (MentionsBd(c) || PublishesLedger(c))
 }
