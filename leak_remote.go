@@ -446,9 +446,9 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 	}
 
 	switch target, err := os.Readlink(link); {
-	case err == nil && target == exe:
+	case err == nil && (target == exe || linksTo(link, exe)):
 		say("OK        %s -> %s", link, exe)
-	case err == nil && !staleLink(target):
+	case err == nil && !staleLink(link, target):
 		say("CONFLICT  %s points at %s, not %s; remove it, then run install again", link, target, exe)
 		missing++
 	case *apply && err == nil:
@@ -526,12 +526,26 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 
 // staleLink reports whether a helper link's target is one install may
 // replace: it no longer exists (an upgrade removed it), or it is another
-// doneness binary.
-func staleLink(target string) bool {
-	if _, err := os.Stat(target); err != nil {
-		return true
+// doneness binary. The link itself is followed, so a relative target is
+// resolved as the kernel resolves it: against the link's own directory,
+// with symlinked directories followed before "..". A target that cannot be
+// checked (permission, a loop) is not stale: it may be live.
+func staleLink(link, target string) bool {
+	if _, err := os.Stat(link); err != nil {
+		return errors.Is(err, fs.ErrNotExist)
 	}
 	return filepath.Base(target) == "doneness"
+}
+
+// linksTo reports whether link resolves to the same file as exe, however
+// the link spells its target.
+func linksTo(link, exe string) bool {
+	a, err := os.Stat(link)
+	if err != nil {
+		return false
+	}
+	b, err := os.Stat(exe)
+	return err == nil && os.SameFile(a, b)
 }
 
 // stateHome is doneness's state directory, as the gate uses it:
