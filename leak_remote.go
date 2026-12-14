@@ -50,33 +50,38 @@ func remoteHelper(args []string, listPath string, stdin *os.File, stdout, stderr
 	if gitDir == "" {
 		return fail(2, "git did not set GIT_DIR, so the pushing ledger is unknown")
 	}
+	// The refusals outside the scan can name the remote's URL, a line git
+	// sent, the ssh program, or the ledger's path and database, so withheld
+	// shows each through the denylist, or with every name withheld where no
+	// usable denylist loads.
 	sshConfig, err := leak.ReadSSHConfig(gitDir)
 	if err != nil {
-		return fail(2, "%v", err)
+		return fail(2, "%v", withheld(err, listPath))
 	}
 	for _, k := range leak.LocalRepoEnv {
 		_ = os.Unsetenv(k)
 	}
 	if err := leak.HelperSession(stdin, stdout); err != nil {
-		return fail(2, "%v", err)
+		return fail(2, "%v", withheld(err, listPath))
 	}
 	if err := leak.CheckRemoteURL(target); err != nil {
-		return fail(2, "%v", err)
+		return fail(2, "%v", withheld(err, listPath))
 	}
 	root, err := leak.LedgerRoot(gitDir)
 	if err != nil {
-		return fail(2, "%v", err)
+		return fail(2, "%v", withheld(err, listPath))
 	}
 	db, err := leak.PushDatabase(root, gitDir)
 	if err != nil {
-		return fail(2, "%v", err)
+		return fail(2, "%v", withheld(err, listPath))
 	}
 
 	// The pushing process holds the ledger locked while the scan runs, so the
 	// scan has a budget; running out refuses the push.
 	ctx, stop := signalContext(pushScanBudget)
 	defer stop()
-	switch err := scanForPush(ctx, root, db, listPath, stderr, bd); {
+	d, err := scanForPush(ctx, root, db, listPath, stderr, bd)
+	switch {
 	case errors.Is(err, errFound):
 		return exitCode(1)
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
@@ -87,17 +92,18 @@ func remoteHelper(args []string, listPath string, stdin *os.File, stdout, stderr
 	stop()
 
 	// Only now, for a push that will go ahead, may git's variant probe run
-	// the user's ssh program.
+	// the user's ssh program. Its refusals are shown through the denylist
+	// the scan used, not one read again.
 	argv, err := leak.ReceivePack(target, sshConfig, probeSSH)
 	if err != nil {
-		return fail(2, "%v", err)
+		return fail(2, "%v", leak.Withhold(err, d))
 	}
 	if err := leak.Connected(stdout); err != nil {
 		return fail(2, "%v", err)
 	}
 	path, err := exec.LookPath(argv[0])
 	if err != nil {
-		return fail(2, "%v", err)
+		return fail(2, "%v", leak.Withhold(err, d))
 	}
 	// stdin and stdout are git's connection; from here they carry the
 	// receive-pack protocol, so the transport takes them over whole.
@@ -122,40 +128,79 @@ var pushDolt = func() leak.DoltRunner {
 	return leak.RunDolt
 }
 
-// scanForPush scans a copy of the ledger at root, reusing a recent result for
-// the same ledger state and denylist. db is the pushing Dolt database's
-// directory relative to root. It reports findings on stderr and returns
-// errFound for them.
-func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Writer, bd leak.BdRunner) error {
+// withheld is err, a refusal the helper makes outside the scan, shown
+// through the denylist at listPath (the default where ""), or with every
+// name it holds withheld, and a note saying why, where no usable denylist
+// loads; the push is refused either way.
+func withheld(err error, listPath string) error {
+	d, _, lerr := loadPushList(listPath)
+	if lerr == nil {
+		return leak.Withhold(err, d)
+	}
+	shown := leak.Withhold(err, nil)
+	if shown.Error() != err.Error() {
+		return fmt.Errorf("%v (names withheld: the push guard found no usable denylist, as %v)", shown, leak.Withhold(lerr, nil))
+	}
+	return shown
+}
+
+// loadPushList loads the denylist at listPath (the default where "") and
+// returns it with the bytes it was loaded from. The push guard is the one
+// place doneness promises nothing is published unscanned, so a denylist it
+// cannot use refuses the push, where every other mode warns and passes. A
+// denylist that loaded is returned even with the error for one that has no
+// patterns or changed while it was read, so the caller can print its
+// warnings; it must not be used to withhold or scan.
+func loadPushList(listPath string) (*leak.Denylist, []byte, error) {
 	if listPath == "" {
 		p, err := leak.DefaultPath()
 		if err != nil {
-			return err
+			return nil, nil, leak.PushErr("the default denylist's path is unknown (%s), and the push guard does not publish a ledger it cannot scan", err.Error())
 		}
 		listPath = p
 	}
-	// The push guard is the one place doneness promises nothing is published
-	// unscanned, so a denylist it cannot use refuses the push, where every
-	// other mode warns and passes. Nothing about it is cached.
 	list, err := os.ReadFile(listPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("there is no denylist at %s, and the push guard does not publish a ledger it cannot scan", listPath)
+		return nil, nil, leak.PushErr("there is no denylist at %s, and the push guard does not publish a ledger it cannot scan", listPath)
 	}
 	d, err := leak.Load(listPath)
 	if err != nil {
-		return fmt.Errorf("the denylist at %s could not be loaded, and the push guard does not publish a ledger it cannot scan: %w", listPath, err)
-	}
-	for _, w := range d.Warnings() {
-		_, _ = fmt.Fprintln(stderr, "doneness leak: warning:", w)
+		return nil, nil, leak.PushErr("the denylist at %s could not be loaded, and the push guard does not publish a ledger it cannot scan: %s", listPath, err.Error())
 	}
 	if d.Len() == 0 {
-		return fmt.Errorf("the denylist at %s has no patterns, and the push guard does not publish a ledger it cannot scan", listPath)
+		return d, nil, leak.PushErr("the denylist at %s has no patterns, and the push guard does not publish a ledger it cannot scan", listPath)
 	}
 	// The cache key holds the denylist's bytes, so they must be the bytes the
 	// scan used: read them on both sides of the load, and refuse a change.
 	if again, err := os.ReadFile(listPath); err != nil || !bytes.Equal(again, list) {
-		return errors.New("the denylist changed while it was read; push again")
+		return d, nil, leak.PushErr("the denylist changed while it was read; push again")
 	}
+	return d, list, nil
+}
+
+// scanForPush scans a copy of the ledger at root with the denylist at
+// listPath, reusing a recent result for the same ledger state and denylist.
+// db is the pushing Dolt database's directory relative to root. It reports
+// findings on stderr and returns errFound for them. It returns the denylist
+// the scan used, for the refusals that follow a clean scan; nil when none
+// loaded.
+func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Writer, bd leak.BdRunner) (*leak.Denylist, error) {
+	// Nothing about the denylist is cached.
+	d, list, err := loadPushList(listPath)
+	if d != nil {
+		for _, w := range d.Warnings() {
+			_, _ = fmt.Fprintln(stderr, "doneness leak: warning:", w)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return d, scanLoaded(ctx, root, db, d, list, stderr, bd)
+}
+
+// scanLoaded scans a copy of the ledger at root, as scanForPush does, with
+// the denylist d, loaded from the bytes list, which the cache key holds.
+func scanLoaded(ctx context.Context, root, db string, d *leak.Denylist, list []byte, stderr io.Writer, bd leak.BdRunner) error {
 	shown := d.WithholdPath(root)
 
 	dolt := pushDolt()
@@ -177,19 +222,19 @@ func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Write
 
 	snap, err := leak.Snapshot(root, os.TempDir())
 	if err != nil {
-		return d.SafeErr(err)
+		return leak.Withhold(err, d)
 	}
 	defer func() { _ = os.RemoveAll(snap) }()
 	// The pushing database was checked against the live metadata.json, but
 	// the scan reads the copy's, which may have changed since.
 	switch again, err := leak.LedgerDatabase(snap); {
 	case err != nil:
-		return fmt.Errorf("checking the ledger at %s: %w", shown, d.SafeErr(err))
+		return fmt.Errorf("checking the ledger at %s: %w", shown, leak.Withhold(err, d))
 	case again != db:
 		return fmt.Errorf("the ledger at %s changed which Dolt database bd reads while the push ran; push again", shown)
 	}
 	if err := leak.IsolateSnapshot(snap, db); err != nil {
-		return d.SafeErr(err)
+		return leak.Withhold(err, d)
 	}
 	// The copy is scanned read-only and without auto-push, so the scan can
 	// never publish anything itself.
@@ -214,7 +259,7 @@ func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Write
 		committed = func(ctx context.Context) (map[string]bool, error) {
 			ids, err := read(ctx)
 			if err != nil && ctx.Err() == nil {
-				_, _ = fmt.Fprintln(stderr, "doneness leak: warning: could not read which issues have a committed version, so every issue's history is read with bd history:", d.SafeErr(err))
+				_, _ = fmt.Fprintln(stderr, "doneness leak: warning: could not read which issues have a committed version, so every issue's history is read with bd history:", leak.Withhold(err, d))
 			}
 			return ids, err
 		}

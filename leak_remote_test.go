@@ -175,6 +175,151 @@ func TestRemoteHelperProbesOnlyAfterTheScan(t *testing.T) {
 	}
 }
 
+// runHelperAt runs the remote helper for a push from gitDir with the
+// denylist at listPath and returns what it printed on stderr.
+func runHelperAt(t *testing.T, gitDir, listPath string) string {
+	t.Helper()
+	return runHelperFor(t, "file:///nowhere.git", gitDir, listPath)
+}
+
+// runHelperFor is runHelperAt for a push to target.
+func runHelperFor(t *testing.T, target, gitDir, listPath string) string {
+	t.Helper()
+	t.Setenv("GIT_DIR", gitDir)
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.WriteString("capabilities\nconnect git-receive-pack\n")
+	_ = w.Close()
+	var out, errb bytes.Buffer
+	if err := remoteHelper([]string{"origin", target}, listPath, r, &out, &errb, nil); code(err) != 2 {
+		t.Fatalf("remoteHelper = %v: %s", err, errb.String())
+	}
+	return errb.String()
+}
+
+// TestRemoteHelperWithholdsLedgerNames checks that the refusals the helper
+// makes before the scan, while it finds the pushing ledger and database,
+// print no ledger path, database name or dolt_mode that the denylist
+// matches, and print none at all when no denylist can be loaded.
+func TestRemoteHelperWithholdsLedgerNames(t *testing.T) {
+	tmp := t.TempDir()
+	list := filepath.Join(tmp, "denylist")
+	if err := os.WriteFile(list, []byte("zebrafish-[0-9]+\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clean := filepath.Join(tmp, "clean-denylist")
+	if err := os.WriteFile(clean, []byte("nomatch-[0-9]+\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A denylist that loads but has no patterns matches nothing, so it must
+	// count as no denylist, not as one that withholds nothing.
+	empty := filepath.Join(tmp, "empty-denylist")
+	if err := os.WriteFile(empty, []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ledger := func(meta string) string {
+		root := filepath.Join(t.TempDir(), "zebrafish-1")
+		if err := os.MkdirAll(filepath.Join(root, ".beads"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".beads", "metadata.json"), []byte(meta), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+	cache := func(root, db string) string {
+		return filepath.Join(root, ".beads", "embeddeddolt", db, ".dolt", "git-remote-cache", "h", "repo.git")
+	}
+	for _, c := range []struct {
+		name, gitDir, want string
+	}{
+		{"not a cache", filepath.Join(tmp, "zebrafish-2", ".git"), "not a Dolt git-remote cache"},
+		{"not in a ledger", filepath.Join(tmp, "zebrafish-3", "db", ".dolt", "git-remote-cache", "h", "repo.git"), "not inside a .beads ledger"},
+		{"another database", cache(ledger(`{"dolt_mode":"embedded","dolt_database":"zebrafish-4"}`), "zebrafish-5"), "the push comes from the Dolt database at"},
+		{"another mode", cache(ledger(`{"dolt_mode":"zebrafish-6","dolt_database":"dn"}`), "dn"), "has dolt_mode"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for what, lp := range map[string]string{"denylisted": list, "no denylist": filepath.Join(tmp, "missing"), "empty denylist": empty} {
+				got := runHelperAt(t, c.gitDir, lp)
+				if !strings.Contains(got, c.want) || strings.Contains(got, "zebrafish") {
+					t.Errorf("%s: want a refusal saying %q with no denylisted name:\n%s", what, c.want, got)
+				}
+				// Without a usable denylist the refusal says why it names nothing.
+				if lp != list && !strings.Contains(got, "no usable denylist") {
+					t.Errorf("%s: the refusal does not say the names were withheld for want of a denylist:\n%s", what, got)
+				}
+			}
+			// A name the denylist does not match is still named.
+			if got := runHelperAt(t, c.gitDir, clean); !strings.Contains(got, "zebrafish-") {
+				t.Errorf("clean denylist: the refusal withheld a name it may print:\n%s", got)
+			}
+		})
+	}
+}
+
+// TestRemoteHelperWithholdsTheRemoteURL checks that a refusal of the remote
+// URL, made before the scan, prints no part of it the denylist matches.
+func TestRemoteHelperWithholdsTheRemoteURL(t *testing.T) {
+	tmp := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(tmp, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	list := write("denylist", "zebrafish-[0-9]+\n")
+	clean := write("clean-denylist", "nomatch-[0-9]+\n")
+	empty := write("empty-denylist", "\n")
+	// An ssh URL with no path is refused with the whole URL quoted.
+	const url = "ssh://zebrafish-7.example"
+	for what, lp := range map[string]string{"denylisted": list, "no denylist": filepath.Join(tmp, "missing"), "empty denylist": empty} {
+		got := runHelperFor(t, url, t.TempDir(), lp)
+		if strings.Contains(got, "zebrafish") || !strings.Contains(got, "(withheld)") {
+			t.Errorf("%s: the refusal printed or did not withhold the URL:\n%s", what, got)
+		}
+		if note := strings.Contains(got, "no usable denylist"); note != (lp != list) {
+			t.Errorf("%s: the no-denylist note is %v:\n%s", what, note, got)
+		}
+	}
+	if got := runHelperFor(t, url, t.TempDir(), clean); !strings.Contains(got, "zebrafish-7") {
+		t.Errorf("clean denylist: the refusal withheld a URL it may print:\n%s", got)
+	}
+}
+
+// With no usable denylist, a refusal that names nothing keeps its reason,
+// and the note on why names were withheld names no denylist path.
+func TestRemoteHelperNoDenylistKeepsFixedRefusals(t *testing.T) {
+	t.Setenv("GIT_DIR", t.TempDir())
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.WriteString("capabilities\nconnect git-upload-pack\n")
+	_ = w.Close()
+	var out, errb bytes.Buffer
+	missing := filepath.Join(t.TempDir(), "zebrafish-1", "denylist")
+	if err := remoteHelper([]string{"origin", "file:///nowhere.git"}, missing, r, &out, &errb, nil); code(err) != 2 {
+		t.Fatalf("remoteHelper = %v: %s", err, errb.String())
+	}
+	if got := errb.String(); !strings.Contains(got, leak.ErrNotPush.Error()) {
+		t.Errorf("a fetch with no denylist lost its reason:\n%s", got)
+	}
+
+	// A refusal that names something: the note says why, without the path.
+	ledger := filepath.Join(t.TempDir(), "zebrafish-2")
+	got := runHelperAt(t, filepath.Join(ledger, ".git"), missing)
+	if strings.Contains(got, "zebrafish") || !strings.Contains(got, "no usable denylist, as there is no denylist at (withheld)") {
+		t.Errorf("the no-denylist note printed the path or no reason:\n%s", got)
+	}
+}
+
 func code(err error) int {
 	if ec, ok := err.(exitCode); ok {
 		return int(ec)

@@ -31,9 +31,70 @@ func RunDolt(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	return run(ctx, dir, "dolt", args...)
 }
 
+// pushError is a push-guard refusal whose names (a path, a database name, a
+// setting's value, a URL, a line git sent or an error's cause) may be
+// denylisted text, apart from its own text, which the push guard wrote. The
+// push guard prints one only through Withhold, which can withhold each name
+// even before the denylist loads; one with no names is shown as it is. Error
+// names everything, for tests and callers that filter it themselves.
+type pushError struct {
+	render func(name func(string) string) string
+}
+
+// PushErr is a pushError whose text is format with each of names in place
+// of a verb, every name shown through the stand-in Withhold chooses.
+func PushErr(format string, names ...string) error {
+	return &pushError{render: func(name func(string) string) string {
+		args := make([]any, len(names))
+		for i, n := range names {
+			args[i] = name(n)
+		}
+		return fmt.Sprintf(format, args...)
+	}}
+}
+
+func (e *pushError) Error() string { return e.render(func(s string) string { return s }) }
+
+// Withhold is err as the push guard may print it. A pushError has each name
+// the denylist d matches, whole or on any line, replaced by "(withheld)",
+// and with d nil every name, since nothing can be checked; text an error
+// wraps it in is dropped, as it was never checked. Any other error is
+// withheld whole with d nil, for the same reason. With d, the whole text
+// must then pass too, whole and line by line, since a pattern can match
+// across a name and the text around it. A nil err is nil.
+func Withhold(err error, d *Denylist) error {
+	if err == nil {
+		return nil
+	}
+	var pe *pushError
+	if !errors.As(err, &pe) {
+		if d == nil {
+			return errors.New("a refusal that cannot be checked against the denylist (withheld)")
+		}
+		if d.WithholdPath(err.Error()) != err.Error() {
+			return errors.New("a refusal whose text matches the denylist (withheld)")
+		}
+		return err
+	}
+	text := pe.render(func(s string) string {
+		if d == nil || d.WithholdPath(s) != s {
+			return "(withheld)"
+		}
+		return s
+	})
+	if d == nil {
+		return errors.New(text)
+	}
+	if d.WithholdPath(text) != text {
+		return errors.New("a refusal whose text matches the denylist (withheld)")
+	}
+	return errors.New(text)
+}
+
 // PushDatabase checks that gitDir, the Dolt git-remote cache a push runs
 // from, belongs to the database bd reads in the ledger at root, and returns
-// that database's directory relative to root.
+// that database's directory relative to root. It runs before the denylist is
+// loaded, so an error that names anything is shown through Withhold.
 func PushDatabase(root, gitDir string) (string, error) {
 	abs, err := filepath.Abs(gitDir)
 	if err != nil {
@@ -41,23 +102,22 @@ func PushDatabase(root, gitDir string) (string, error) {
 	}
 	i := strings.LastIndex(abs+string(filepath.Separator), remoteCacheDir)
 	if i < 0 {
-		return "", errors.New("GIT_DIR is not a Dolt git-remote cache")
+		return "", PushErr("GIT_DIR is not a Dolt git-remote cache")
 	}
-	// This function's errors name only paths relative to the ledger: it
-	// runs before the denylist is loaded, so the ledger's path cannot be
-	// checked here.
+	// The errors below name only paths relative to the ledger, never its
+	// own path.
 	dbDir := abs[:i]
 	rel, err := filepath.Rel(root, dbDir)
 	if err != nil || strings.HasPrefix(rel, "..") {
-		return "", errors.New("the pushing Dolt database is outside the ledger")
+		return "", PushErr("the pushing Dolt database is outside the ledger")
 	}
 	want, err := LedgerDatabase(root)
 	if err != nil {
 		return "", err
 	}
 	if rel != want {
-		return "", fmt.Errorf("the push comes from the Dolt database at %s, but bd reads %q (dolt_database in %s, or %q where it names none), "+
-			"so the scan would read a different database than the push publishes", rel, filepath.Base(want), filepath.Join(".beads", "metadata.json"), defaultDoltDatabase)
+		return "", PushErr("the push comes from the Dolt database at %s, but bd reads %q (dolt_database in "+filepath.Join(".beads", "metadata.json")+
+			", or \""+defaultDoltDatabase+"\" where it names none), so the scan would read a different database than the push publishes", rel, filepath.Base(want))
 	}
 	return rel, nil
 }
@@ -79,14 +139,20 @@ const defaultDoltDatabase = "beads"
 func LedgerDatabase(root string) (string, error) {
 	// bd follows a redirect to another ledger's .beads, so the scan would
 	// read that ledger's database, not the one pushing.
+	// One that cannot be checked refuses too. The Lstat error is unwrapped
+	// so the message does not name the ledger's path.
 	redirect := filepath.Join(".beads", "redirect")
-	if _, err := os.Lstat(filepath.Join(root, redirect)); err == nil || !errors.Is(err, fs.ErrNotExist) {
-		return "", fmt.Errorf("the ledger has %s, so bd reads another ledger than the one pushing; push from the ledger it names", redirect)
+	switch _, err := os.Lstat(filepath.Join(root, redirect)); {
+	case err == nil:
+		return "", PushErr("the ledger has " + redirect + ", so bd reads another ledger than the one pushing; push from the ledger it names")
+	case !errors.Is(err, fs.ErrNotExist):
+		return "", PushErr("the ledger's "+redirect+" could not be checked (%s); bd follows one to another ledger than the one pushing, "+
+			"so the push guard refuses what it cannot check", causeOf(err))
 	}
 	meta := filepath.Join(".beads", "metadata.json")
 	b, err := os.ReadFile(filepath.Join(root, meta))
 	if err != nil {
-		return "", fmt.Errorf("cannot tell which Dolt database bd reads: %s: %w", meta, errors.Unwrap(err))
+		return "", PushErr("cannot tell which Dolt database bd reads: "+meta+": %s", causeOf(err))
 	}
 	var m struct {
 		DoltDatabase string `json:"dolt_database"`
@@ -94,27 +160,37 @@ func LedgerDatabase(root string) (string, error) {
 		DoltDataDir  string `json:"dolt_data_dir"`
 	}
 	if err := json.Unmarshal(b, &m); err != nil {
-		return "", fmt.Errorf("cannot tell which Dolt database bd reads: %s: %w", meta, err)
+		// json's message can quote the file's text.
+		return "", PushErr("cannot tell which Dolt database bd reads: "+meta+": %s", err.Error())
 	}
 	if m.DoltDatabase == "" {
 		m.DoltDatabase = defaultDoltDatabase
 	}
 	// A name that is not one directory would put the database elsewhere.
 	if m.DoltDatabase != filepath.Base(m.DoltDatabase) || m.DoltDatabase == "." || m.DoltDatabase == ".." {
-		return "", fmt.Errorf("%s names a dolt_database that is not a plain name", meta)
+		return "", PushErr(meta + " names a dolt_database that is not a plain name")
 	}
 	// Only the embedded layout ties a database directory to the one bd reads;
 	// in another mode bd may read a server while an old embedded copy of the
 	// same name pushes, so the guard refuses what it cannot verify.
 	if m.DoltMode != "" && m.DoltMode != "embedded" {
-		return "", fmt.Errorf("%s has dolt_mode %q; the push guard verifies only embedded-mode ledgers", meta, m.DoltMode)
+		return "", PushErr(meta+" has dolt_mode %q; the push guard verifies only embedded-mode ledgers", m.DoltMode)
 	}
 	// A data-dir moves the database bd reads out of the ledger, so a push
 	// from the copy left in embeddeddolt/ would be scanned as the other one.
 	if m.DoltDataDir != "" {
-		return "", fmt.Errorf("%s sets dolt_data_dir, so bd reads a database outside the ledger; the push guard verifies only the database in .beads/embeddeddolt", meta)
+		return "", PushErr(meta + " sets dolt_data_dir, so bd reads a database outside the ledger; the push guard verifies only the database in .beads/embeddeddolt")
 	}
 	return filepath.Join(".beads", "embeddeddolt", m.DoltDatabase), nil
+}
+
+// causeOf is the text of the error a *PathError wraps, which names no path,
+// or of err itself where it wraps none; either is a name for Withhold.
+func causeOf(err error) string {
+	if u := errors.Unwrap(err); u != nil {
+		return u.Error()
+	}
+	return err.Error()
 }
 
 // IsolateSnapshot strips the ledger copy at snap down to what a scan of the

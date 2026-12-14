@@ -3,6 +3,7 @@ package leak
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -100,6 +101,126 @@ func TestPushDatabaseRefusesARedirect(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), root) || strings.Contains(err.Error(), "elsewhere") {
 		t.Errorf("the error names a path: %v", err)
+	}
+}
+
+// A redirect that cannot be checked still refuses the push, but says that it
+// could not be checked rather than that the ledger has one.
+func TestPushDatabaseRedirectUnchecked(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory without its search permission")
+	}
+	root := t.TempDir()
+	writeMeta(t, root, `{"dolt_mode":"embedded","dolt_database":"dn"}`)
+	beads := filepath.Join(root, ".beads")
+	if err := os.Chmod(beads, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(beads, 0o700) })
+	_, err := PushDatabase(root, cacheIn(root, "dn"))
+	if err == nil || !strings.Contains(err.Error(), "could not be checked") || strings.Contains(err.Error(), "the ledger has") {
+		t.Fatalf("PushDatabase = %v, want a refusal saying the redirect could not be checked", err)
+	}
+	if strings.Contains(err.Error(), root) {
+		t.Errorf("the error names the ledger's path: %v", err)
+	}
+}
+
+// Withhold shows a push-guard error with each name it holds withheld where
+// the denylist matches it, and every name withheld with no denylist.
+func TestWithholdPushError(t *testing.T) {
+	d := denylist(t, "acme-[0-9]+\n")
+	clean := denylist(t, "nomatch\n")
+	root := t.TempDir()
+	writeMeta(t, root, `{"dolt_mode":"embedded","dolt_database":"acme-1"}`)
+	_, dbErr := PushDatabase(root, cacheIn(root, "acme-2"))
+	_, rootErr := LedgerRoot("/w/acme-3/.git")
+	for _, err := range []error{dbErr, rootErr} {
+		if err == nil {
+			t.Fatal("no error")
+		}
+		for name, list := range map[string]*Denylist{"denylisted": d, "no denylist": nil} {
+			if got := Withhold(err, list).Error(); strings.Contains(got, "acme") || !strings.Contains(got, "(withheld)") {
+				t.Errorf("%s: Withhold = %q", name, got)
+			}
+		}
+		if got := Withhold(err, clean).Error(); got != err.Error() || !strings.Contains(got, "acme-") {
+			t.Errorf("clean denylist: Withhold = %q, want %q", got, err.Error())
+		}
+	}
+	// An error that names nothing for Withhold, such as exec.LookPath's
+	// for the ssh program, cannot be checked without a denylist, so it is
+	// withheld whole; with one it is checked whole and line by line.
+	plain := errors.New(`exec: "/opt/acme-4": executable file not found in $PATH`)
+	if got := Withhold(plain, nil).Error(); strings.Contains(got, "acme") || !strings.Contains(got, "(withheld)") {
+		t.Errorf("no denylist: Withhold = %q", got)
+	}
+	if got := Withhold(plain, d).Error(); strings.Contains(got, "acme") {
+		t.Errorf("denylisted: Withhold = %q", got)
+	}
+	if got := Withhold(plain, clean); got != plain {
+		t.Errorf("clean denylist: Withhold changed a plain error: %v", got)
+	}
+	for name, list := range map[string]*Denylist{"denylisted": d, "no denylist": nil} {
+		if got := Withhold(nil, list); got != nil {
+			t.Errorf("%s: Withhold(nil) = %v, want nil", name, got)
+		}
+	}
+	plainSpan := errors.New("q\nzzz/.git is")
+	if got := Withhold(plainSpan, denylist(t, `q\nzzz/\.git is`+"\n")).Error(); strings.Contains(got, "zzz") {
+		t.Errorf("a plain error matching across lines was printed: %q", got)
+	}
+	// json's error for a metadata.json that does not parse quotes the
+	// file's text, so it is a name too.
+	jsonRoot := t.TempDir()
+	writeMeta(t, jsonRoot, "acme-9")
+	_, jsonErr := LedgerDatabase(jsonRoot)
+	quoted := denylist(t, "character 'a'\n")
+	for name, list := range map[string]*Denylist{"denylisted": quoted, "no denylist": nil} {
+		if got := Withhold(jsonErr, list).Error(); strings.Contains(got, "character 'a'") || !strings.Contains(got, "cannot tell which Dolt database") {
+			t.Errorf("%s: Withhold = %q", name, got)
+		}
+	}
+	// A pattern that spans a newline in a name and the text after it
+	// matches neither the name alone nor any one line, only the whole.
+	span := denylist(t, `q\nzzz/\.git is`+"\n")
+	_, nlErr := LedgerRoot("/w/q\nzzz/.git")
+	if got := Withhold(nlErr, span).Error(); strings.Contains(got, "zzz") {
+		t.Errorf("a match across a name and its context was printed: %q", got)
+	}
+}
+
+// The refusals of git's helper line and of an ssh program that takes no
+// port name text the denylist can match, and every PushErr site renders
+// with as many names as verbs (go vet cannot check PushErr's calls).
+func TestWithholdHelperAndSSHRefusals(t *testing.T) {
+	d := denylist(t, "zebrafish-[0-9]+\n")
+	helperErr := HelperSession(strings.NewReader("zebrafish-8\n"), io.Discard)
+	// An empty GIT_SSH_COMMAND counts as unset; GIT_SSH_VARIANT must be
+	// unset, since an empty one is a variant.
+	t.Setenv("GIT_SSH_COMMAND", "")
+	t.Setenv("GIT_SSH_VARIANT", "")
+	if err := os.Unsetenv("GIT_SSH_VARIANT"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_SSH", "/opt/zebrafish-1")
+	_, sshErr := ReceivePack("ssh://zebrafish-9:22/r.git", SSHConfig{Variant: "simple"}, nil)
+	_, urlErr := parseRemote("ssh://zebrafish-2")
+	_, fileErr := parseRemote("file://zebrafish-3/r")
+	_, schemeErr := parseRemote("zebrafish-4://r")
+	_, scpErr := parseRemote("zebrafish-5:r")
+	for _, err := range []error{helperErr, sshErr, urlErr, fileErr, schemeErr, scpErr} {
+		if err == nil {
+			t.Fatal("no error")
+		}
+		if strings.Contains(err.Error(), "%!") {
+			t.Errorf("a PushErr site's verbs and names do not match: %v", err)
+		}
+		for name, list := range map[string]*Denylist{"denylisted": d, "no denylist": nil} {
+			if got := Withhold(err, list).Error(); strings.Contains(got, "zebrafish") || !strings.Contains(got, "(withheld)") {
+				t.Errorf("%s: Withhold = %q", name, got)
+			}
+		}
 	}
 }
 

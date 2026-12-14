@@ -43,7 +43,8 @@ var remoteCacheDir = string(filepath.Separator) + filepath.Join(".dolt", "git-re
 
 // LedgerRoot returns the directory holding the .beads ledger that owns the
 // Dolt git-remote cache repository gitDir, as git gives it to a remote
-// helper in GIT_DIR.
+// helper in GIT_DIR. It runs before the denylist is loaded, so an error that
+// names a path is for the caller to show through Withhold.
 func LedgerRoot(gitDir string) (string, error) {
 	abs, err := filepath.Abs(gitDir)
 	if err != nil {
@@ -51,7 +52,7 @@ func LedgerRoot(gitDir string) (string, error) {
 	}
 	i := strings.LastIndex(abs+string(filepath.Separator), remoteCacheDir)
 	if i < 0 {
-		return "", fmt.Errorf("%s is not a Dolt git-remote cache, so this is not a ledger push; "+
+		return "", PushErr("%s is not a Dolt git-remote cache, so this is not a ledger push; "+
 			"the doneness:: transport carries only those (push code with the remote's scp form, git@host:path)", abs)
 	}
 	for dir := abs[:i]; ; {
@@ -60,7 +61,7 @@ func LedgerRoot(gitDir string) (string, error) {
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", fmt.Errorf("the Dolt database at %s is not inside a .beads ledger, so there is nothing doneness can scan", abs[:i])
+			return "", PushErr("the Dolt database at %s is not inside a .beads ledger, so there is nothing doneness can scan", abs[:i])
 		}
 		dir = parent
 	}
@@ -128,7 +129,9 @@ func Snapshot(root, tmp string) (string, error) {
 	})
 	if err != nil {
 		_ = os.RemoveAll(dst)
-		return "", fmt.Errorf("copying the ledger at %s: %w", root, err)
+		// The ledger's path and the cause, which names a path in it, are
+		// names for Withhold.
+		return "", PushErr("copying the ledger at %s: %s", root, err.Error())
 	}
 	return dst, nil
 }
@@ -184,7 +187,7 @@ func LedgerKey(root string, extra ...[]byte) (string, error) {
 }
 
 // ErrNotPush is a helper session for anything but a push.
-var ErrNotPush = errors.New("the doneness:: transport only pushes; fetch from the remote's own URL")
+var ErrNotPush = PushErr("the doneness:: transport only pushes; fetch from the remote's own URL")
 
 // HelperSession speaks git's remote-helper protocol on in and out (see
 // gitremote-helpers(7)) up to the point where the helper must connect git to
@@ -199,7 +202,7 @@ func HelperSession(in io.Reader, out io.Writer) error {
 		line, err := readLine(in)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return errors.New("git closed the helper's input before asking to connect")
+				return PushErr("git closed the helper's input before asking to connect")
 			}
 			return err
 		}
@@ -217,9 +220,9 @@ func HelperSession(in io.Reader, out io.Writer) error {
 		case strings.HasPrefix(line, "connect "):
 			return ErrNotPush
 		case line == "":
-			return errors.New("git ended the helper session without connecting")
+			return PushErr("git ended the helper session without connecting")
 		default:
-			return fmt.Errorf("unexpected helper command %q", line)
+			return PushErr("unexpected helper command %q", line)
 		}
 	}
 }
@@ -244,7 +247,7 @@ func readLine(in io.Reader) (string, error) {
 				return b.String(), nil
 			}
 			if b.Len() > maxHelperLine {
-				return "", errors.New("helper command line too long")
+				return "", PushErr("helper command line too long")
 			}
 			b.WriteByte(c[0])
 			continue
@@ -267,26 +270,27 @@ type remote struct {
 // scheme:// URL is percent-decoded whole (%XX, but not %00 or a malformed
 // escape), nothing is cut at ? or #, the path starts at the first / after
 // the host (after a bracketed [host]), and a path of /~… drops its /.
-// Other transports, and the scp form host:path, are refused.
+// Other transports, and the scp form host:path, are refused. The URL can be
+// denylisted text, so a refusal names it for Withhold to replace.
 func parseRemote(rawURL string) (remote, error) {
 	scheme, rest, ok := strings.Cut(rawURL, "://")
 	if !ok {
 		if strings.HasPrefix(rawURL, "/") {
 			return remote{path: rawURL}, nil
 		}
-		return remote{}, fmt.Errorf("the doneness:: transport carries ssh:// and file:// remotes, not %q; "+
+		return remote{}, PushErr("the doneness:: transport carries ssh:// and file:// remotes, not %q; "+
 			"use a git+ssh:// remote for the ledger", rawURL)
 	}
 	rest = urlDecode(rest)
 	switch scheme {
 	case "file":
 		if !strings.HasPrefix(rest, "/") {
-			return remote{}, fmt.Errorf("unusable file URL %q: it names a host", rawURL)
+			return remote{}, PushErr("unusable file URL %q: it names a host", rawURL)
 		}
 		return remote{path: rest}, nil
 	case "ssh", "git+ssh", "ssh+git":
 	default:
-		return remote{}, fmt.Errorf("the doneness:: transport carries ssh:// and file:// remotes, not %q; "+
+		return remote{}, PushErr("the doneness:: transport carries ssh:// and file:// remotes, not %q; "+
 			"use a git+ssh:// remote for the ledger", scheme)
 	}
 	from := 0
@@ -295,7 +299,7 @@ func parseRemote(rawURL string) (remote, error) {
 	}
 	i := strings.IndexByte(rest[from:], '/')
 	if i < 0 {
-		return remote{}, fmt.Errorf("unusable ssh URL %q: no path", rawURL)
+		return remote{}, PushErr("unusable ssh URL %q: no path", rawURL)
 	}
 	i += from
 	r := remote{ssh: true, path: rest[i:]}
@@ -304,7 +308,7 @@ func parseRemote(rawURL string) (remote, error) {
 	}
 	r.host, r.port = hostAndPort(rest[:i])
 	if r.host == "" || strings.HasPrefix(r.host, "-") {
-		return remote{}, fmt.Errorf("unusable ssh URL %q", rawURL)
+		return remote{}, PushErr("unusable ssh URL %q", rawURL)
 	}
 	return r, nil
 }
@@ -444,7 +448,7 @@ func ReceivePack(rawURL string, cfg SSHConfig, probe Probe) ([]string, error) {
 		}
 	}
 	if variant == variantSimple && r.port != "" {
-		return nil, fmt.Errorf("the ssh program %q is the simple variant, which does not take a port, so %q cannot be reached; "+
+		return nil, PushErr("the ssh program %q is the simple variant, which does not take a port, so %q cannot be reached; "+
 			"set ssh.variant or GIT_SSH_VARIANT as git's documentation says", ssh, rawURL)
 	}
 	argv := prog
@@ -609,7 +613,7 @@ func gitConfigValue(gitDir, key string) (string, bool, error) {
 	entries := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
 	_, value, ok := strings.Cut(entries[len(entries)-1], "\n")
 	if !ok {
-		return "", false, fmt.Errorf("%s in the git config has no value, which git refuses", key)
+		return "", false, PushErr(key + " in the git config has no value, which git refuses")
 	}
 	return value, true, nil
 }
