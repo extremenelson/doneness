@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -26,9 +27,30 @@ import (
 // Tests replace it.
 type DoltRunner func(ctx context.Context, dir string, args ...string) ([]byte, error)
 
-// RunDolt is the DoltRunner that runs the dolt on PATH.
-func RunDolt(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	return run(ctx, dir, "dolt", args...)
+// ErrDoltRelative is the error DoltOnPath returns where PATH finds dolt only
+// through a relative entry, which Go will not run (exec.ErrDot).
+var ErrDoltRelative = errors.New("dolt is on PATH only through a relative entry (such as . or bin), which the push guard does not run; " +
+	"put dolt's directory on PATH as an absolute path")
+
+// DoltOnPath is the dolt CLI the push guard reads the ledger's Dolt refs and
+// history with, given look, exec.LookPath in use: a runner of the absolute
+// path PATH finds dolt at, so every call runs the dolt that was checked; nil
+// where PATH has none; and ErrDoltRelative where it finds dolt only through
+// a relative entry, so the push is refused rather than left with its tags
+// unchecked. A relative path that look returns without an error (as with
+// GODEBUG=execerrdot=0) counts as relative too: run with the scan's working
+// directory, it could name a file in the ledger.
+func DoltOnPath(look func(string) (string, error)) (DoltRunner, error) {
+	path, err := look("dolt")
+	switch {
+	case err == nil && filepath.IsAbs(path):
+		return func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+			return run(ctx, dir, path, args...)
+		}, nil
+	case err == nil || errors.Is(err, exec.ErrDot):
+		return nil, ErrDoltRelative
+	}
+	return nil, nil
 }
 
 // pushError is a push-guard refusal whose names (a path, a database name, a
@@ -230,9 +252,11 @@ func IsolateSnapshot(snap, db string) error {
 // commit that holds wisp tables. The scan does not vouch for wisps' history,
 // because bd keeps them out of commits with dolt_ignore; a ledger whose rule
 // was removed would publish them. dir is the ledger root bd runs in and
-// dbDir its Dolt database directory. Tags and wisp commits are read with the
-// dolt CLI; with dolt nil (no dolt on PATH) they are not checked, and the
-// README lists that limit.
+// dbDir its Dolt database directory. Branches are listed with bd; tags, wisp
+// commits and a second count of the branches are read with the dolt CLI,
+// which must have bd's branch checked out. With dolt nil (no dolt on PATH)
+// only bd's list is checked; the caller says so, and the README lists that
+// limit.
 func PushScope(ctx context.Context, dir, dbDir string, d *Denylist, bd BdRunner, dolt DoltRunner) error {
 	// Ask bd where it reads, a backstop for a setting LedgerDatabase does
 	// not know of. bd where names only the directory of databases, not the
@@ -282,25 +306,52 @@ func PushScope(ctx context.Context, dir, dbDir string, d *Denylist, bd BdRunner,
 	// read as "none" (dolt prints {} for a query with no rows). dolt_diff
 	// lists the uncommitted changes as WORKING and STAGED; only commits are
 	// published. A schema-only change (a table created) carries no text.
+	// dolt counts the branches itself, so the branch check does not rest on
+	// bd alone, and names the branch it has checked out, which must be bd's.
+	// That catches a dolt CLI that opened another database, or reads this
+	// one differently from bd's embedded Dolt, only where the branch differs;
+	// bd reports no commit hash to compare.
 	out, err = dolt(ctx, dbDir, "sql", "-r", "json", "-q",
 		"SELECT (SELECT COUNT(*) FROM dolt_tags) AS tag_count, "+
+			"(SELECT COUNT(*) FROM dolt_branches) AS branch_count, "+
+			"active_branch() AS active_branch, "+
 			"(SELECT COUNT(DISTINCT commit_hash) FROM dolt_diff WHERE table_name LIKE 'wisp%' AND data_change AND commit_hash NOT IN ('WORKING','STAGED')) AS wisp_commits")
 	if err != nil {
-		return d.SafeErr(fmt.Errorf("reading the ledger's Dolt tags and commits: %w", err))
+		// A dolt older than bd's embedded Dolt fails here on a storage
+		// format it cannot read.
+		return d.SafeErr(fmt.Errorf("reading the ledger's Dolt tags, branches and commits with the dolt CLI: %w", err))
 	}
 	var refs struct {
 		Rows []struct {
-			TagCount    *int `json:"tag_count"`
-			WispCommits *int `json:"wisp_commits"`
+			TagCount     *int    `json:"tag_count"`
+			BranchCount  *int    `json:"branch_count"`
+			ActiveBranch *string `json:"active_branch"`
+			WispCommits  *int    `json:"wisp_commits"`
 		}
 	}
-	if err := json.Unmarshal(out, &refs); err != nil || len(refs.Rows) != 1 || refs.Rows[0].TagCount == nil || refs.Rows[0].WispCommits == nil {
-		return errors.New("reading the ledger's Dolt tags and commits: no tag or wisp count in dolt's output")
+	if err := json.Unmarshal(out, &refs); err != nil || len(refs.Rows) != 1 || refs.Rows[0].TagCount == nil ||
+		refs.Rows[0].BranchCount == nil || refs.Rows[0].ActiveBranch == nil || refs.Rows[0].WispCommits == nil {
+		return errors.New("reading the ledger's Dolt tags, branches and commits: no tag count, branch count, active branch or wisp count in dolt's output")
 	}
-	if n := *refs.Rows[0].TagCount; n > 0 {
-		return fmt.Errorf("the ledger's Dolt database has %d tag(s), and a push can publish them unscanned; delete them first", n)
+	row := refs.Rows[0]
+	db := d.name(filepath.Base(dbDir))
+	if *row.ActiveBranch != *br.Current {
+		return d.SafeErr(fmt.Errorf("the dolt CLI has %s checked out where bd has %s, so the two may not read the same database "+
+			"(a dolt CLI of another version than bd's embedded Dolt can read it differently); "+
+			"use a dolt of the version bd embeds", d.name(*row.ActiveBranch), d.name(*br.Current)))
 	}
-	if n := *refs.Rows[0].WispCommits; n > 0 {
+	if n := *row.BranchCount; n < 1 {
+		return fmt.Errorf("the dolt CLI counts %d branch(es) in the ledger's Dolt database where bd has one checked out, so the two do not read it alike; "+
+			"use a dolt of the version bd embeds", n)
+	} else if n > 1 {
+		return d.SafeErr(fmt.Errorf("the dolt CLI counts %d branch(es) in the ledger's Dolt database where bd lists only %s, so a push can publish what the scan did not read; "+
+			"delete every other branch with the dolt CLI (dolt branch -d <name>, or -D for an unmerged branch, run in the ledger's .beads/embeddeddolt/%s)", n, d.name(*br.Current), db))
+	}
+	if n := *row.TagCount; n > 0 {
+		return d.SafeErr(fmt.Errorf("the ledger's Dolt database has %d tag(s), and a push can publish them unscanned; "+
+			"delete them first with the dolt CLI (dolt tag -d <name>, run in the ledger's .beads/embeddeddolt/%s)", n, db))
+	}
+	if n := *row.WispCommits; n > 0 {
 		return fmt.Errorf("the ledger's Dolt history has %d commit(s) that hold wisp table data, which bd keeps out of commits "+
 			"(dolt_ignore), and a push would publish them unscanned; the history must be rewritten before a push (see 'Limits' in the doneness README)", n)
 	}

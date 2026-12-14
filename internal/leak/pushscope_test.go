@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -344,7 +345,7 @@ func tagDolt(out string, err error) DoltRunner {
 func TestPushScope(t *testing.T) {
 	d := denylist(t, "acme\n")
 	one := `{"branches":["main"],"current":"main","schema_version":1}`
-	noTags := tagDolt(`{"rows": [{"tag_count":0,"wisp_commits":0}]}`, nil)
+	noTags := tagDolt(`{"rows": [{"tag_count":0,"wisp_commits":0,"branch_count":1,"active_branch":"main"}]}`, nil)
 	for _, c := range []struct {
 		name     string
 		branches string
@@ -360,12 +361,24 @@ func TestPushScope(t *testing.T) {
 		{"no branch list", `{"schema_version":1}`, noTags, "no branch list", ""},
 		// A failing bd refuses, and its denylisted text is withheld.
 		{"bd branch fails", "", noTags, "(withheld)", ""},
-		{"tags", one, tagDolt(`{"rows": [{"tag_count":2,"wisp_commits":0}]}`, nil), "2 tag(s)", ""},
+		{"tags", one, tagDolt(`{"rows": [{"tag_count":2,"wisp_commits":0,"branch_count":1,"active_branch":"main"}]}`, nil), "2 tag(s)", ""},
 		// A commit that holds wisp tables (their dolt_ignore rule removed)
 		// publishes wisps, which the scan does not vouch for.
-		{"wisp commits", one, tagDolt(`{"rows": [{"tag_count":0,"wisp_commits":3}]}`, nil), "3 commit(s) that hold wisp table data", ""},
-		{"no wisp count", one, tagDolt(`{"rows": [{"tag_count":0}]}`, nil), "no tag or wisp count", ""},
-		{"no rows", one, tagDolt(`{}`, nil), "no tag or wisp count", ""},
+		{"wisp commits", one, tagDolt(`{"rows": [{"tag_count":0,"wisp_commits":3,"branch_count":1,"active_branch":"main"}]}`, nil), "3 commit(s) that hold wisp table data", ""},
+		{"no wisp count", one, tagDolt(`{"rows": [{"tag_count":0,"branch_count":1,"active_branch":"main"}]}`, nil), "no tag count, branch count, active branch or wisp count", ""},
+		{"no rows", one, tagDolt(`{}`, nil), "no tag count, branch count, active branch or wisp count", ""},
+		// dolt counts the branches itself, so the check does not rest on bd
+		// alone: bd seeing one branch where dolt sees two refuses.
+		{"dolt counts another branch", one, tagDolt(`{"rows": [{"tag_count":0,"wisp_commits":0,"branch_count":2,"active_branch":"main"}]}`, nil), "the dolt CLI counts 2 branch(es)", ""},
+		{"dolt counts no branch", one, tagDolt(`{"rows": [{"tag_count":0,"wisp_commits":0,"branch_count":0,"active_branch":"main"}]}`, nil), "the dolt CLI counts 0 branch(es)", ""},
+		{"no branch count", one, tagDolt(`{"rows": [{"tag_count":0,"wisp_commits":0,"active_branch":"main"}]}`, nil), "no tag count, branch count, active branch or wisp count", ""},
+		// A dolt CLI that reads another branch checked out than bd does is
+		// not reading the database as bd does (a version skew between the
+		// CLI and bd's embedded Dolt, or another database), so its counts
+		// cannot vouch for the push.
+		{"dolt reads another checked-out branch", one, tagDolt(`{"rows": [{"tag_count":0,"wisp_commits":0,"branch_count":1,"active_branch":"wip"}]}`, nil), "may not read the same database", ""},
+		{"no active branch", one, tagDolt(`{"rows": [{"tag_count":0,"wisp_commits":0,"branch_count":1}]}`, nil), "no tag count, branch count, active branch or wisp count", ""},
+		{"dolt's branch name withheld", one, tagDolt(`{"rows": [{"tag_count":0,"wisp_commits":0,"branch_count":1,"active_branch":"acme-x"}]}`, nil), "(name withheld)", ""},
 		{"dolt fails", one, tagDolt("", errors.New("boom")), "reading the ledger's Dolt tags", ""},
 		// dolt's error can quote a denylisted name; it is withheld.
 		{"dolt fails with denylisted text", one, tagDolt("", errors.New("dolt: database acme-x locked")), "(withheld)", ""},
@@ -390,14 +403,57 @@ func TestPushScope(t *testing.T) {
 			}
 			// The branch refusal says how to get out: bd cannot delete a
 			// branch, so it names the dolt command and where to run it.
-			if strings.Contains(c.want, "branches besides") {
+			if strings.Contains(c.want, "branches besides") || strings.Contains(c.want, "counts 2 branch(es)") {
 				for _, s := range []string{"dolt branch -d <name>", "-D for an unmerged branch", ".beads/embeddeddolt/db"} {
 					if !strings.Contains(err.Error(), s) {
 						t.Errorf("the refusal lacks %q: %v", s, err)
 					}
 				}
 			}
+			// So does the tag refusal: bd cannot delete a tag either.
+			if strings.Contains(c.want, "tag(s)") {
+				for _, s := range []string{"dolt tag -d <name>", ".beads/embeddeddolt/db"} {
+					if !strings.Contains(err.Error(), s) {
+						t.Errorf("the refusal lacks %q: %v", s, err)
+					}
+				}
+			}
 		})
+	}
+}
+
+// DoltOnPath gives the dolt CLI only where PATH finds it by an absolute
+// entry. Found through a relative one (exec.ErrDot, or a relative path with
+// no error, as under GODEBUG=execerrdot=0), it is an error, so the push is
+// refused, not left with tags unchecked.
+func TestDoltOnPath(t *testing.T) {
+	look := func(path string, err error) func(string) (string, error) {
+		return func(string) (string, error) { return path, err }
+	}
+	// The runner runs the absolute path that was checked, not whatever PATH
+	// finds at each call.
+	bin := filepath.Join(t.TempDir(), "dolt")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho checked-dolt \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r, err := DoltOnPath(look(bin, nil))
+	if r == nil || err != nil {
+		t.Fatalf("a dolt on PATH gave %v, %v", r != nil, err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	if out, err := r(context.Background(), t.TempDir(), "sql"); err != nil || strings.TrimSpace(string(out)) != "checked-dolt sql" {
+		t.Errorf("the runner ran %q, %v; want the checked dolt", out, err)
+	}
+	if r, err := DoltOnPath(look("", exec.ErrNotFound)); r != nil || err != nil {
+		t.Errorf("no dolt on PATH gave %v, %v", r != nil, err)
+	}
+	for name, l := range map[string]func(string) (string, error){
+		"ErrDot":             look("bin/dolt", &exec.Error{Name: "dolt", Err: exec.ErrDot}),
+		"relative, no error": look("bin/dolt", nil),
+	} {
+		if r, err := DoltOnPath(l); r != nil || !errors.Is(err, ErrDoltRelative) {
+			t.Errorf("%s: a dolt found through a relative PATH entry gave %v, %v", name, r != nil, err)
+		}
 	}
 }
 

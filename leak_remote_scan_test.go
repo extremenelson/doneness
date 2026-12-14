@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -52,8 +53,14 @@ func newPushFixture(t *testing.T) pushFixture {
 func noDolt(t *testing.T) {
 	t.Helper()
 	old := pushDolt
-	pushDolt = func() leak.DoltRunner { return nil }
+	useDolt(nil)
 	t.Cleanup(func() { pushDolt = old })
+}
+
+// useDolt makes the push guard read the ledger with the fake dolt r (none
+// where nil).
+func useDolt(r leak.DoltRunner) {
+	pushDolt = func() (leak.DoltRunner, error) { return r, nil }
 }
 
 // bdPerScan is how many bd calls one scan of a pushBd ledger makes: where,
@@ -79,7 +86,11 @@ func (f pushFixture) cacheFile(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := pushCacheKey(f.root, filepath.Join(".beads", "embeddeddolt", "tt"), list, pushDolt() != nil)
+	dolt, err := pushDolt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := pushCacheKey(f.root, filepath.Join(".beads", "embeddeddolt", "tt"), list, dolt != nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -655,11 +666,9 @@ func TestScanForPushCacheDoesNotOutliveTheScope(t *testing.T) {
 	if _, err := f.scan(t, pushBd("fine", &calls)); err != nil {
 		t.Fatal(err)
 	}
-	pushDolt = func() leak.DoltRunner {
-		return func(context.Context, string, ...string) ([]byte, error) {
-			return []byte(`{"rows": [{"tag_count":1,"wisp_commits":0}]}`), nil
-		}
-	}
+	useDolt(func(context.Context, string, ...string) ([]byte, error) {
+		return []byte(`{"rows": [{"tag_count":1,"wisp_commits":0,"branch_count":1,"active_branch":"main"}]}`), nil
+	})
 	if _, err := f.scan(t, pushBd("fine", &calls)); err == nil || !strings.Contains(err.Error(), "1 tag(s)") {
 		t.Fatalf("scan once dolt is found = %v, want the tag refusal, not the cached result", err)
 	}
@@ -679,12 +688,10 @@ func TestScanForPushRefusesOtherRefs(t *testing.T) {
 	}
 
 	var doltDir string
-	pushDolt = func() leak.DoltRunner {
-		return func(_ context.Context, dir string, _ ...string) ([]byte, error) {
-			doltDir = dir
-			return []byte(`{"rows": [{"tag_count":1,"wisp_commits":0}]}`), nil
-		}
-	}
+	useDolt(func(_ context.Context, dir string, _ ...string) ([]byte, error) {
+		doltDir = dir
+		return []byte(`{"rows": [{"tag_count":1,"wisp_commits":0,"branch_count":1,"active_branch":"main"}]}`), nil
+	})
 	if _, err := f.scan(t, pushBd("fine", &calls)); err == nil || !strings.Contains(err.Error(), "1 tag(s)") {
 		t.Fatalf("scan with a tag = %v", err)
 	}
@@ -693,9 +700,45 @@ func TestScanForPushRefusesOtherRefs(t *testing.T) {
 		t.Errorf("dolt ran in %s, want the snapshot's database", doltDir)
 	}
 
-	pushDolt = func() leak.DoltRunner { return historyDolt(`{}`) }
+	useDolt(historyDolt(`{}`))
 	if out, err := f.scan(t, pushBd("fine", &calls)); err != nil {
 		t.Fatalf("scan with one branch and no tags = %v:\n%s", err, out)
+	}
+}
+
+// A push made with Dolt tags unchecked says so, in one line on stderr, on a
+// cached result as well as a fresh scan; with dolt on PATH it says nothing.
+// A dolt found only through a relative PATH entry refuses the push rather
+// than leave the tags unchecked, even where a dolt that ran left a clean
+// result for the same ledger in the cache.
+func TestScanForPushNoticesUncheckedTags(t *testing.T) {
+	f := newPushFixture(t)
+	calls := 0
+	for range 2 {
+		out, err := f.scan(t, pushBd("fine", &calls))
+		if err != nil {
+			t.Fatalf("scan without dolt = %v:\n%s", err, out)
+		}
+		if strings.Count(out, "\n") != 1 || !strings.Contains(out, "warning: no usable dolt on PATH") || !strings.Contains(out, "tags") {
+			t.Errorf("no one-line notice that tags went unchecked:\n%q", out)
+		}
+	}
+	if calls != bdPerScan {
+		t.Fatalf("the second push made %d bd calls, want it served from the cache", calls-bdPerScan)
+	}
+
+	useDolt(historyDolt(`{}`))
+	if out, err := f.scan(t, pushBd("fine", &calls)); err != nil || strings.Contains(out, "dolt on PATH") {
+		t.Errorf("scan with dolt = %v, want a pass with no notice:\n%s", err, out)
+	}
+
+	// The clean result just cached was made with dolt; a dolt found only
+	// through a relative entry does not get to reuse it.
+	pushDolt = func() (leak.DoltRunner, error) {
+		return leak.DoltOnPath(func(string) (string, error) { return "dolt", &exec.Error{Name: "dolt", Err: exec.ErrDot} })
+	}
+	if out, err := f.scan(t, pushBd("fine", &calls)); err == nil || !strings.Contains(err.Error(), "relative") {
+		t.Errorf("scan with dolt through a relative PATH entry = %v, want a refusal:\n%s", err, out)
 	}
 }
 
@@ -706,7 +749,7 @@ func historyDolt(issues string) leak.DoltRunner {
 		q := args[len(args)-1]
 		switch {
 		case strings.Contains(q, "dolt_tags"):
-			return []byte(`{"rows": [{"tag_count":0,"wisp_commits":0}]}`), nil
+			return []byte(`{"rows": [{"tag_count":0,"wisp_commits":0,"branch_count":1,"active_branch":"main"}]}`), nil
 		case strings.Contains(q, "DISTINCT table_name"):
 			return []byte(`{"rows": [{"table_name":"issues"}]}`), nil
 		case strings.Contains(q, "dolt_diff_issues"):
@@ -726,7 +769,7 @@ func historyDolt(issues string) leak.DoltRunner {
 func TestScanForPushSkipsWispHistory(t *testing.T) {
 	f := newPushFixture(t)
 	calls := 0
-	pushDolt = func() leak.DoltRunner { return historyDolt(`{}`) }
+	useDolt(historyDolt(`{}`))
 	inner := pushBd("fine", &calls)
 	bd := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
 		if len(args) > 2 {
@@ -756,15 +799,13 @@ func TestScanForPushWarnsWhenCommittedIDsUnreadable(t *testing.T) {
 	f := newPushFixture(t)
 	calls := 0
 	inner := historyDolt(`{}`)
-	failing := func() leak.DoltRunner {
-		return func(ctx context.Context, dir string, args ...string) ([]byte, error) {
-			if strings.Contains(args[len(args)-1], "dolt_history_issues") {
-				return nil, errors.New("dolt failed on planted zebrafish-42")
-			}
-			return inner(ctx, dir, args...)
+	failing := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if strings.Contains(args[len(args)-1], "dolt_history_issues") {
+			return nil, errors.New("dolt failed on planted zebrafish-42")
 		}
+		return inner(ctx, dir, args...)
 	}
-	pushDolt = failing
+	useDolt(failing)
 	inner2 := pushBd("fine", &calls)
 	wispHistory := false
 	bd := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
@@ -799,7 +840,7 @@ func TestScanForPushWarnsWhenCommittedIDsUnreadable(t *testing.T) {
 	// A budget that has run out is the budget's refusal, not a committed-IDs
 	// warning: the scan stops on it anyway.
 	f = newPushFixture(t)
-	pushDolt = failing
+	useDolt(failing)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	var stderr bytes.Buffer
@@ -823,9 +864,7 @@ func TestScanForPushWarnsWhenCommittedIDsUnreadable(t *testing.T) {
 func TestScanForPushScansDoltHistory(t *testing.T) {
 	f := newPushFixture(t)
 	calls := 0
-	pushDolt = func() leak.DoltRunner {
-		return historyDolt(`{"rows": [{"diff_type":"removed","from_id":"tt-9","from_title":"planted zebrafish-42","from_commit":"cccccccccccccccc","to_commit":"dddddddddddddddd"}]}`)
-	}
+	useDolt(historyDolt(`{"rows": [{"diff_type":"removed","from_id":"tt-9","from_title":"planted zebrafish-42","from_commit":"cccccccccccccccc","to_commit":"dddddddddddddddd"}]}`))
 	out, err := f.scan(t, pushBd("fine", &calls))
 	if !errors.Is(err, errFound) || !strings.Contains(out, "dolt issues tt-9 @cccccccccccc title:1: matches denylist line") {
 		t.Fatalf("scan with a deleted bead in Dolt history = %v:\n%s", err, out)
@@ -837,7 +876,7 @@ func TestScanForPushScansDoltHistory(t *testing.T) {
 	// An unreadable history refuses the push, and still reports what the
 	// scan found before it stopped, without the text.
 	f = newPushFixture(t)
-	pushDolt = func() leak.DoltRunner { return historyDolt(`not json`) }
+	useDolt(historyDolt(`not json`))
 	out, err = f.scan(t, pushBd("planted zebrafish-42", &calls))
 	if err == nil || errors.Is(err, errFound) || !strings.Contains(err.Error(), "Dolt history") {
 		t.Fatalf("scan with unreadable Dolt history = %v, want a refusal", err)
