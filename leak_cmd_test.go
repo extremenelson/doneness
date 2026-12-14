@@ -307,6 +307,17 @@ func TestLeakPrePushEndToEnd(t *testing.T) {
 	if out, err := push(); err == nil {
 		t.Fatalf("push of history holding a leak was allowed:\n%s", out)
 	}
+
+	// Once the leak is public anyway (pushed past the hook), a new branch on
+	// top of it is scanned only for what the remote does not hold yet.
+	gitOut(t, repo, "push", "-q", "--no-verify", "origin", "main")
+	gitOut(t, repo, "checkout", "-q", "-b", "feature")
+	write("more.md", "clean\n")
+	gitOut(t, repo, "add", "-A")
+	gitOut(t, repo, "commit", "-q", "-m", "more")
+	if out, err := exec.Command("git", "-C", repo, "push", "-q", "origin", "feature").CombinedOutput(); err != nil {
+		t.Fatalf("new branch over already-published history refused: %v\n%s", err, out)
+	}
 }
 
 // TestLeakHookChainedWriteIsBlocked: a write chained before the push would
@@ -494,5 +505,68 @@ func TestLeakPrePushWarnsOnEmptyStdin(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "warning: no refs on stdin") {
 		t.Fatalf("no warning for empty stdin:\n%s", &stderr)
+	}
+}
+
+// Without the URL git pushes to, pre-push does not list the remote by name
+// (that would read its fetch URL): a leak only the remote holds still blocks.
+func TestLeakPrePushWithoutURLScansAll(t *testing.T) {
+	isolateGit(t)
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	gitOut(t, t.TempDir(), "init", "-q", "--bare", remote)
+	repo := t.TempDir()
+	gitOut(t, repo, "init", "-q")
+	gitOut(t, repo, "remote", "add", "origin", remote)
+	if err := os.WriteFile(filepath.Join(repo, "a.md"), []byte("for ACME\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitOut(t, repo, "add", "-A")
+	gitOut(t, repo, "commit", "-q", "-m", "leak")
+	gitOut(t, repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+	gitOut(t, repo, "commit", "-q", "--allow-empty", "-m", "clean")
+	head := gitOut(t, repo, "rev-parse", "HEAD")
+	t.Chdir(repo)
+	in := fmt.Sprintf("refs/heads/x %s refs/heads/x %s\n", head, strings.Repeat("0", 40))
+	var stderr bytes.Buffer
+	err := leakMain([]string{"--denylist", leakList(t), "pre-push", "origin"}, strings.NewReader(in), &stderr, ledgerBd)
+	if got := exitOf(err); got != 1 {
+		t.Fatalf("exit %d, want 1 (full scan):\n%s", got, &stderr)
+	}
+}
+
+// A remote that cannot be listed costs only the exclusion: pre-push warns and
+// scans every commit the pushed refs reach, so a reachable leak still blocks.
+func TestLeakPrePushScansAllWhenTheRemoteCannotBeListed(t *testing.T) {
+	isolateGit(t)
+	repo := t.TempDir()
+	gitOut(t, repo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "a.md"), []byte("for ACME\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitOut(t, repo, "add", "-A")
+	gitOut(t, repo, "commit", "-q", "-m", "leak")
+	head := gitOut(t, repo, "rev-parse", "HEAD")
+	t.Chdir(repo)
+	in := fmt.Sprintf("refs/heads/x %s refs/heads/x %s\n", head, strings.Repeat("0", 40))
+	missing := filepath.Join(t.TempDir(), "absent.git")
+	var stderr bytes.Buffer
+	err := leakMain([]string{"--denylist", leakList(t), "pre-push", "origin", missing}, strings.NewReader(in), &stderr, ledgerBd)
+	if got := exitOf(err); got != 1 {
+		t.Fatalf("exit %d, want 1:\n%s", got, &stderr)
+	}
+	if !strings.Contains(stderr.String(), "could not list what the remote holds") {
+		t.Fatalf("no warning for an unlisted remote:\n%s", &stderr)
+	}
+
+	// A push of only deletions publishes no commit: the remote is not
+	// listed at all, so there is nothing to warn about.
+	stderr.Reset()
+	del := fmt.Sprintf("(delete) %s refs/heads/x %s\n", strings.Repeat("0", 40), head)
+	err = leakMain([]string{"--denylist", leakList(t), "pre-push", "origin", missing}, strings.NewReader(del), &stderr, ledgerBd)
+	if got := exitOf(err); got != 0 {
+		t.Fatalf("deletion push: exit %d, want 0:\n%s", got, &stderr)
+	}
+	if strings.Contains(stderr.String(), "could not list") {
+		t.Fatalf("deletion push listed the remote:\n%s", &stderr)
 	}
 }

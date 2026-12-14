@@ -151,9 +151,9 @@ denylist, or one with no patterns, every mode warns once and passes.
 | Mode | Scans |
 |---|---|
 | `files` | the path and text of every tracked file in the working tree (binary files' text and symlinks skipped) |
-| `commits <revs>...` | the author, committer, message, paths and added lines of the commits `git rev-list` selects, e.g. `origin/main..HEAD`; every file's bytes are read as text, without textconv |
+| `commits <revs>...` | the raw commit object (every header, `mergetag` and other extra headers included, and the whole message, past any NUL), paths and added lines of the commits `git rev-list` selects, e.g. `origin/main..HEAD`; every file's bytes are read as text, without textconv. A pattern sees each header line with its keyword (`author Name <email>`, `tree `), but not the object names or timestamps, so a short hex or numeric pattern does not match them at random. A commit with an `encoding` header is scanned again as `git log` re-encodes its people and message to UTF-8 |
 | `beads` | every record of `bd export --all` (comments and memories included), keys and values, and every past version of each current issue from `bd history`, with its committer |
-| `pre-push <remote> [<url>]` | git's pre-push hook: what the push would publish: the pushed ref names, annotated tags' text and the commits; a ref at a tree or blob is refused |
+| `pre-push <remote> [<url>]` | git's pre-push hook: what the push would publish: the pushed ref names, annotated tags' text and the commits the remote does not hold yet (read from the URL with `git ls-remote`; without a URL, or where that fails, every commit the pushed refs reach that the remote does not hold at a ref pushed, the failure with a warning); a ref at a tree or blob is refused |
 | `install [--apply \| --check] [--bin <dir>]` | sets up the publish-time ledger guard for the ledger in the current directory (see "At publish time" below) |
 | `hook` | Claude Code PreToolUse hook for Bash, an early warning and not a guarantee: blocks any `bd`, `bops` or `dolt` command it sees while bd auto-push is on, and lets a ledger publish it sees run only on its own and only after a clean `beads` scan |
 
@@ -411,13 +411,31 @@ the guard was in place is already public. What the checks do not see:
 - bops's claim lock pushes its own git refs with `--no-verify`, so the
   pre-push hook never sees them. They hold the actor, the machine's host name
   and the git author.
-- `files` reads the working tree, not what is staged; `commits` covers what is
-  committed; a tag's name and text are scanned only when `pre-push` sees it
-  pushed. Notes are not scanned. Text in an encoding other than ASCII-compatible bytes (UTF-16) or in
+- `files` reads the working tree, not what is staged, so it skips a path that
+  sparse checkout or skip-worktree leaves out of it; `commits` and `pre-push`
+  cover what is committed, those paths included. A tag's name and text are
+  scanned only when `pre-push` sees it pushed. The base64 lines of a
+  signature (the block that ends a signed tag's text or the tag a `mergetag`
+  header embeds, or a `gpgsig` header) are not scanned, to spare false
+  positives; other text there, and an armor block anywhere else, still is.
+  Notes are not scanned. Text in an encoding other than ASCII-compatible bytes (UTF-16) or in
   a compressed file (docx, pdf, gz) is not matched, and Git LFS content is
   not scanned.
-- A push of a new branch scans its whole history, since the remote's own refs
-  are not trusted.
+- `pre-push` skips the commits the remote already holds at a branch or tag,
+  as `git ls-remote` on the URL git passes reports them (a `doneness::` URL
+  at the URL it wraps), taking those as public already; local
+  remote-tracking refs and other remote refs (pull requests, review changes)
+  are not trusted. On a host where a branch or tag the pusher can list is not
+  public (per-branch read rules), a leak held only there is not scanned
+  again. The listing is a second connection before the push. It turns off
+  git's terminal prompt and runs OpenSSH with `BatchMode=yes` (a `GIT_SSH`
+  program or a non-OpenSSH command is left as is), but a credential helper,
+  askpass program or hardware key you set up can still ask, once more than
+  the push itself. It is not used where git's `insteadOf` rules would
+  send it to another server than the push, or when run with no URL. There,
+  or where it fails or takes over 30 seconds (offline, or credentials only a
+  prompt would give), a new branch's whole history is scanned, and one leak
+  already public blocks it.
 
 Each `beads` scan calls `bd history` once per issue, about 0.2 seconds each, so
 a ledger of a few hundred issues takes about a minute.

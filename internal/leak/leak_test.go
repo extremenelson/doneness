@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -301,12 +303,14 @@ func TestPrePushRevs(t *testing.T) {
 		want string
 	}{
 		{"", ""},
-		{fmt.Sprintf("refs/heads/x %s refs/heads/x %s\n", a, z), "--ignore-missing " + a + " --not"},
-		{fmt.Sprintf("refs/heads/x %s refs/heads/x %s\n", a, b), "--ignore-missing " + a + " --not " + b},
+		// No line starts with "-": git before 2.42 rejects options on
+		// rev-list's stdin, so exclusions are "^<sha>", never "--not".
+		{fmt.Sprintf("refs/heads/x %s refs/heads/x %s\n", a, z), a},
+		{fmt.Sprintf("refs/heads/x %s refs/heads/x %s\n", a, b), a + " ^" + b},
 		{fmt.Sprintf("(delete) %s refs/heads/x %s\n", z, b), ""},
 	}
 	for _, tt := range tests {
-		revs, err := PrePushRevs([]byte(tt.in))
+		revs, err := PrePushRevs([]byte(tt.in), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -314,20 +318,62 @@ func TestPrePushRevs(t *testing.T) {
 			t.Errorf("PrePushRevs(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
-	if _, err := PrePushRevs([]byte("garbage\n")); err == nil {
-		t.Error("malformed line: want an error")
+	for _, bad := range []string{
+		"garbage\n",
+		fmt.Sprintf("refs/heads/x --all refs/heads/x %s\n", z),
+		fmt.Sprintf("refs/heads/x %s refs/heads/x --branches\n", a),
+	} {
+		if _, err := PrePushRevs([]byte(bad), nil); err == nil {
+			t.Errorf("malformed line %q: want an error", bad)
+		}
+	}
+
+	// What the remote holds at a branch or tag is excluded too, so a new branch
+	// (zero remote sha) does not rescan history already published.
+	c := strings.Repeat("c", 40)
+	revs, err := PrePushRevs([]byte(fmt.Sprintf("refs/heads/x %s refs/heads/x %s\n", a, z)), []string{c, b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(revs, " "), a+" ^"+c+" ^"+b; got != want {
+		t.Errorf("with held shas: %q, want %q", got, want)
 	}
 
 	// A force push over remote work this clone never fetched names a remote
 	// sha that is not here: the push is still scanned, not refused.
 	root := newRepo(t)
 	head := gitIn(t, root, "rev-parse", "HEAD")
-	revs, err := PrePushRevs([]byte(fmt.Sprintf("refs/heads/main %s refs/heads/main %s\n", head, b)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Commits(context.Background(), root, revs, denylist(t, testList)); err != nil {
+	line := []byte(fmt.Sprintf("refs/heads/main %s refs/heads/main %s\n", head, b))
+	if _, err := PrePushScan(context.Background(), root, line, nil, denylist(t, testList)); err != nil {
 		t.Fatalf("unknown remote sha: %v", err)
+	}
+}
+
+// TestHeadersSkipObjectNamesAndTimes: a short pattern of hex letters or
+// digits must not match the object names and timestamps git writes.
+func TestHeadersSkipObjectNamesAndTimes(t *testing.T) {
+	root := newRepo(t)
+	gitIn(t, root, "commit", "-q", "--allow-empty", "-m", "second")
+	head := gitIn(t, root, "rev-parse", "HEAD")
+	d := denylist(t, "[0-9a-f]{6}\n")
+	got, err := Commits(context.Background(), root, []string{"HEAD~1..HEAD"}, d)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("commit headers: %v, %v", strs(got), err)
+	}
+	gitIn(t, root, "tag", "-a", "v1", "-m", "release")
+	tag := gitIn(t, root, "rev-parse", "v1")
+	got, err = PrePushScan(context.Background(), root, []byte(fmt.Sprintf("refs/tags/v1 %s refs/tags/v1 %s\n", tag, head)), nil, d)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("tag headers: %v, %v", strs(got), err)
+	}
+}
+
+func TestScrubHeadersMergetag(t *testing.T) {
+	sha := strings.Repeat("ab", 20)
+	in := "tree " + sha + "\nmergetag object " + sha + "\n type commit\n tagger T <t@x> 1700000000 +0000\nauthor A <a@x> 1700000000 +0000"
+	want := "tree \nmergetag object \n type commit\n tagger T <t@x>\nauthor A <a@x>"
+	if got := scrubHeaders(in); got != want {
+		t.Errorf("scrubHeaders = %q, want %q", got, want)
 	}
 }
 
@@ -650,8 +696,8 @@ func TestCommitsHardCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	equal(t, got,
-		named+" (author and committer):1: matches denylist line 3",
-		named+" (author and committer):2: matches denylist line 3",
+		named+" (commit headers):3: matches denylist line 3",
+		named+" (commit headers):4: matches denylist line 3",
 		named+" (path withheld: file 1 of the commit): matches denylist line 4",
 		tricky+" blob.dat:2: matches denylist line 3",
 		tricky+" plus.txt:2: matches denylist line 3")
@@ -1377,7 +1423,7 @@ func TestPrePushScanRefsAndTags(t *testing.T) {
 	zero := strings.Repeat("0", 40)
 	ctx := context.Background()
 
-	got, err := PrePushScan(ctx, root, []byte(fmt.Sprintf("refs/heads/acme-fix %s refs/heads/acme-fix %s\n", head, zero)), d)
+	got, err := PrePushScan(ctx, root, []byte(fmt.Sprintf("refs/heads/acme-fix %s refs/heads/acme-fix %s\n", head, zero)), nil, d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1388,7 +1434,7 @@ func TestPrePushScanRefsAndTags(t *testing.T) {
 
 	gitIn(t, root, "tag", "-a", "v1", "-m", "release for acme")
 	tag := gitIn(t, root, "rev-parse", "v1")
-	got, err = PrePushScan(ctx, root, []byte(fmt.Sprintf("refs/tags/v1 %s refs/tags/v1 %s\n", tag, zero)), d)
+	got, err = PrePushScan(ctx, root, []byte(fmt.Sprintf("refs/tags/v1 %s refs/tags/v1 %s\n", tag, zero)), nil, d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1398,13 +1444,371 @@ func TestPrePushScanRefsAndTags(t *testing.T) {
 
 	write(t, filepath.Join(root, "blob.txt"), "fine\n")
 	blob := gitIn(t, root, "hash-object", "-w", "blob.txt")
-	if _, err := PrePushScan(ctx, root, []byte(fmt.Sprintf("refs/tags/b %s refs/tags/b %s\n", blob, zero)), d); err == nil {
+	if _, err := PrePushScan(ctx, root, []byte(fmt.Sprintf("refs/tags/b %s refs/tags/b %s\n", blob, zero)), nil, d); err == nil {
 		t.Fatal("a ref at a blob was passed unread")
 	}
 
-	got, err = PrePushScan(ctx, root, []byte(fmt.Sprintf("refs/heads/main %s refs/heads/main %s\n", head, zero)), d)
+	got, err = PrePushScan(ctx, root, []byte(fmt.Sprintf("refs/heads/main %s refs/heads/main %s\n", head, zero)), nil, d)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("clean push: %v, %v", strs(got), err)
+	}
+}
+
+// TestPrePushScanSkipsWhatTheRemoteHolds: a leak the remote already holds is
+// public, so a new branch on top of it is scanned only for its own commits.
+// Without the remote's shas every ancestor is scanned again.
+func TestPrePushScanSkipsWhatTheRemoteHolds(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	ctx := context.Background()
+	zero := strings.Repeat("0", 40)
+
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	gitIn(t, root, "init", "-q", "--bare", remote)
+	write(t, filepath.Join(root, "old.md"), "for acme\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "old leak")
+	gitIn(t, root, "push", "-q", remote, "main")
+
+	gitIn(t, root, "checkout", "-q", "-b", "feature")
+	write(t, filepath.Join(root, "new.md"), "clean\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "new work")
+	head := gitIn(t, root, "rev-parse", "HEAD")
+	line := []byte(fmt.Sprintf("refs/heads/feature %s refs/heads/feature %s\n", head, zero))
+
+	got, err := PrePushScan(ctx, root, line, nil, d)
+	if err != nil || len(got) == 0 {
+		t.Fatalf("without the remote's shas the old leak must be found: %v, %v", strs(got), err)
+	}
+
+	held, err := RemoteHeads(ctx, root, remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A sha the remote holds but this clone lacks is ignored, not an error.
+	held = append(held, strings.Repeat("e", 40))
+	got, err = PrePushScan(ctx, root, line, held, d)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("with the remote's shas: %v, %v", strs(got), err)
+	}
+
+	if _, err := RemoteHeads(ctx, root, "-uhack"); err == nil {
+		t.Fatal("a remote that reads as an option must be refused")
+	}
+	// A doneness:: URL is listed at the URL it wraps.
+	if got, err := RemoteHeads(ctx, root, HelperURL(remote)); err != nil || len(got) == 0 {
+		t.Fatalf("doneness:: URL: %v, %v", got, err)
+	}
+	// Only branches and tags count: another ref may be visible only to the
+	// pusher.
+	review := filepath.Join(t.TempDir(), "review.git")
+	gitIn(t, root, "init", "-q", "--bare", review)
+	gitIn(t, root, "push", "-q", review, "main:refs/changes/01/1/1")
+	if got, err := RemoteHeads(ctx, root, review); err != nil || len(got) != 0 {
+		t.Fatalf("a review ref was counted as public: %v, %v", got, err)
+	}
+	// An insteadOf rule would send the listing to another server: refused.
+	other := filepath.Join(t.TempDir(), "mirror.git")
+	gitIn(t, root, "config", "url."+other+".insteadOf", remote)
+	if _, err := RemoteHeads(ctx, root, remote); err == nil {
+		t.Fatal("a listing rewritten to another server was trusted")
+	}
+	// A failed listing never names the URL, which can hold credentials.
+	secret := "https://user:s3cret-token@127.0.0.1:1/x.git"
+	if _, err := RemoteHeads(ctx, root, secret); err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Fatalf("failed listing: want an error without the URL, got %v", err)
+	}
+	// A listing out of time says so.
+	past, cancel := context.WithDeadline(ctx, time.Now())
+	defer cancel()
+	if _, err := RemoteHeads(past, root, review); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("deadline passed: want a timed-out error, got %v", err)
+	}
+}
+
+// TestRemoteHeadsCountsTags: history the remote holds only at an annotated
+// tag is public too, and is not scanned again.
+func TestRemoteHeadsCountsTags(t *testing.T) {
+	root := newRepo(t)
+	ctx := context.Background()
+	d := denylist(t, testList)
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	gitIn(t, root, "init", "-q", "--bare", remote)
+	write(t, filepath.Join(root, "old.md"), "for acme\n")
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-q", "-m", "old leak")
+	gitIn(t, root, "tag", "-a", "v1", "-m", "rel")
+	gitIn(t, root, "push", "-q", remote, "refs/tags/v1")
+	gitIn(t, root, "commit", "-q", "--allow-empty", "-m", "new")
+	head := gitIn(t, root, "rev-parse", "HEAD")
+	line := []byte(fmt.Sprintf("refs/heads/f %s refs/heads/f %s\n", head, strings.Repeat("0", 40)))
+	if got, err := PrePushScan(ctx, root, line, nil, d); err != nil || len(got) == 0 {
+		t.Fatalf("without the listing the old leak must be found: %v, %v", strs(got), err)
+	}
+	held, err := RemoteHeads(ctx, root, remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := PrePushScan(ctx, root, line, held, d); err != nil || len(got) != 0 {
+		t.Fatalf("history held at a tag was rescanned: %v, %v", strs(got), err)
+	}
+}
+
+// TestRemoteHeadsSSHBatchMode: the listing runs ssh with BatchMode=yes, so a
+// passphrase or keyboard-interactive prompt fails at once instead of
+// stopping the hook until the timeout. The user's own ssh command keeps its
+// options; a GIT_SSH program (maybe not OpenSSH) is left alone.
+func TestRemoteHeadsSSHBatchMode(t *testing.T) {
+	root := newRepo(t)
+	ctx := context.Background()
+	bin := t.TempDir()
+	log := filepath.Join(bin, "args")
+	script := "#!/bin/sh\necho \"$*\" >> " + log + "\nexit 1\n"
+	for _, name := range []string{"ssh", "myssh"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	// git runs a set but empty GIT_SSH_COMMAND as the command: unset them.
+	unset := func(k string) {
+		t.Setenv(k, "")
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unset("GIT_SSH")
+	unset("GIT_SSH_COMMAND")
+	url := "ssh://git@host.invalid/x.git"
+	args := func() string {
+		t.Helper()
+		_ = os.Remove(log)
+		if _, err := RemoteHeads(ctx, root, url); err == nil {
+			t.Fatal("the fake ssh fails: want an error")
+		}
+		b, err := os.ReadFile(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	if got := args(); !strings.Contains(got, "-o BatchMode=yes") {
+		t.Errorf("plain ssh: %q, want BatchMode=yes", got)
+	}
+	t.Setenv("GIT_SSH_COMMAND", "ssh -o Port=2222")
+	if got := args(); !strings.Contains(got, "Port=2222") || !strings.Contains(got, "BatchMode=yes") {
+		t.Errorf("GIT_SSH_COMMAND: %q, want its options and BatchMode=yes", got)
+	}
+	unset("GIT_SSH_COMMAND")
+	gitIn(t, root, "config", "core.sshCommand", "ssh -o Port=2223")
+	if got := args(); !strings.Contains(got, "Port=2223") || !strings.Contains(got, "BatchMode=yes") {
+		t.Errorf("core.sshCommand: %q, want its options and BatchMode=yes", got)
+	}
+	gitIn(t, root, "config", "--unset", "core.sshCommand")
+	// ssh keeps the first value of an option, and a trailing comment would
+	// swallow anything appended: BatchMode goes right after the program.
+	t.Setenv("GIT_SSH_COMMAND", "ssh -o BatchMode=no # note")
+	if got := args(); !strings.HasPrefix(got, "-o BatchMode=yes -o BatchMode=no") {
+		t.Errorf("user's BatchMode=no: %q, want BatchMode=yes first", got)
+	}
+	// Leading whitespace of any kind, a newline included, keeps one command.
+	t.Setenv("GIT_SSH_COMMAND", "\nssh -o Port=2224")
+	if got := args(); !strings.HasPrefix(got, "-o BatchMode=yes -o Port=2224") {
+		t.Errorf("newline-led GIT_SSH_COMMAND: %q, want BatchMode=yes then its options", got)
+	}
+	// A command that is not OpenSSH's ssh is left alone.
+	t.Setenv("GIT_SSH_COMMAND", filepath.Join(bin, "myssh")+" -v")
+	if got := args(); strings.Contains(got, "BatchMode") {
+		t.Errorf("non-OpenSSH GIT_SSH_COMMAND: %q, want it left alone", got)
+	}
+	unset("GIT_SSH_COMMAND")
+	t.Setenv("GIT_SSH", filepath.Join(bin, "myssh"))
+	if got := args(); strings.Contains(got, "BatchMode") {
+		t.Errorf("GIT_SSH program: %q, want it left alone", got)
+	}
+	unset("GIT_SSH")
+
+	// A configuration git cannot read may hold the user's sshCommand: the
+	// environment is left alone rather than replaced with plain ssh.
+	broken := filepath.Join(t.TempDir(), "gitconfig")
+	write(t, broken, "[core\n")
+	t.Setenv("GIT_CONFIG_GLOBAL", broken)
+	if got := batchSSH(ctx, root); got != "" {
+		t.Errorf("unreadable config: batchSSH = %q, want \"\"", got)
+	}
+}
+
+// TestCommitsReencodes: a commit in another encoding is also scanned as git
+// log re-encodes it, so a UTF-8 pattern still matches.
+func TestCommitsReencodes(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, "müller\n")
+	// A clone that writes Latin-1 commits sets this, and git log would then
+	// print Latin-1 too unless told otherwise.
+	gitIn(t, root, "config", "i18n.commitEncoding", "ISO-8859-1")
+	tree := gitIn(t, root, "rev-parse", "HEAD^{tree}")
+	parent := gitIn(t, root, "rev-parse", "HEAD")
+	who := "J M\xfcller <j@example.invalid> 1700000000 +0000" // ISO-8859-1
+	raw := "tree " + tree + "\nparent " + parent + "\nauthor " + who + "\ncommitter " + who + "\nencoding ISO-8859-1\n\nfix\n"
+	sha := hashObject(t, root, "commit", raw)
+	got, err := Commits(context.Background(), root, []string{parent + ".." + sha}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got,
+		sha[:12]+" (people and message, re-encoded):1: matches denylist line 1",
+		sha[:12]+" (people and message, re-encoded):2: matches denylist line 1")
+}
+
+// hashObject writes raw as a loose object of type typ, unchecked, so a test
+// can build headers and bytes git's porcelain will not write.
+func hashObject(t *testing.T, root, typ, raw string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "obj")
+	write(t, p, raw)
+	return gitIn(t, root, "hash-object", "-t", typ, "-w", "--literally", p)
+}
+
+// TestCommitsScansTheRawObject: extra headers (mergetag and others) and text
+// after a NUL in the message are published, so they are scanned. A base64
+// line inside a signature block is not, to spare false positives.
+func TestCommitsScansTheRawObject(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	tree := gitIn(t, root, "rev-parse", "HEAD^{tree}")
+	parent := gitIn(t, root, "rev-parse", "HEAD")
+	who := "leak test <test@example.invalid> 1700000000 +0000"
+	raw := "tree " + tree + "\nparent " + parent + "\nauthor " + who + "\ncommitter " + who + "\n" +
+		"mergetag object " + parent + "\n type commit\n tag v1\n tagger " + who + "\n \n merged for acme\n" +
+		"gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEEacme0123+/abc==\n =acme\n -----END PGP SIGNATURE-----\n" +
+		"\nsubject\n\x00hidden proj-5\n"
+	sha := hashObject(t, root, "commit", raw)
+	got, err := Commits(context.Background(), root, []string{parent + ".." + sha}, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, got,
+		sha[:12]+" (commit headers):10: matches denylist line 3",
+		sha[:12]+" (commit message):2: matches denylist line 4")
+}
+
+func TestStripSignatures(t *testing.T) {
+	for _, tt := range []struct{ in, want string }{
+		{"a\n-----BEGIN PGP SIGNATURE-----\n\nQUNNRQ==\n=acme\n-----END PGP SIGNATURE-----\nb",
+			"a\n-----BEGIN PGP SIGNATURE-----\n\n\n\n-----END PGP SIGNATURE-----\nb"},
+		// Continuation lines of a header, and the SSH and x509 forms.
+		{"gpgsig -----BEGIN SSH SIGNATURE-----\n acme\n -----END SSH SIGNATURE-----",
+			"gpgsig -----BEGIN SSH SIGNATURE-----\n\n -----END SSH SIGNATURE-----"},
+		{"-----BEGIN SIGNED MESSAGE-----\nacme\n-----END SIGNED MESSAGE-----",
+			"-----BEGIN SIGNED MESSAGE-----\n\n-----END SIGNED MESSAGE-----"},
+		{"gpgsig-sha256 -----BEGIN PGP SIGNATURE-----\n acme\n -----END PGP SIGNATURE-----",
+			"gpgsig-sha256 -----BEGIN PGP SIGNATURE-----\n\n -----END PGP SIGNATURE-----"},
+		// A mergetag's own signature, as continuation lines.
+		{"mergetag object x\n tag v1\n -----BEGIN PGP SIGNATURE-----\n acme\n -----END PGP SIGNATURE-----",
+			"mergetag object x\n tag v1\n -----BEGIN PGP SIGNATURE-----\n\n -----END PGP SIGNATURE-----"},
+		// An armor block inside the embedded tag's message, not at its end.
+		{"mergetag object x\n -----BEGIN PGP SIGNATURE-----\n acme\n -----END PGP SIGNATURE-----\n more text",
+			"mergetag object x\n -----BEGIN PGP SIGNATURE-----\n acme\n -----END PGP SIGNATURE-----\n more text"},
+		// Text that is not base64 inside a block is kept and scanned.
+		{"-----BEGIN PGP SIGNATURE-----\nfor acme corp\n-----END PGP SIGNATURE-----",
+			"-----BEGIN PGP SIGNATURE-----\nfor acme corp\n-----END PGP SIGNATURE-----"},
+		// A block with no end is not a signature: nothing is dropped.
+		{"-----BEGIN PGP SIGNATURE-----\nacme\n", "-----BEGIN PGP SIGNATURE-----\nacme\n"},
+	} {
+		if got := stripSignatures(tt.in); got != tt.want {
+			t.Errorf("stripSignatures(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+// TestTagsSkipSignatures: a signed tag's base64 signature is not scanned,
+// its message is.
+func TestTagsSkipSignatures(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	head := gitIn(t, root, "rev-parse", "HEAD")
+	zero := strings.Repeat("0", 40)
+	raw := "object " + head + "\ntype commit\ntag v1\ntagger leak test <t@example.invalid> 1700000000 +0000\n\n" +
+		"release\n-----BEGIN PGP SIGNATURE-----\n\niQEzACME+/xyz==\n=acme\n-----END PGP SIGNATURE-----\n"
+	tag := hashObject(t, root, "tag", raw)
+	got, err := PrePushScan(context.Background(), root, []byte(fmt.Sprintf("refs/tags/v1 %s refs/tags/v1 %s\n", tag, zero)), nil, d)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("signed tag: %v, %v", strs(got), err)
+	}
+
+	// An armor block typed into the message, not at its end, is scanned.
+	raw = "object " + head + "\ntype commit\ntag v2\ntagger leak test <t@example.invalid> 1700000000 +0000\n\n" +
+		"-----BEGIN PGP SIGNATURE-----\nacme\n-----END PGP SIGNATURE-----\nmore text\n"
+	tag = hashObject(t, root, "tag", raw)
+	got, err = PrePushScan(context.Background(), root, []byte(fmt.Sprintf("refs/tags/v2 %s refs/tags/v2 %s\n", tag, zero)), nil, d)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("armor in a tag message: want one finding: %v, %v", strs(got), err)
+	}
+}
+
+// TestCommitMessageArmorIsScanned: git never puts a commit's signature in
+// its message, so an armor block there is scanned in full.
+func TestCommitMessageArmorIsScanned(t *testing.T) {
+	root := newRepo(t)
+	base := gitIn(t, root, "rev-parse", "HEAD")
+	gitIn(t, root, "commit", "-q", "--allow-empty", "-m", "x\n\n-----BEGIN PGP SIGNATURE-----\nacme\n-----END PGP SIGNATURE-----")
+	got, err := Commits(context.Background(), root, []string{base + "..HEAD"}, denylist(t, testList))
+	if err != nil || len(got) != 1 {
+		t.Fatalf("want one finding: %v, %v", strs(got), err)
+	}
+}
+
+func TestStripTrailingSignature(t *testing.T) {
+	for _, tt := range []struct{ in, want string }{
+		{"msg\n-----BEGIN PGP SIGNATURE-----\nQUJD\n-----END PGP SIGNATURE-----\n",
+			"msg\n-----BEGIN PGP SIGNATURE-----\n\n-----END PGP SIGNATURE-----\n"},
+		// Only the last block, when it ends the text.
+		{"-----BEGIN PGP SIGNATURE-----\nacme\n-----END PGP SIGNATURE-----\nmore",
+			"-----BEGIN PGP SIGNATURE-----\nacme\n-----END PGP SIGNATURE-----\nmore"},
+		{"-----BEGIN PGP SIGNATURE-----\nacme\n-----END PGP SIGNATURE-----\n-----END PGP SIGNATURE-----",
+			"-----BEGIN PGP SIGNATURE-----\nacme\n-----END PGP SIGNATURE-----\n-----END PGP SIGNATURE-----"},
+		{"no signature\n", "no signature\n"},
+	} {
+		if got := stripTrailingSignature(tt.in); got != tt.want {
+			t.Errorf("stripTrailingSignature(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+// TestFilesSkipsAFileDeletedWhileRead: a file gone between Lstat and
+// ReadFile is deleted from the work tree, not a setup error.
+func TestFilesSkipsAFileDeletedWhileRead(t *testing.T) {
+	root := newRepo(t)
+	old := readFile
+	t.Cleanup(func() { readFile = old })
+	for _, gone := range []error{fs.ErrNotExist, syscall.ENOTDIR, errNotRegular} {
+		readFile = func(string) ([]byte, error) { return nil, gone }
+		if _, err := Files(context.Background(), root, denylist(t, testList)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A path swapped for a symlink or a FIFO after the Lstat is skipped, not
+	// followed or blocked on.
+	readFile = old
+	dir := t.TempDir()
+	link, fifo := filepath.Join(dir, "link"), filepath.Join(dir, "fifo")
+	if err := os.Symlink(filepath.Join(root, "README.md"), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{link, fifo} {
+		if _, err := readRegular(p); !errors.Is(err, errNotRegular) {
+			t.Fatalf("readRegular(%s): want errNotRegular, got %v", filepath.Base(p), err)
+		}
+	}
+	// Any other read error still fails the scan.
+	readFile = func(string) ([]byte, error) { return nil, fs.ErrPermission }
+	if _, err := Files(context.Background(), root, denylist(t, testList)); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("unreadable file: want a permission error, got %v", err)
 	}
 }
 

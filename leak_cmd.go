@@ -36,7 +36,8 @@ modes:
   pre-push <remote> [<url>]
                       git's pre-push hook: reads the refs on stdin and scans
                       the ref names, annotated tags and commits the push
-                      would publish; refuses a ref at a tree or a blob
+                      would publish, less what git ls-remote says the remote
+                      holds; refuses a ref at a tree or a blob
   install [--apply | --check] [--bin <dir>]
                       guard the ledger's git remotes at publish time: route
                       every push to them through git-remote-doneness, which
@@ -167,7 +168,7 @@ func leakMain(args []string, stdin io.Reader, stderr io.Writer, bd leak.BdRunner
 		case "commits":
 			findings, err = leak.Commits(ctx, root, rest, d)
 		case "pre-push":
-			findings, err = prePush(ctx, root, stdin, stderr, d)
+			findings, err = prePush(ctx, root, rest, stdin, stderr, d)
 		}
 		if err != nil {
 			return usageErr(d.SafeErr(err).Error())
@@ -238,8 +239,13 @@ func loadDenylist(path string, stderr io.Writer) (*leak.Denylist, error) {
 // prePush scans what a push would publish (ref names, annotated tags and
 // commits), from the ref lines git passes the pre-push hook on stdin. Stdin
 // is empty on a push with nothing to send, and also when another program in a
-// chained hook read it first: warn, since nothing was scanned.
-func prePush(ctx context.Context, root string, stdin io.Reader, stderr io.Writer, d *leak.Denylist) ([]leak.Finding, error) {
+// chained hook read it first: warn, since nothing was scanned. args are the
+// hook's <remote> [<url>]: commits the remote already holds at a branch or
+// tag, read from the URL with git ls-remote, are public already and are not
+// scanned again. Without a URL, or where that listing fails (with a
+// warning), every commit the pushed refs reach is scanned less what the
+// remote holds at the refs pushed. A push of no commit is not listed.
+func prePush(ctx context.Context, root string, args []string, stdin io.Reader, stderr io.Writer, d *leak.Denylist) ([]leak.Finding, error) {
 	in, err := io.ReadAll(stdin)
 	if err != nil {
 		return nil, err
@@ -247,8 +253,21 @@ func prePush(ctx context.Context, root string, stdin io.Reader, stderr io.Writer
 	if len(bytes.TrimSpace(in)) == 0 {
 		_, _ = fmt.Fprintln(stderr, "doneness leak: warning: no refs on stdin, so nothing was scanned; "+
 			"if this push sends anything, another program in the hook read stdin first (see the README)")
+		return leak.PrePushScan(ctx, root, in, nil, d)
 	}
-	return leak.PrePushScan(ctx, root, in, d)
+	// Without the URL git pushes to, a remote's name would be listed at its
+	// fetch URL, which can be another server: scan everything.
+	// A push of only deletions sends no commit: no second connection for it.
+	// A malformed line is PrePushScan's to report.
+	var held []string
+	if revs, rerr := leak.PrePushRevs(in, nil); len(args) == 2 && rerr == nil && revs != nil {
+		if held, err = leak.RemoteHeads(ctx, root, args[1]); err != nil {
+			_, _ = fmt.Fprintf(stderr, "doneness leak: warning: could not list what the remote holds (%v); "+
+				"scanning every commit the push sends that the remote's pushed refs do not hold\n", d.SafeErr(err))
+			held = nil
+		}
+	}
+	return leak.PrePushScan(ctx, root, in, held, d)
 }
 
 // hookBudget is how long the hook may take before it blocks unfinished.
