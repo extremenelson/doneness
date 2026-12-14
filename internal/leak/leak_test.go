@@ -1041,6 +1041,102 @@ func TestMentionsBd(t *testing.T) {
 	}
 }
 
+// TestNameLookups: a builtin that only looks a name up (command -v or -V,
+// type, which, hash) runs none of its arguments, so a command line made only
+// of lookups has no ledger call. command without -v or -V runs its argument,
+// and still counts, as does any line that also does something else.
+func TestNameLookups(t *testing.T) {
+	lookups := []string{
+		"command -v dolt bd bops golangci-lint",
+		"command -V bd",
+		"command -pv bops",
+		"command -p -v bd",
+		"which bd",
+		"which -a bd bops",
+		"type bops",
+		"type -a dolt",
+		"hash bd",
+		"sudo command -v bd",
+		"env which bops",
+		"which bd; type bops && command -v dolt",
+	}
+	for _, c := range lookups {
+		if MentionsBd(c) {
+			t.Errorf("MentionsBd(%q) = true, want false", c)
+		}
+		if PublishesLedger(c) {
+			t.Errorf("PublishesLedger(%q) = true, want false", c)
+		}
+	}
+	publishes := []string{
+		"command bd dolt push",
+		"command -p bd dolt push",
+		"command bops claim dn-1",
+		"command -p bops claim dn-1",
+		"command -- -v bd dolt push", // -- ends the flags: -v is the command name
+		"which bd; bd dolt push",
+		"command -v bd && bops claim dn-1",
+		`which "$(bd dolt push)"`,
+		"which $(bops claim dn-1)",
+		// A wrapper option's value is not a command name, so a lookup word
+		// there exempts nothing.
+		"env -u which bops claim dn-1",
+		"exec -a type bops claim dn-1",
+		"sudo -u which bops claim dn-1",
+		"timeout -s hash 5 bops claim dn-1",
+		"echo x | xargs -I hash bops claim dn-1",
+		"env -u command -v bops claim dn-1",
+		// Only the bare builtin names are lookups: a path may be any binary.
+		"/tmp/x/which bops claim dn-1",
+		"./type bops claim dn-1",
+		// command takes only -p, -v and -V.
+		"command -xv bops claim dn-1",
+		// A word after command that is no flag is the command it runs, even
+		// one that reads as a number: its -v is that command's own flag.
+		`command sh -v -c '"$0" "$@"' bops claim dn-1`,
+		`command sh -v -c 'exec "$@"' x bops land dn-1`,
+		// A line that can rebind a lookup name gets no exemption: hash -p
+		// and zsh's hash name=path bind a name to a binary, a function or
+		// alias shadows the builtin, and PATH= picks another which.
+		"hash -p /tmp/x/bops w; w claim dn-1",
+		"hash -p /tmp/x/bops w",
+		`which() { "$@"; }; which bops claim dn-1`,
+		`type() { "$@"; }; type bops claim dn-1`,
+		`command() { shift; "$@"; }; command -v bops claim dn-1`,
+		"alias which=command\nwhich bops claim dn-1",
+		"PATH=/tmp/x which bops claim dn-1",
+		"export PATH=/tmp/x; which bops claim dn-1",
+	}
+	for _, c := range publishes {
+		if !PublishesLedger(c) {
+			t.Errorf("PublishesLedger(%q) = false, want true", c)
+		}
+	}
+	// Still guarded, as before the exemption: zsh's hash NAME=PATH binds, not
+	// looks up, so the bops in its argument counts.
+	for _, c := range []string{"command bd ready", "command -p bd ready", "cd x && command -v bd bops", "hash w=/tmp/x/bops; w claim dn-1", "command 5 -v bd create x"} {
+		if !MentionsBd(c) {
+			t.Errorf("MentionsBd(%q) = false, want true", c)
+		}
+	}
+	// A hash argument the shell builds when it runs (a variable, a brace or
+	// glob word, a quoted word) may turn out to be -p or NAME=PATH, so that
+	// hash may bind and is no lookup.
+	for _, c := range []string{
+		"hash ${P:--p} /tmp/x/bops which; which claim dn-1",
+		"hash {-p,/tmp/x/bops,which}; which claim dn-1",
+		`hash "-p" /tmp/x/bops which; which claim dn-1`,
+		"hash ?p /tmp/x/bops which; which claim dn-1",
+	} {
+		if inv := invocations(c)[0]; inv.lookup {
+			t.Errorf("invocations(%q)[0].lookup = true, want false", c)
+		}
+	}
+	if !PublishesLedger("hash ${P:--p} /tmp/x/bops which; which claim dn-1") {
+		t.Error("PublishesLedger(hash ${P:--p} ...) = false, want true")
+	}
+}
+
 func TestLedgerDirs(t *testing.T) {
 	ok := map[string][]string{
 		"bd ready":                                 {"/cwd"},
