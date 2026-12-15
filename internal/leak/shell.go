@@ -269,11 +269,13 @@ func binds(inv invocation) bool {
 	return false
 }
 
+// numberRE is a number or duration a wrapper takes (timeout 60, nice 5,
+// timeout 1.5, timeout .5, timeout 10s). It needs a digit, so a command name
+// made of the same letters, such as sh, is never read as one.
+var numberRE = regexp.MustCompile(`^([0-9]+(\.[0-9]*)?|\.[0-9]+)[smhd]?$`)
+
 func isNumberish(s string) bool {
-	if s == "" {
-		return false
-	}
-	return strings.Trim(s, "0123456789.smhd") == ""
+	return numberRE.MatchString(s)
 }
 
 // isLedgerTool reports whether a command name is bd, bops or dolt.
