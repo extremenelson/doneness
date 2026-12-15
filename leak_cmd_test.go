@@ -15,10 +15,12 @@ import (
 	"time"
 )
 
-// TestMain clears CDPATH, which a developer's shell may export: with it
-// set, the hook refuses the bare `cd <dir>` some tests send it.
+// TestMain clears CDPATH and BASHOPTS, which a developer's shell may
+// export: with either set, the hook may refuse the bare `cd <dir>` some
+// tests send it.
 func TestMain(m *testing.M) {
 	_ = os.Unsetenv("CDPATH")
+	_ = os.Unsetenv("BASHOPTS")
 	os.Exit(m.Run())
 }
 
@@ -536,9 +538,19 @@ func TestLeakHookFollowsTheLedgerABdCommandWrites(t *testing.T) {
 func TestLeakHookCDPATHRemedy(t *testing.T) {
 	t.Setenv("CDPATH", "/elsewhere")
 	for cmd, remedy := range map[string]string{
-		"cd acme && bd create y":   "`cd <dir>` while CDPATH is set or the command mentions CDPATH or cdable_vars (write `cd ./<dir>`)",
-		"cd acme && bd dolt push":  "While CDPATH is set, write the cd as `cd ./<dir>` or with an absolute path.",
-		"cd ./acme && bd create y": "",
+		"cd acme && bd create y": "`cd <dir>` while CDPATH is set, BASHOPTS holds cdable_vars, or the command " +
+			"mentions CDPATH, cdable_vars, BASHOPTS, SHELLOPTS, BASH_ENV or ZDOTDIR, assigns zsh's options " +
+			"or functions array or runs set, setopt, unsetopt, shopt, emulate or a command whose name the " +
+			"shell expands, in a trap or alias body too, whatever the option (write `cd ./<dir>`)",
+		"sudo -i bd create y":                   "sudo -i or --login or another wrapper that changes directory",
+		"bash -i -c 'cd ./acme && bd create y'": "a shell started with any option flag",
+		"csh -c 'bd create y'":                  "csh, tcsh or fish",
+		"cd -e ./acme && bd create y":           "`cd -word` other than -L, -P, -q or -s (`cd -e`)",
+		"cd acme && bd dolt push": "While CDPATH is set or BASHOPTS holds cdable_vars, write the cd as " +
+			"`cd ./<dir>` or with an absolute path.",
+		"cd ./acme ./b && bd create y":  "a `cd` with two directories (zsh's `cd old new`)",
+		"cd acme && bd create 'cdable'": "If the command only mentions one of these in text, put that text in a file",
+		"cd ./acme && bd create y":      "",
 	} {
 		p := fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":%q}}`, t.TempDir(), cmd)
 		var stderr bytes.Buffer

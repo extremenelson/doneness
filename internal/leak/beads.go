@@ -27,10 +27,10 @@ func RunBd(ctx context.Context, dir string, args ...string) ([]byte, error) {
 // memories and the rest), and every past version of each issue from
 // `bd history`, because an edit that removes a leak leaves it in history.
 //
-// Every string and number value and every key is scanned, whatever its field, so a
-// field bd adds later is covered, and so is each version's committer. A
-// leak on the same field and line of several versions is reported once, at
-// the newest version that holds it.
+// Every string and number value and every key is scanned, whatever its
+// field, so a field bd adds later is covered, and so is each version's
+// committer. A leak on the same field and line of several versions is
+// reported once, at the newest version that holds it.
 //
 // A scan that may have seen less than the ledger holds is an error, not a
 // clean result: an export with fewer issues than `bd count` reports, an
@@ -436,6 +436,9 @@ func unmarshalNumbers(data []byte, v any) error {
 		return err
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
 		return errors.New("invalid character after top-level value")
 	}
 	return nil

@@ -11,6 +11,7 @@ type word struct {
 	text   string
 	quoted bool // some part of it was quoted
 	dyn    bool // the shell would expand part of it: a variable, a substitution or an escape in $'...'
+	assign bool // an assignment, NAME=value, its name unquoted (A=''b is one, 'A=b' is not)
 }
 
 // dynWord stands for a command substitution that splits a simple command:
@@ -29,13 +30,22 @@ func simpleCommands(s string) [][]word {
 	var cmds [][]word
 	var cur []word
 	var b strings.Builder
-	started, quoted, dyn := false, false, false
+	started, quoted, dyn, assign := false, false, false, false
+	// quote marks the word quoted; where its unquoted start is NAME=, it
+	// is still an assignment.
+	quote := func() {
+		if !quoted {
+			assign = assignRE.MatchString(b.String())
+		}
+		started, quoted = true, true
+	}
+	isAssign := func() bool { return assign || !quoted && assignRE.MatchString(b.String()) }
 	endWord := func() {
 		if started {
-			cur = append(cur, word{text: b.String(), quoted: quoted, dyn: dyn})
+			cur = append(cur, word{text: b.String(), quoted: quoted, dyn: dyn, assign: isAssign()})
 		}
 		b.Reset()
-		started, quoted, dyn = false, false, false
+		started, quoted, dyn, assign = false, false, false, false
 	}
 	endCmd := func() {
 		endWord()
@@ -49,14 +59,14 @@ func simpleCommands(s string) [][]word {
 		c := rs[i]
 		switch {
 		case c == '\'':
-			started, quoted = true, true
+			quote()
 			for i++; i < len(rs) && rs[i] != '\''; i++ {
 				b.WriteRune(rs[i])
 			}
 		case c == '$' && i+1 < len(rs) && rs[i+1] == '\'':
 			// ANSI-C quoting: $'sync' is sync. An escape in it is read as
 			// unknown rather than decoded.
-			started, quoted = true, true
+			quote()
 			for i += 2; i < len(rs) && rs[i] != '\''; i++ {
 				if rs[i] == '\\' {
 					dyn = true
@@ -68,10 +78,13 @@ func simpleCommands(s string) [][]word {
 				b.WriteRune(rs[i])
 			}
 		case c == '"':
-			started, quoted = true, true
+			quote()
 			for i++; i < len(rs) && rs[i] != '"'; i++ {
 				if rs[i] == '\\' && i+1 < len(rs) && strings.ContainsRune("$`\"\\\n", rs[i+1]) {
 					i++
+					if rs[i] == '\n' {
+						continue // a line continuation: the shell drops both
+					}
 				} else if rs[i] == '$' || rs[i] == '`' {
 					dyn = true
 				}
@@ -98,7 +111,7 @@ func simpleCommands(s string) [][]word {
 		case c == '`' || (c == '$' && i+1 < len(rs) && rs[i+1] == '('):
 			// VAR=$(...) runs only what is inside; anywhere else the output
 			// becomes words the guard cannot read.
-			assigning := started && !quoted && assignRE.MatchString(b.String())
+			assigning := started && isAssign()
 			endWord()
 			if !assigning {
 				cur = append(cur, dynWord)
@@ -131,6 +144,70 @@ type invocation struct {
 	// lookup marks a name lookup (command -v or -V, type, which, hash),
 	// which runs none of its arguments.
 	lookup bool
+	// shell is the index in words of the shell this command starts: the
+	// command name, or, after a wrapper's flag whose value this reader
+	// took for the name (env -u X bash, sudo -u me zsh), the first shell
+	// word after it and before any bd, bops or dolt word; -1 for none.
+	shell int
+	// deferred marks a command read from a trap action or an alias value,
+	// which runs later, not where it stands on the line.
+	deferred bool
+}
+
+// deferredAll marks invs as read from code that runs later (see
+// invocation.deferred).
+func deferredAll(invs []invocation) []invocation {
+	for k := range invs {
+		invs[k].deferred = true
+	}
+	return invs
+}
+
+// cFlagScript returns the index in args of the word after the first flag
+// cluster holding c, read as a script whatever flags come before it. It
+// backs shellScript up where a shell's flags differ from what that models
+// (bash --rcfile F, zsh's valueless -O): reading a word too many fails
+// closed. It returns -1 when there is none.
+func cFlagScript(args []word) int {
+	for j, a := range args {
+		if strings.HasPrefix(a.text, "-") && !strings.HasPrefix(a.text, "--") &&
+			strings.Contains(a.text, "c") && j+1 < len(args) {
+			return j + 1
+		}
+	}
+	return -1
+}
+
+// shellScript returns the index in args (the words after a shell's name)
+// of the script it runs with -c, found as the shell finds it: the first
+// word after the -c cluster that is not --, a flag or the value of -o or
+// -O. It returns -1 when there is no -c.
+func shellScript(args []word) int {
+	c := false
+	for j := 0; j < len(args); j++ {
+		t := args[j].text
+		switch {
+		case t == "--":
+			if !c {
+				return -1
+			}
+		case len(t) > 1 && (t[0] == '-' || t[0] == '+') && !strings.HasPrefix(t, "--"):
+			if t[0] == '-' && strings.Contains(t, "c") {
+				c = true
+			}
+			if last := t[len(t)-1]; last == 'o' || last == 'O' {
+				j++ // the option name -o takes
+			}
+		case strings.HasPrefix(t, "--"):
+			// a long option (--login), which takes no value
+		default:
+			if c {
+				return j
+			}
+			return -1
+		}
+	}
+	return -1
 }
 
 // nameLookups are the commands that only look names up and never run them.
@@ -150,15 +227,19 @@ var assignRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 // wrappers run the command that follows them. Their flags are skipped, and
 // so is a leading number (timeout 60, nice 5), except after command, which
 // takes no number. command -v or -V is a name lookup that runs nothing (see
-// invocation.lookup).
+// invocation.lookup). noglob, nocorrect and - are zsh's precommand
+// modifiers.
 var wrappers = map[string]bool{
 	"env": true, "time": true, "nohup": true, "exec": true, "command": true, "builtin": true,
 	"sudo": true, "xargs": true, "timeout": true, "nice": true, "caffeinate": true,
 	"then": true, "do": true, "else": true, "elif": true, "if": true, "while": true, "until": true,
-	"!": true, "{": true, "}": true,
+	"!": true, "{": true, "}": true, "noglob": true, "nocorrect": true, "-": true,
 }
 
-var shells = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true}
+var shells = map[string]bool{
+	"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "ash": true, "mksh": true,
+	"yash": true, "posh": true, "csh": true, "tcsh": true, "fish": true,
+}
 
 // invocations reads every command a shell command line would run: each
 // simple command, the script of `sh -c` and `eval`, and command
@@ -186,10 +267,12 @@ func invocationsDepth(s string, depth int) []invocation {
 		// An assignment before the name (PATH=dir which) may change what
 		// the name runs, so it counts the same way.
 		optioned := false
+		wrapped := false // a wrapper took a flag, whose value may be read as the name
+		inv.shell = -1
 		i := 0
 		for ; i < len(ws); i++ {
 			w := ws[i]
-			if !w.quoted && assignRE.MatchString(w.text) {
+			if w.assign {
 				optioned = true
 				continue // an assignment before the command name
 			}
@@ -203,6 +286,7 @@ func invocationsDepth(s string, depth int) []invocation {
 					f := ws[i]
 					if w.text != "command" {
 						optioned = true
+						wrapped = wrapped || strings.HasPrefix(f.text, "-")
 						continue
 					}
 					if f.text == "--" {
@@ -228,6 +312,20 @@ func invocationsDepth(s string, depth int) []invocation {
 		if !optioned && !ws[i].quoted && !ws[i].dyn && nameLookups[ws[i].text] && !binds(inv) {
 			inv.lookup = true
 		}
+		if shells[inv.name] {
+			inv.shell = i
+		} else if wrapped && !isLedgerTool(inv.name) {
+			for k := i + 1; k < len(ws); k++ {
+				b := strings.ToLower(path.Base(ws[k].text))
+				if isLedgerTool(b) {
+					break // a shell name past bd is bd's argument (bd create fish)
+				}
+				if shells[b] {
+					inv.shell = k
+					break
+				}
+			}
+		}
 		out = append(out, inv)
 		switch {
 		case inv.name == "eval":
@@ -236,13 +334,29 @@ func invocationsDepth(s string, depth int) []invocation {
 				parts = append(parts, a.text)
 			}
 			out = append(out, invocationsDepth(strings.Join(parts, " "), depth+1)...)
-		case shells[inv.name]:
-			for j, a := range inv.args {
-				if strings.HasPrefix(a.text, "-") && !strings.HasPrefix(a.text, "--") &&
-					strings.Contains(a.text, "c") && j+1 < len(inv.args) {
-					out = append(out, invocationsDepth(inv.args[j+1].text, depth+1)...)
+		case inv.name == "trap":
+			// trap's action runs later in this shell.
+			for _, a := range inv.args {
+				if !strings.HasPrefix(a.text, "-") {
+					out = append(out, deferredAll(invocationsDepth(a.text, depth+1))...)
 					break
 				}
+			}
+		case inv.name == "alias":
+			// An alias's value runs wherever its name is used later.
+			for _, a := range inv.args {
+				if _, v, ok := strings.Cut(a.text, "="); ok {
+					out = append(out, deferredAll(invocationsDepth(v, depth+1))...)
+				}
+			}
+		case inv.shell >= 0:
+			sargs := ws[inv.shell+1:]
+			s, c := shellScript(sargs), cFlagScript(sargs)
+			if s >= 0 {
+				out = append(out, invocationsDepth(sargs[s].text, depth+1)...)
+			}
+			if c >= 0 && c != s {
+				out = append(out, invocationsDepth(sargs[c].text, depth+1)...)
 			}
 		}
 	}

@@ -275,11 +275,12 @@ func prePush(ctx context.Context, root string, args []string, stdin io.Reader, s
 const hookBudget = 540 * time.Second
 
 // guard is the hook's decision for a shell command (Bash or Monitor tool)
-// that may run bd, bops or dolt, run from dir. A lone bd config command always passes, so auto-push
-// can be turned off. Otherwise, while auto-push is on in the ledger the
-// command touches, it is blocked: any write could publish unscanned. A
-// command that publishes the ledger must have the one shape the guard
-// accepts, and passes only if the ledger it pushes scans clean.
+// that may run bd, bops or dolt, run from dir. A lone bd config command
+// always passes, so auto-push can be turned off. Otherwise, while auto-push
+// is on in the ledger the command touches, it is blocked: any write could
+// publish unscanned. A command that publishes the ledger must have the one
+// shape the guard accepts, and passes only if the ledger it pushes scans
+// clean.
 func guard(ctx context.Context, command, dir string, d *leak.Denylist, bd leak.BdRunner, stderr io.Writer) error {
 	if leak.IsConfig(command) {
 		return nil
@@ -293,9 +294,9 @@ func guard(ctx context.Context, command, dir string, d *leak.Denylist, bd leak.B
 				"`bd sync` or a bops write such as `bops claim <id>` (plain words, --flags or quoted text without $ "+
 				"or backticks), optionally after `cd <dir> &&` or with `-C <dir>` before the subcommand, so the scan "+
 				"sees exactly what it pushes. A word the guard cannot read where bd takes its subcommand ($VAR, "+
-				"$(...)) counts as a publish too. While CDPATH is set, write the cd as `cd ./<dir>` or with an "+
-				"absolute path. If the command only mentions one in text, such as a commit message, put that "+
-				"text in a file", nil)
+				"$(...)) counts as a publish too. While CDPATH is set or BASHOPTS holds cdable_vars, write the cd "+
+				"as `cd ./<dir>` or with an absolute path. If the command only mentions one in text, such as a "+
+				"commit message, put that text in a file", nil)
 		}
 		// bops writes the command's own text (a note, a reason) before it
 		// pushes, where the ledger scan cannot see it yet.
@@ -307,10 +308,18 @@ func guard(ctx context.Context, command, dir string, d *leak.Denylist, bd leak.B
 		var ok bool
 		if dirs, ok = leak.LedgerDirs(command, dir); !ok {
 			return blockHook(stderr, "this command names its ledger in a form the guard cannot follow (--db, --global, "+
-				"--database, --data-dir, a BEADS_ variable, pushd or popd, `cd -`, `cd <dir>` while CDPATH is set "+
-				"or the command mentions CDPATH or cdable_vars (write `cd ./<dir>`), ~user, env -C or another wrapper "+
-				"that changes directory, or a path holding $, a backtick or a glob); run it from the ledger's "+
-				"directory, or after a plain `cd <dir> &&`", nil)
+				"--database, --data-dir, a BEADS_ variable, pushd or popd, `cd -`, `cd +N`, `cd -N` or another "+
+				"`cd -word` other than -L, -P, -q or -s (`cd -e`), a `cd` with two directories (zsh's `cd old new`), "+
+				"a `cd` or a relative -C in a trap or alias body, "+
+				"`cd <dir>` while CDPATH is set, BASHOPTS holds cdable_vars, or the command mentions CDPATH, "+
+				"cdable_vars, BASHOPTS, SHELLOPTS, BASH_ENV or ZDOTDIR, assigns zsh's options or functions "+
+				"array or runs set, setopt, unsetopt, shopt, emulate or a command whose name the shell expands, "+
+				"in a trap or alias body too, whatever the option (write `cd ./<dir>`), a shell started with "+
+				"any option flag (`bash -i`, `zsh -o name`, `zsh -c -o name`, `exec -l bash`; `-c` alone is "+
+				"fine) or after a wrapper given a flag (`sudo -u me bash`), csh, tcsh or fish, ~user, env -C, sudo -i or --login or another wrapper that changes "+
+				"directory, or a path holding $, a backtick or a glob); run it from the ledger's directory, or "+
+				"after a plain `cd <dir> &&`. If the command only mentions one of these in text, put that text "+
+				"in a file", nil)
 		}
 	}
 	for _, dd := range dirs {

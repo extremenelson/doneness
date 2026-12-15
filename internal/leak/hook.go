@@ -150,37 +150,153 @@ func countSet(ss ...string) int {
 // bd, export BEADS_DIR=x, declare -x BEADS_DIR=x).
 var beadsVarRE = regexp.MustCompile(`^BEADS_\w*\+?=`)
 
-// mayCDPATH reports whether a command may redirect a relative cd: by
-// setting CDPATH in any form (an assignment, +=, ${CDPATH:=…}, read,
-// export, zsh's tied cdpath array), or by turning on bash's cdable_vars or
-// zsh's cdablevars, which send `cd name` to $name. Any mention counts,
-// since a reading of each form would miss one.
+// mayCDPATH reports whether a command may redirect a relative cd. It does
+// when the command runs any command that sets shell options (see
+// setsOptions), or mentions anywhere, in its text or its words with quotes
+// removed (C'D'PATH reads as CDPATH): CDPATH or zsh's cdpath in any form (an assignment,
+// +=, ${CDPATH:=…}, read, export), cdable_vars, BASHOPTS or SHELLOPTS,
+// which set a child bash's options, or BASH_ENV or ZDOTDIR, which choose
+// the start-up file a child shell reads. Shell options have many
+// spellings (CD_ABLE_VARS, -T, setopt -m patterns), so the guard does not
+// read which option is set.
 func mayCDPATH(command string) bool {
-	c := strings.ToLower(command)
-	return strings.Contains(c, "cdpath") || strings.Contains(c, "cdable")
+	if setsOptions(command) {
+		return true
+	}
+	var b strings.Builder
+	b.WriteString(command)
+	for _, inv := range invocations(command) {
+		for _, w := range inv.words {
+			b.WriteString(" " + w.text)
+		}
+	}
+	c := strings.ToLower(b.String())
+	for _, s := range []string{"cdpath", "cdable", "bashopts", "shellopts", "bash_env", "zdotdir"} {
+		if strings.Contains(c, s) {
+			return true
+		}
+	}
+	return false
 }
+
+// optionCmds set shell options.
+var optionCmds = map[string]bool{"set": true, "setopt": true, "unsetopt": true, "shopt": true, "emulate": true}
+
+// setsOptions reports whether a command may set shell options, whatever
+// the options: it runs set, setopt, unsetopt, shopt or emulate (also from
+// a trap or alias body, which invocations reads), or a command whose name
+// the shell expands ($s, $(...)), which may be any of them, or a word
+// assigns zsh's options or functions array (options[name]=on,
+// ${options[name]::=on}, options=(…), functions[f]=…).
+func setsOptions(command string) bool {
+	for _, inv := range invocations(command) {
+		if optionCmds[inv.name] || inv.name != "" && inv.words[inv.at].dyn {
+			return true
+		}
+		for _, w := range inv.words {
+			if strings.Contains(w.text, "options[") || strings.Contains(w.text, "functions[") ||
+				strings.HasPrefix(w.text, "options=") || strings.HasPrefix(w.text, "options+=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// rcShells read start-up files on every run, -c included, that can set
+// cdpath or options unseen.
+var rcShells = map[string]bool{"csh": true, "tcsh": true, "fish": true}
+
+// shellWithOptions reports whether a command starts a shell (bash, zsh, sh
+// and the rest) the guard cannot read the options of: one given an option
+// flag other than a bare -c (bash -i, bash -l, zsh -o name, sh -e,
+// zsh -c -o name), a flag the guard cannot read ($F), a flag given to a
+// wrapper that starts it (exec -l, exec -a -zsh, which make a login shell;
+// env -u X, sudo -u me), or csh, tcsh or fish, which always read start-up
+// files. Such a shell's options and start-up files are unseen, and an
+// interactive bash's autocd changes directory on a bare directory name,
+// with no cd word for the guard to follow. The script after -c may hold a
+// variable: it is read as any other command.
+func shellWithOptions(command string) bool {
+	for _, inv := range invocations(command) {
+		if inv.shell < 0 {
+			continue
+		}
+		if rcShells[strings.ToLower(filepath.Base(inv.words[inv.shell].text))] {
+			return true
+		}
+		for _, w := range inv.words[:inv.shell] {
+			if strings.HasPrefix(w.text, "-") {
+				return true
+			}
+		}
+		args := inv.words[inv.shell+1:]
+		script := shellScript(args)
+		for j, a := range args {
+			if j == script {
+				break
+			}
+			t := a.text
+			if a.dyn {
+				return true
+			}
+			if t == "-c" || t == "--" {
+				continue
+			}
+			if strings.HasPrefix(t, "-") || strings.HasPrefix(t, "+") {
+				return true
+			}
+			break // a file the shell runs
+		}
+	}
+	return false
+}
+
+// cdFlagRE is a cluster of the flags cd takes in both bash and zsh (-L,
+// -P) and zsh's -q and -s, which bash refuses, so its cd fails. zsh reads
+// any other word starting with - as a directory, or as the -N stack form,
+// so any other cd flag (bash's -e and -@ included) is refused.
+var cdFlagRE = regexp.MustCompile(`^-[LPqs]+$`)
 
 // resolveCd is resolve for a cd target. The shell looks a relative target
 // that does not start with ./ or ../ up in CDPATH before the working
 // directory, so while CDPATH is set, in the hook's environment or by the
-// command itself (setByCommand), such a target is not resolved. Nor is a
-// flag (-P, -L), which is no directory.
+// command itself (setByCommand), such a target is not resolved; nor while
+// an exported BASHOPTS turns on cdable_vars in a child bash. Nor is a flag
+// (-P, -L) or zsh's directory-stack form (+N, -N), which is no directory.
 func resolveCd(dir, p string, setByCommand bool) (string, bool) {
-	if strings.HasPrefix(p, "-") {
+	if strings.HasPrefix(p, "-") || strings.HasPrefix(p, "+") {
 		return "", false
 	}
 	viaCDPATH := p != "" && p != "." && p != ".." && !strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "~") &&
 		!strings.HasPrefix(p, "./") && !strings.HasPrefix(p, "../")
-	if viaCDPATH && (setByCommand || os.Getenv("CDPATH") != "") {
+	if viaCDPATH && (setByCommand || os.Getenv("CDPATH") != "" || bashoptsCdable()) {
 		return "", false
 	}
 	return resolve(dir, p)
 }
 
+// bashoptsCdable reports whether the hook's environment exports a BASHOPTS
+// that holds cdable_vars, which a child bash would turn on.
+func bashoptsCdable() bool {
+	return strings.Contains(os.Getenv("BASHOPTS"), "cdable_vars")
+}
+
+// sudoDirCluster is a sudo flag cluster that holds -i or -D among its
+// letters, before any attached value (-Hi, -iu, -HD/x, -iuroot1).
+var sudoDirCluster = regexp.MustCompile(`^-[A-Za-z]*[iD]`)
+
 // chdirFlag reports whether a word before bd moves the directory it runs
-// in: env -C, sudo -D, --chdir, find -execdir.
-func chdirFlag(w string) bool {
-	return strings.HasPrefix(w, "-C") || w == "-D" || strings.HasPrefix(w, "--chdir") || w == "-execdir"
+// in: env -C, sudo -D, --chdir, find -execdir, and, after a sudo word
+// (afterSudo), a cluster holding sudo's -i (the target user's home) or
+// -D (sudoDirCluster), or --login in any abbreviation (--logi). Elsewhere
+// an -i cluster is no directory change (rg -i, env -i), so it counts only
+// after sudo.
+func chdirFlag(w string, afterSudo bool) bool {
+	if strings.HasPrefix(w, "-C") || w == "-D" || strings.HasPrefix(w, "--chdir") || w == "-execdir" {
+		return true
+	}
+	return afterSudo && (sudoDirCluster.MatchString(w) || len(w) > 3 && strings.HasPrefix("--login", w))
 }
 
 // LedgerDirs returns every directory whose ledger a command that does not
@@ -188,9 +304,15 @@ func chdirFlag(w string) bool {
 // each -C or --directory value given to bd, bops or dolt. It returns false
 // when the command names a ledger in a form the guard cannot resolve: --db,
 // --global, --database, dolt's --data-dir, a BEADS_* variable set anywhere,
-// pushd or popd, `cd -`, a `cd` CDPATH may redirect (see resolveCd), a
-// wrapper that changes directory (env -C, sudo -D, find -execdir), or a path
-// holding a variable, substitution or glob.
+// pushd or popd, `cd -`, zsh's `cd +N` and `cd -N`, a `cd` word starting
+// with - that is no flag, a `cd` with two directories (zsh's `cd old
+// new`), a `cd` in a trap or alias body, which runs later, a relative
+// `cd` that CDPATH or a shell option may redirect (see
+// resolveCd and mayCDPATH), a shell started with option flags (see
+// shellWithOptions), a wrapper that changes directory (env -C, sudo -D,
+// sudo -i or --login, find -execdir; see chdirFlag), or a path holding a
+// variable, substitution or glob.
+// zsh's chdir is read as cd.
 func LedgerDirs(command, cwd string) ([]string, bool) {
 	dirs, cur := []string{cwd}, cwd
 	add := func(d string) {
@@ -200,6 +322,9 @@ func LedgerDirs(command, cwd string) ([]string, bool) {
 			}
 		}
 		dirs = append(dirs, d)
+	}
+	if shellWithOptions(command) {
+		return nil, false
 	}
 	cdpath := mayCDPATH(command)
 	for _, inv := range invocations(command) {
@@ -211,10 +336,23 @@ func LedgerDirs(command, cwd string) ([]string, bool) {
 		switch inv.name {
 		case "pushd", "popd":
 			return nil, false
-		case "cd":
+		case "cd", "chdir": // zsh's chdir is cd
+			if inv.deferred {
+				return nil, false // a cd in a trap or alias runs later, at a point the guard does not track
+			}
 			args := inv.args
 			for len(args) > 0 && strings.HasPrefix(args[0].text, "-") && args[0].text != "-" {
-				args = args[1:] // cd -P, cd -L, cd --
+				if args[0].text == "--" {
+					args = args[1:]
+					break // after --, a word starting with - is the target
+				}
+				if !cdFlagRE.MatchString(args[0].text) {
+					return nil, false // zsh's cd -N, or a directory named -x
+				}
+				args = args[1:] // cd -P, cd -L
+			}
+			if len(args) > 1 {
+				return nil, false // zsh's cd old new replaces old with new in $PWD
 			}
 			target := "~"
 			if len(args) > 0 {
@@ -228,8 +366,10 @@ func LedgerDirs(command, cwd string) ([]string, bool) {
 			add(cur)
 		}
 		for _, c := range inv.ledgerCalls() {
+			afterSudo := false
 			for _, w := range c.before {
-				if chdirFlag(w.text) {
+				afterSudo = afterSudo || strings.ToLower(filepath.Base(w.text)) == "sudo"
+				if chdirFlag(w.text, afterSudo) {
 					return nil, false
 				}
 			}
@@ -250,6 +390,9 @@ func LedgerDirs(command, cwd string) ([]string, bool) {
 					return nil, false
 				}
 				if isDir {
+					if inv.deferred && !strings.HasPrefix(val, "/") {
+						return nil, false // a trap or alias runs from a directory the guard does not track
+					}
 					next, ok := resolve(cur, val)
 					if !ok {
 						return nil, false
