@@ -1,0 +1,1375 @@
+#!/bin/sh
+# bead-prep — the mechanical parts of the /bead-prep skill, one subcommand per shell block that
+# skills/bead-prep/SKILL.md carries inline, ported one block at a time the way /bead-loop's
+# were. SKILL.md keeps the judgment: what each result means and what to propose.
+#
+# Run it as '<skill dir>/bin/bead-prep' <subcommand> [arguments], where <skill dir> is the path
+# `(cd -P ~/.claude/skills/bead-prep && pwd -P)` prints. The skill runs from other repos'
+# checkouts, so a path relative to the current directory would name the wrong repo everywhere
+# but this one.
+#
+# The contract, as bin/bead-loop's:
+#   - arguments only, plus TMPDIR from the environment; `footprint`, `ac-check`,
+#     `dep-review`, `decide-review` and `readback` read the files they are given and ask
+#     nothing else, no bd, no glab, no git; `label-check` reads only its arguments;
+#     `triage-apply` and `decide-apply` are the two that write: `triage-apply` runs only
+#     `bd show`, `bd update --add-label` and `bd comments add`, and `decide-apply` only
+#     `bd show`, `bd comments add` and `bd update --remove-label spec-blocked`, never glab
+#     or git, and no bd config;
+#   - result lines on stdout, byte-identical to the block each subcommand replaces, and
+#     diagnostics on stderr;
+#   - exit 0 when it reached a verdict, 1 when it could not run (it has printed its `did NOT
+#     run` line, and nothing on stdout), 2 for a usage error.
+#
+# The suite is skills/bead-prep/tests/bead-prep-tests. Run it by hand before changing this.
+set -u
+
+usage() {
+  cat <<'EOF'
+usage: bead-prep <subcommand> [arguments]
+
+  version              print contract=<n>, the output contract SKILL.md was written for
+  footprint <beads.json> <files.txt> <pairs.tsv>
+                       step 1.4's footprint: a line per bead, id, priority, every file it
+                       names or implies, the base-name-only subset, the implied subset,
+                       then the untracked paths ending in a tracked base name
+  ac-check <shown.json> <id> <ac.txt> <acsrc.txt> <files.txt> <pairs.tsv>
+                       step 6.1's checks on one Group E draft: `<id> TAB ok`, or a
+                       `<id> TAB refused TAB <reason>` line per new file, new whole path or
+                       criterion whose quoted source is not in the bead verbatim, or for a
+                       draft with no criteria or a source count that differs
+  triage-apply <triage.tsv> <date> <dir>
+                       step 7's Group A as one batch: per `id TAB label TAB reason` line,
+                       the guard read, the label, the comment from <dir>/triage-<id>.txt,
+                       the lock re-run, then the read-back; a line per bead,
+                       `<id> TAB <label> TAB <y|n> TAB <why not>`
+  dep-review <blocked.json> <dir> <edge-footprint.tsv> <dispatchable.tsv> <merge-read.txt> <yes|no> [narrowed]
+                       step 5's Pass G: the open beads' blocks edges, each read against its
+                       head's state, both footprints, a Group C chain and the edge graph;
+                       `edges TAB <n>`, then a `suggest`, `kept`, `unjudged` or `unread` line
+                       per edge or bead, reading <dir>/head-<id>.json and
+                       <dir>/dependents.json; the sixth argument says whether the merge read
+                       ran; `narrowed`, under --label, judges no stale-chain and says so
+  decide-review <shown.json>
+                       step 5's Pass H: each spec-blocked bead's decision state, a line per
+                       bead, `H1` (an owner decision recorded after the label, with the
+                       decision's source), `H2` (a question to ask), `none` (no question
+                       stated) or `skip`
+  decide-apply <decide.tsv> <date> <dir>
+                       step 7's Group H as one batch: per `id TAB asked|recorded TAB text`
+                       line, the guard read, the comment from <dir>/decide-<id>.txt, the
+                       guard read, the removal of spec-blocked, the lock re-run, then the
+                       read-back; a line per bead, `<id> TAB <kind> TAB <y|n> TAB <why not>`
+  readback <id> <after.json> <change>...
+                       step 7's read-back of one written bead, each change `label <label>`,
+                       `unlabel <label>`, `close <reason.txt>`, `edge <earlier id>`,
+                       `ac <ac.txt>` or `comment <file.txt> <before.json>`; a line per change,
+                       `<id> TAB <kind> TAB <what> TAB <present|missing: …|not read back: …>`
+  label-check <blocking labels|-> [<value>...]
+                       step 0's check of --label: every value the invocation gave it, in
+                       order, against the protocol's Blocking labels, comma-separated, or
+                       `-` for none; `ok TAB <name>`, or `refused TAB <reason>`
+  help                 print this text
+
+Exit 0: a verdict, in the printed lines. Exit 1: could not run. Exit 2: usage error.
+EOF
+}
+
+# The output contract. Raise it in the same change that alters any subcommand's output or adds
+# one SKILL.md calls, and change SKILL.md's expected value with it (1: footprint;
+# 2: ac-check; 3: footprint's slash names and sixth field; 4: a slash name also
+# names .claude/commands/<name>.md; 5: triage-apply; 6: dep-review;
+# 7: readback; 8: label-check; 9: dep-review's narrowed form;
+# 10: decide-review and decide-apply; 11: decide-apply skips a recorded line the
+# bead does not hold; 12: decide-review quotes the newest H1 decision and refuses a
+# created_at outside YYYY-MM-DDTHH:MM:SSZ).
+CONTRACT=12
+
+# The labels step 1.1's ready read excludes before the protocol's Blocking labels, as
+# /bead-loop's pick does. The suite checks this against SKILL.md's block, so a name added to one
+# and not the other fails there.
+BUILTIN_EXCLUDED=not-slingable,needs-spec,spec-blocked,convoy-exclude,needs-land
+
+usage_error() {
+  printf 'bead-prep: %s\n' "$1" | LC_ALL=C tr -d '\000-\010\013-\037\177' >&2
+  usage >&2
+  exit 2
+}
+
+cmd_version() {
+  [ "$#" = 0 ] || usage_error "version takes no arguments"
+  echo "contract=$CONTRACT"
+}
+
+# Step 0's check of the topic label, with /bead-loop's rules for
+# its own --label: one value, of the shape `^[A-Za-z0-9][A-Za-z0-9-]*$`, not a name the pick
+# already excludes. The values are every --label value the invocation gave, so none is a missing
+# value and two is a second --label. A refusal is a verdict, exit 0: SKILL.md stops and asks on
+# it. The value is printed only once it has passed the shape, so a control character in it never
+# reaches the output. The letters are spelt out, because macOS sh reads a range such as `[a-z]`
+# by collation, not by byte, as bin/bead-loop's `ready` does. The match against the exclusions is
+# exact and case-sensitive, as bd matches labels.
+cmd_label_check() {
+  [ "$#" -ge 1 ] || usage_error "label-check takes <blocking labels|-> [<value>...]"
+  blocking=$1
+  shift
+  if [ "$blocking" != - ]; then
+    case ,$blocking, in
+      ,,|*,,*|*,-*|*[[:space:]]*)
+        usage_error "label-check: the Blocking labels are not comma-separated label names, or -" ;;
+    esac
+  fi
+  if [ "$#" = 0 ]; then
+    printf 'refused\tmissing: --label takes one label name\n'
+    return 0
+  fi
+  if [ "$#" -gt 1 ]; then
+    printf 'refused\ttwice: --label given more than once; it takes one label\n'
+    return 0
+  fi
+  ok=no
+  case $1 in
+    [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]*)
+      case $1 in
+        *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*) ;;
+        *) ok=yes ;;
+      esac ;;
+  esac
+  if [ "$ok" = no ]; then
+    printf 'refused\tshape: not one label name, ^[A-Za-z0-9][A-Za-z0-9-]*$; no comma, space, *, colon or dot\n'
+    return 0
+  fi
+  excluded=$BUILTIN_EXCLUDED
+  [ "$blocking" = - ] || excluded="$excluded,$blocking"
+  case ,$excluded, in
+    *,"$1",*)
+      printf 'refused\texcluded: the pick already excludes %s, so the pass would be empty\n' "$1"
+      return 0 ;;
+  esac
+  printf 'ok\t%s\n' "$1"
+}
+
+# Step 1.4's block, moved here unchanged. Each bead's footprint: the tracked files its title,
+# description, design, acceptance criteria or notes name, by whole path or by base name, and the
+# script pairs' suites they imply. Why each rule is there is in SKILL.md step 1.4; the shapes
+# its recorded bugs took are pinned in the suite.
+#   - A whole path counts only where it stands as a path of its own, so a suite's path does not
+#     also name its script (the substring bug, read 2026-10-25).
+#   - `. as $p` binds the path before `contains`, since `.` inside `select($text | ...)` is the
+#     text, not the path: the rebinding that once left the suspect pass finding nothing.
+#   - A base name the bead also writes as a whole path counts only as that path.
+#   - A slash name, `/<name>` standing on its own and not inside a path, names
+#     skills/<name>/SKILL.md and .claude/commands/<name>.md, each where it is tracked and both
+#     where both are, counted with the base-name hits.
+#   - The sixth field is no part of the footprint: the untracked paths the bead writes whose
+#     last segment is a tracked file's base name, for step 6's readiness gaps. A path that is a
+#     tracked path's tail (`bin/bead-prep`), or a tracked directory, is not one. Not read: a
+#     path after `/`, `~/`, `:` or a shell variable (`$HOME/`, `${d}/`), so a URL with a
+#     scheme and an absolute path; one whose first segment is a host name (`gitlab.com/...`);
+#     one with a `.`, `..` or `...` segment inside it; one under `.git/` or
+#     `.claude/worktrees/`, which no checkout tracks. A leading `./` or `../` is dropped
+#     first. Any other untracked `<dir>/README.md` or `<dir>/SKILL.md` is listed, another
+#     repo's included: the gap is for a human to read, not a footprint.
+# A literal: jq reads it, the shell expands nothing.
+# shellcheck disable=SC2016  # jq's $files, $p and the rest, not the shell's
+JQ_FOOTPRINT='($files | split("\n") | map(select(length > 0))) as $paths
+  | (reduce $paths[] as $p ({}; .[$p | split("/") | last] += [$p])) as $byname
+  | ($pairs | split("\n") | map(split("\t") | select(length == 2 and IN(.[0]; $paths[]) and IN(.[1]; $paths[])))) as $pr
+  | .[]
+  | ([.title, .description, .design, .acceptance_criteria, .notes] | map(. // "") | join(" ")) as $text
+  | ([$paths[] | . as $p | select($text | contains($p)) | select($text | test("(^|[^A-Za-z0-9_./-])" + ($p | gsub("(?<c>[.+*?()\\[\\]{}|^$\\\\])"; "\\\(.c)")) + "($|[^A-Za-z0-9_/-])"))] | unique) as $whole
+  | ([$whole[] | split("/") | last] | unique) as $named
+  | ([$text | scan("(?<![A-Za-z0-9_./~:-])/([A-Za-z0-9][A-Za-z0-9_-]*)(?![A-Za-z0-9_/-]|\\.[A-Za-z0-9])") | ("skills/\(.[0])/SKILL.md", ".claude/commands/\(.[0]).md") | select(IN($paths[]))] | unique) as $slash
+  | ([$text | scan("[A-Za-z0-9_.-]*[A-Za-z0-9_-]") | select(IN($named[]) | not) | $byname[.] // empty | .[]] + $slash | unique - $whole) as $bare
+  | ([$pr[] | select(IN(.[0]; $whole[]) or (IN(.[0]; $bare[]) and ($text | test("(?i)\\b(suites?|test cases?)\\b")))) | .[1]] | unique - $whole - $bare) as $implied
+  | ([$text | scan("(?<![A-Za-z0-9_./~:${}-])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+") | sub("^(\\.\\.?/)+"; "") | sub("\\.+$"; "")
+      | select(contains("/")) | select(test("(^|/)\\.{1,3}(/|$)") | not) | select(test("^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+/") | not)
+      | select(test("^(\\.git|\\.claude/worktrees)/") | not)
+      | select(IN($paths[]) | not) | select($byname[split("/") | last] != null)
+      | select(. as $m | any($paths[]; endswith("/" + $m)) | not) | select(. as $m | any($paths[]; startswith($m + "/")) | not)] | unique) as $moved
+  | [.id, "P\(.priority)", ($whole + $bare + $implied | unique | join(",")), ($bare | join(",")), ($implied | join(",")), ($moved | join(","))]
+  | @tsv'
+
+cmd_footprint() {
+  [ "$#" = 3 ] || usage_error "footprint takes <beads.json> <files.txt> <pairs.tsv>"
+  for f in "$1" "$2" "$3"; do
+    [ -r "$f" ] || { echo "footprint did NOT run: cannot read $f" >&2; exit 1; }
+  done
+  # A zero-byte bead list gives jq no input, so it would print nothing and exit 0: the same
+  # answer as an empty queue. An empty list is `[]`, so a zero-byte file is a read that failed.
+  [ -s "$1" ] || { echo "footprint did NOT run: $1 is empty" >&2; exit 1; }
+  command -v jq >/dev/null 2>&1 || { echo "footprint did NOT run: no jq" >&2; exit 1; }
+  # Into a file first, so a jq that fails part way leaves nothing on stdout that a redirect
+  # into footprint.tsv would keep as a result.
+  tmp=$(mktemp "${TMPDIR:-/tmp}/bead-prep-footprint.XXXXXX") || {
+    echo "footprint did NOT run: mktemp failed" >&2
+    exit 1
+  }
+  trap 'rm -f "$tmp"' EXIT
+  trap 'rm -f "$tmp"; exit 130' INT
+  trap 'rm -f "$tmp"; exit 143' TERM
+  trap 'rm -f "$tmp"; exit 129' HUP
+  rc=0
+  jq -r --rawfile files "$2" --rawfile pairs "$3" "$JQ_FOOTPRINT" "$1" >"$tmp" || rc=$?
+  if [ "$rc" != 0 ]; then
+    echo "footprint did NOT run: jq exited $rc" >&2
+    exit 1
+  fi
+  # A failed copy, such as a full disk under the caller's redirect, is a failure too, not a
+  # short result with exit 0.
+  cat "$tmp" || { echo "footprint did NOT run: writing the result failed" >&2; exit 1; }
+}
+
+# Step 6.1's two checks on one Group E draft, run before the
+# plan is printed. Both read files only, so neither can write to the ledger.
+#   - No new files: the bead's footprint, by JQ_FOOTPRINT unchanged, with the draft set as its
+#     acceptance criteria, against the footprint as it stands. A file the draft adds is a new
+#     file; a file the bead named only by base name or implied, which the draft writes as a
+#     whole path, is a new whole path, since step 4.3 builds a chain from whole paths only.
+#   - Restate, never add: each bullet line of the draft (`- `, `* `, `+ ` or `1. `, indented
+#     or not) is a criterion, so a nested bullet cannot skip its source, and the quoted-source
+#     file holds one line per criterion, in order. Each source, trimmed at both ends, must be
+#     in the bead's description, notes or a comment verbatim, as a substring. The design is
+#     not one of those three. The counts must match, so a criterion cannot go unsourced, and
+#     any other non-blank line but the `(Drafted … edit freely.)` marker is refused, so prose
+#     cannot ride along unsourced. Lines split on LF, CRLF or a lone CR.
+#   - A bead whose acceptance criteria are already set is refused: Group E never overwrites.
+# Output: `<id> TAB ok`, or one `<id> TAB refused TAB <reason>` line per finding, footprint
+# first. Either is a verdict, exit 0.
+# shellcheck disable=SC2016  # jq's text, not the shell's
+JQ_AC_PAIR='[inputs[] | select(.id == $id)]
+  | if length != 1 then error("\(length) beads with that id") else [.[0], (.[0] | .acceptance_criteria = $ac)] end'
+# shellcheck disable=SC2016  # jq's text, not the shell's
+JQ_AC_CHECK='def list: split(",") | map(select(length > 0));
+  ($fp | split("\n") | map(select(length > 0) | split("\t")
+    | {all: ((.[2] // "") | list), bare: ((.[3] // "") | list), imp: ((.[4] // "") | list)}
+    | .whole = (.all - .bare - .imp))) as $r
+  | if ($r | length) != 2 then error("the footprint printed \($r | length) lines, not 2") else . end
+  | ([.[0].description, .[0].notes] + [(.[0].comments // [])[] | .text] | map(select(type == "string"))) as $corpus
+  | ($ac | [splits("\r?\n|\r")] | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $lines
+  | ($lines | map(select(test("^([-*+]|[0-9]+[.)])\\s")))) as $crit
+  | ($lines | map(select((test("^([-*+]|[0-9]+[.)])\\s") or test("^\\(Drafted .* edit freely\\.\\)$")) | not))) as $stray
+  | ($src | split("\n") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $s
+  | ($r[1].all - $r[0].all) as $new
+  | (if ((.[0].acceptance_criteria // "") | length) > 0 then ["acceptance criteria already set"] else [] end)
+    + [($new[] | "new file: \(.)"), (($r[1].whole - $r[0].whole - $new)[] | "new whole path: \(.)")]
+    + (if ($stray | length) > 0 then ["\($stray | length) lines neither a criterion nor the marker"] else [] end)
+    + (if ($crit | length) == 0 then ["no criteria"]
+       elif ($crit | length) != ($s | length) then ["\($crit | length) criteria, \($s | length) quoted source lines"]
+       else [range(0; $s | length) as $i | $s[$i] as $q | select(any($corpus[]; contains($q)) | not)
+             | "source \($i + 1) not found verbatim in the description, notes or comments"] end)
+  | if length == 0 then [$id, "ok"] | @tsv else .[] | [$id, "refused", .] | @tsv end'
+
+cmd_ac_check() {
+  [ "$#" = 6 ] ||
+    usage_error "ac-check takes <shown.json> <id> <ac.txt> <acsrc.txt> <files.txt> <pairs.tsv>"
+  for f in "$1" "$3" "$4" "$5" "$6"; do
+    [ -r "$f" ] || { echo "ac-check did NOT run: cannot read $f" >&2; exit 1; }
+  done
+  [ -s "$1" ] || { echo "ac-check did NOT run: $1 is empty" >&2; exit 1; }
+  command -v jq >/dev/null 2>&1 || { echo "ac-check did NOT run: no jq" >&2; exit 1; }
+  tmpd=$(mktemp -d "${TMPDIR:-/tmp}/bead-prep-ac-check.XXXXXX") || {
+    echo "ac-check did NOT run: mktemp failed" >&2
+    exit 1
+  }
+  trap 'rm -rf "$tmpd"' EXIT
+  trap 'rm -rf "$tmpd"; exit 130' INT
+  trap 'rm -rf "$tmpd"; exit 143' TERM
+  trap 'rm -rf "$tmpd"; exit 129' HUP
+  rc=0
+  # -n with inputs reads every JSON document in the file as one list, since `bd show` run by
+  # xargs in batches writes one array per batch. Per document, jq would exit 0 when a later
+  # document succeeded after an earlier one raised the duplicate-id error.
+  jq -n -c --arg id "$2" --rawfile ac "$3" "$JQ_AC_PAIR" "$1" >"$tmpd/pair.json" || rc=$?
+  if [ "$rc" != 0 ]; then
+    echo "ac-check did NOT run: jq exited $rc (no single bead $2 in $1, or unreadable input)" >&2
+    exit 1
+  fi
+  jq -r --rawfile files "$5" --rawfile pairs "$6" "$JQ_FOOTPRINT" "$tmpd/pair.json" \
+    >"$tmpd/fp.tsv" || rc=$?
+  if [ "$rc" != 0 ]; then
+    echo "ac-check did NOT run: the footprint's jq exited $rc" >&2
+    exit 1
+  fi
+  jq -r --arg id "$2" --rawfile fp "$tmpd/fp.tsv" --rawfile ac "$3" --rawfile src "$4" \
+    "$JQ_AC_CHECK" "$tmpd/pair.json" >"$tmpd/out" || rc=$?
+  if [ "$rc" != 0 ]; then
+    echo "ac-check did NOT run: jq exited $rc" >&2
+    exit 1
+  fi
+  cat "$tmpd/out" || { echo "ac-check did NOT run: writing the result failed" >&2; exit 1; }
+}
+
+# Step 7's Group A apply as one batch. Read 2026-10-27 in another repo:
+# 24 confirmed labels with their comments and 3 closes were about 51 writes; with
+# dolt.auto-push on every write pushes on its own, so one tool call per write was 51+ round
+# trips, and the one shell loop the session ran instead still passed the 600 s foreground
+# timeout. This is that loop, with step 7's rules kept in meaning:
+#   - The plan is <triage.tsv>, written by the Write tool: id TAB label TAB reason a line. The
+#     whole file is checked before any write: an id of [A-Za-z0-9._-] only, the label
+#     spec-blocked or not-slingable, a reason that is not blank (Unicode blanks included,
+#     under jq's \s: JQ_BLANK_REASONS), no id twice, letter case
+#     ignored, since abc and ABC name one file on a case-insensitive disk. A plan that fails
+#     writes nothing and runs no bd. awk then writes each comment, `Triage <date> (/bead-prep):
+#     <reason>`, to <dir>/triage-<id>.txt, and `bd comments add -f` reads it there, so no bead
+#     text reaches a command line.
+#   - The guard, before each write: `bd show --json --include-comments`, saved as
+#     <dir>/guard-triage-<id>.json before the label and <dir>/before-triage-<id>.json before the
+#     comment. A bead not open, or assigned, is skipped, and so is a read that answers with
+#     another bead's id, as bd does for a short id; a label or an identical comment already
+#     there is not written again. Neither write can be guarded at write time (a label
+#     edit refuses --if-status, `bd comments add` has none), so a claim in the gap after the
+#     read is not caught; stderr says so once any write ran.
+#   - The lock rule: a write that prints "database is locked by another dolt process" waits 5
+#     seconds, re-reads the bead, and runs once more, unchanged, only if the write is not there.
+#     A second failure is that write failing. Any write that still failed is re-read, and
+#     counts as written if its change is there; a label not on the bead after that skips the
+#     bead's comment.
+#   - The read-back, after every write: <dir>/after-triage-<id>.json per bead a write ran on.
+#     A label counts as present if it is on the bead, and a comment only as one more matching
+#     comment than the read before it held, trimmed at both ends, as step 7's jq compares.
+#   - It runs bd show, bd update --add-label and bd comments add, and nothing else: it never
+#     changes dolt.auto-push, so each write pushes as the repo has it set, one push per write
+#     by default. It pushes nothing itself.
+# Output, after the read-back, one line per plan line: `<id> TAB <label> TAB <y|n> TAB <why
+# not>`, y only when each write is present or was already there and at least one ran. Progress
+# goes to stderr as it runs, so a run cut short still shows what it did: `triage-apply: <id>:
+# writing label` or `writing comment` before each write, and `triage-apply: <id>: label ...;
+# comment ...` once the bead's writes are done.
+TRIAGE_LOCKED='database is locked by another dolt process'
+# The bead's state for one write: the guard's verdict (`ok`, `not open (<status>)`, `assigned`),
+# whether the label is on it (y or n), and how many comments match the comment file. It reads
+# the file slurped, so a read holding more than one JSON document, something other than a
+# list, or a list of more than one bead is refused, and a count is never taken from one of
+# several. So is a bead whose comments are not a list, or
+# whose labels, when present, are not one: iterating an object's values would count a comment
+# or label held as a value. No comments at all reads as none
+# only beside a comment_count of 0, as the readback's `listed` decides. An empty read prints
+# nothing, as before.
+# shellcheck disable=SC2016  # jq's text, not the shell's
+JQ_TRIAGE_STATE='def t: gsub("^\\s+|\\s+$"; "");
+  if length > 1 then error("bd show printed \(length) JSON documents") else .[] end
+  | if type != "array" then error("bd show printed no list")
+  elif length == 0 then error("bd show printed no bead")
+  elif length != 1 then error("bd show printed \(length) beads") else .[0] end
+  | if .id != $id then error("bd show answered with another bead, so the id is not exact") else . end
+  | if (.comments | type) == "array" or (.comments == null and .comment_count == 0) then .
+    elif .comments == null then error("bd show printed no comments list")
+    else error("bd show printed comments that are not a list") end
+  | if .labels == null or (.labels | type) == "array" then .
+    else error("bd show printed labels that are not a list") end
+  | [(if .status != "open" then "not open (\(.status))" elif (.assignee // "") != "" then "assigned" else "ok" end),
+     (if IN((.labels // [])[]; $l) then "y" else "n" end),
+     ([(.comments // [])[] | select((.text // "" | t) == ($w | t))] | length | tostring)]
+  | map(gsub("[[:cntrl:]]"; " ")) | @tsv'
+
+# ta_bound: stdin's first line as one reason, cut to 200 characters, each control left in it,
+# C1 included, made a space as JQ_TRIAGE_STATE's gsub makes it. jq reads it as UTF-8 and
+# counts code points whatever the locale, so the cut never splits a character, and a byte
+# that is not UTF-8 comes out as U+FFFD. `cut -c` counted characters in a macOS UTF-8 locale
+# and bytes in the C locale or GNU's, and a C-locale `tr` passes C1 controls. It cuts before the gsub, whose cost grows with the square
+# of its matches, so a long line dense with C1 stays cheap; one code point becomes one space,
+# so the order does not change the result. Every reason triage-apply bounds goes through here.
+ta_bound() { jq -R -r '.[0:200] | gsub("[[:cntrl:]]"; " ")' | head -n 1; }
+
+# The first line of the last bd call's stderr, one line with no control characters.
+ta_err1() {
+  head -n 1 "$ta_errf" | LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C tr '\t' ' ' |
+    ta_bound
+}
+
+# ta_show <id> <file>: bd show into <file>, re-run once after the lock sentence.
+ta_show() {
+  ta_rc=0
+  bd show "$1" --json --include-comments </dev/null >"$2" 2>"$ta_errf" || ta_rc=$?
+  if [ "$ta_rc" != 0 ] && grep -qF "$TRIAGE_LOCKED" "$ta_errf"; then
+    sleep 5
+    ta_rc=0
+    bd show "$1" --json --include-comments </dev/null >"$2" 2>"$ta_errf" || ta_rc=$?
+  fi
+  return "$ta_rc"
+}
+
+# ta_state <id> <label> <comment file> <json file>: sets ta_st, ta_lab and ta_cnt, or ta_why
+# and returns 1.
+ta_state() {
+  if ! ta_show "$1" "$4"; then
+    ta_why="not read: bd show failed: $(ta_err1)"
+    return 1
+  fi
+  if ! jq -s -r --arg id "$1" --arg l "$2" --rawfile w "$3" "$JQ_TRIAGE_STATE" "$4" \
+       >"$ta_tmp/state" 2>"$ta_errf"; then
+    # A filter error is jq's own message, without the scratch path it names. It strips
+    # `jq: error (at <file>:<n>): ` by the file's own name, since a message quoting bead data,
+    # or the scratch path itself, can hold another `): `.
+    ta_why=$(TA_JQF=$4 awk 'BEGIN { p = "jq: error (at " ENVIRON["TA_JQF"] ":" }
+      index($0, p) == 1 {
+        r = substr($0, length(p) + 1)
+        if (match(r, /^[0-9]+\): /)) { print substr(r, RLENGTH + 1); exit }
+      }' "$ta_errf" |
+      LC_ALL=C tr -d '\000-\037\177' | ta_bound)
+    # Any other failure (an unknown option, a file jq cannot open) may be the operator's side,
+    # not bd's output, so it is jq's first stderr line, bounded as bd's is. A parse error can only be bd's output, since the
+    # comment file is read raw, so it says so beside jq's message.
+    if [ -z "$ta_why" ]; then
+      ta_why=$(ta_err1)
+      case $ta_why in
+        'jq: parse error'*)
+          ta_why=$(printf 'bd show printed output jq cannot read (%s)' "${ta_why#jq: }" | ta_bound) ;;
+      esac
+    fi
+    ta_why="not read: ${ta_why:-jq failed and printed no message}"
+    return 1
+  fi
+  IFS=$ta_tab read -r ta_st ta_lab ta_cnt <"$ta_tmp/state" || {
+    ta_why="not read: no state"
+    return 1
+  }
+}
+
+# ta_do <label|unlabel|comment> <id> <label> <comment file>: the one write. `unlabel` is
+# decide-apply's, the removal of the label.
+ta_do() {
+  case $1 in
+    label) bd update "$2" --add-label "$3" </dev/null >/dev/null 2>"$ta_errf" ;;
+    unlabel) bd update "$2" --remove-label "$3" </dev/null >/dev/null 2>"$ta_errf" ;;
+    *) bd comments add "$2" -f "$4" </dev/null >/dev/null 2>"$ta_errf" ;;
+  esac
+}
+
+# ta_landed <label|unlabel|comment> <id> <label> <comment file> <matching comments before>:
+# after a write that exited non-zero, re-read the bead: an exit status says the command failed,
+# not that nothing landed (an auto-push can fail after the local commit). Sets ta_res to
+# `written` if the change is there; otherwise leaves it as the failure.
+ta_landed() {
+  ta_state "$2" "$3" "$4" "$ta_tmp/reread.json" || return 0
+  if { [ "$1" = label ] && [ "$ta_lab" = y ]; } ||
+     { [ "$1" = unlabel ] && [ "$ta_lab" = n ]; } ||
+     { [ "$1" = comment ] && [ "$ta_cnt" -gt "$5" ]; }; then
+    ta_res=written
+  fi
+}
+
+# ta_write <label|unlabel|comment> <id> <label> <comment file> <matching comments before>: the
+# write under the lock rule. Sets ta_res to `written`, `failed: <error>` or `skipped: <why>`. It
+# names the write on stderr before it runs, as `<ta_name>: <id>: writing <kind>`, so a run
+# killed during it, or between a bead's two writes, still names the bead in flight.
+ta_write() {
+  printf '%s: %s: writing %s\n' "$ta_name" "$2" "$1" >&2
+  ta_ran=$((ta_ran + 1))
+  if ta_do "$1" "$2" "$3" "$4"; then ta_res=written; return; fi
+  if ! grep -qF "$TRIAGE_LOCKED" "$ta_errf"; then
+    ta_res="failed: $(ta_err1)"
+    ta_landed "$@"
+    return
+  fi
+  ta_e1=$(ta_err1)
+  sleep 5
+  if ! ta_state "$2" "$3" "$4" "$ta_tmp/reread.json"; then
+    ta_res="failed: $ta_e1, then $ta_why"
+    return
+  fi
+  if [ "$1" = label ] && [ "$ta_lab" = y ]; then ta_res=written; return; fi
+  if [ "$1" = unlabel ] && [ "$ta_lab" = n ]; then ta_res=written; return; fi
+  if [ "$1" = comment ] && [ "$ta_cnt" -gt "$5" ]; then ta_res=written; return; fi
+  if [ "$ta_st" != ok ]; then ta_res="skipped: $ta_st, after a lock"; return; fi
+  # The removal's own condition is re-read too, not just the bead's state: this is the one
+  # path where the re-read, not decide-apply's second guard, is the last read before the
+  # label goes, so a comment deleted during the wait must stop it (found in review).
+  if [ "$1" = unlabel ] && [ "$ta_cnt" -le 0 ]; then
+    ta_res="skipped: the comment is not on the bead, after a lock"
+    return
+  fi
+  if ta_do "$1" "$2" "$3" "$4"; then ta_res=written; return; fi
+  ta_res="failed: $(ta_err1)"
+  ta_landed "$@"
+}
+
+ta_fail() { echo "triage-apply did NOT run: $1" >&2; exit 1; }
+
+# The plan's line numbers whose third tab-separated field trims to nothing under jq's \s, one
+# a line. awk's [[:space:]] is byte-wise in macOS awk and under LC_ALL=C, so a reason of only
+# Unicode blanks such as U+2000 passed it; jq's \s is Unicode-aware whatever the locale, so a
+# field with no \S is one JQ_TRIAGE_STATE's t trims to nothing.
+# test, not a trimming gsub, whose cost grows with the square of a long run of blanks. jq -R
+# reads one string a line, empty lines included, so a number is awk's NR for the same line.
+# shellcheck disable=SC2016  # jq's text, not the shell's
+JQ_BLANK_REASONS='[inputs] | to_entries[]
+  | select((.value | split("\t") | length) >= 3
+           and (.value | split("\t")[2] | test("\\S") | not))
+  | .key + 1'
+
+cmd_triage_apply() {
+  [ "$#" = 3 ] || usage_error "triage-apply takes <triage.tsv> <date> <dir>"
+  ta_name=triage-apply
+  ta_plan=$1
+  ta_date=$2
+  ta_d=$3
+  [ -r "$ta_plan" ] || ta_fail "cannot read $ta_plan"
+  { [ -d "$ta_d" ] && [ -w "$ta_d" ]; } || ta_fail "$ta_d is not a writable directory"
+  # A relative <dir> starting with `-` would reach jq as an option.
+  case $ta_d in /* | ./* | ../*) ;; *) ta_d=./$ta_d ;; esac
+  case $ta_date in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+    *) ta_fail "the date is not YYYY-MM-DD" ;;
+  esac
+  command -v jq >/dev/null 2>&1 || ta_fail "no jq"
+  command -v bd >/dev/null 2>&1 || ta_fail "no bd"
+  ta_tmp=$(mktemp -d "${TMPDIR:-/tmp}/bead-prep-triage.XXXXXX") || ta_fail "mktemp failed"
+  trap 'rm -rf "$ta_tmp"' EXIT
+  trap 'rm -rf "$ta_tmp"; exit 130' INT
+  trap 'rm -rf "$ta_tmp"; exit 143' TERM
+  trap 'rm -rf "$ta_tmp"; exit 129' HUP
+  ta_tab=$(printf '\t')
+  ta_errf=$ta_tmp/err
+  ta_ran=0
+  # Every line is checked before any file is written, so a bad plan leaves <dir> as it was.
+  # A reason blank under jq's \s is refused beside awk's own test, by its line number. The
+  # numbers go by file, not the environment, so a plan of many blank lines cannot pass the
+  # exec size limit. The plan is read once, by redirection, into a copy both jq and awk read:
+  # a plan path starting with `-` never reaches jq as an option, and a plan rewritten, or a
+  # FIFO, between the two reads cannot move the line numbers (found in review).
+  ta_pc=$ta_tmp/plan
+  case $ta_pc in /* | ./* | ../*) ;; *) ta_pc=./$ta_pc ;; esac
+  cat <"$ta_plan" >"$ta_pc" || ta_fail "cannot read $ta_plan"
+  jq -n -R -r "$JQ_BLANK_REASONS" "$ta_pc" >"$ta_tmp/blank" ||
+    ta_fail "the reasons were not checked: jq failed on $ta_plan"
+  # The paths go through ENVIRON, not -v, which would read a backslash in them as an escape.
+  TA_D=$ta_d TA_DATE=$ta_date TA_ITEMS=$ta_tmp/items TA_BLANK=$ta_tmp/blank awk -F '\t' '
+    BEGIN { d = ENVIRON["TA_D"]; date = ENVIRON["TA_DATE"]; items = ENVIRON["TA_ITEMS"]
+            bf = ENVIRON["TA_BLANK"]
+            while ((r = (getline b < bf)) > 0) blank[b] = 1
+            if (r < 0) { print "triage-apply did NOT run: the blank reasons were not read" > "/dev/stderr"; err = 1; exit 1 }
+            close(bf) }
+    function bad(m) { printf "triage-apply did NOT run: line %d: %s\n", NR, m > "/dev/stderr"; err = 1 }
+    /^$/ { next }
+    {
+      if (NF > 3) { bad("the reason holds a tab"); next }
+      if (NF != 3) { bad("want id, label and reason, tab-separated"); next }
+      if ($1 !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) bad("the id is not a bead id")
+      if ($2 != "spec-blocked" && $2 != "not-slingable") bad("the label is not spec-blocked or not-slingable")
+      if ($3 !~ /[^[:space:]]/ || (NR in blank)) bad("the reason is blank")
+      # Case-insensitive: triage-<id>.txt for abc and ABC is one file on APFS by default.
+      k = tolower($1)
+      if (k in seen) bad("the id, letter case ignored, is on an earlier line")
+      seen[k] = 1
+      n++; id[n] = $1; lb[n] = $2; why[n] = $3
+    }
+    END {
+      if (err) exit 1
+      if (n == 0) { print "triage-apply did NOT run: the plan has no line" > "/dev/stderr"; exit 1 }
+      for (i = 1; i <= n; i++) {
+        f = d "/triage-" id[i] ".txt"
+        printf "Triage %s (/bead-prep): %s\n", date, why[i] > f
+        close(f)
+        printf "%s\t%s\n", id[i], lb[i] > items
+      }
+    }' "$ta_pc" || exit 1
+  : >"$ta_tmp/record"
+  while IFS=$ta_tab read -r ta_id ta_label; do
+    ta_cf=$ta_d/triage-$ta_id.txt
+    ta_cnt0=0
+    if ! ta_state "$ta_id" "$ta_label" "$ta_cf" "$ta_d/guard-triage-$ta_id.json"; then
+      ta_l="skipped: $ta_why"
+      ta_c=$ta_l
+    elif [ "$ta_st" != ok ]; then
+      ta_l="skipped: $ta_st"
+      ta_c=$ta_l
+    else
+      if [ "$ta_lab" = y ]; then
+        ta_l=already
+      else
+        ta_write label "$ta_id" "$ta_label" "$ta_cf" 0
+        ta_l=$ta_res
+      fi
+      case $ta_l in
+        already | written)
+          if ! ta_state "$ta_id" "$ta_label" "$ta_cf" "$ta_d/before-triage-$ta_id.json"; then
+            ta_c="skipped: $ta_why"
+          elif [ "$ta_st" != ok ]; then
+            ta_c="skipped: $ta_st"
+          elif [ "$ta_cnt" -gt 0 ]; then
+            ta_c=already
+          else
+            ta_write comment "$ta_id" "$ta_label" "$ta_cf" "$ta_cnt0"
+            ta_c=$ta_res
+          fi
+          ;;
+        *) ta_c="not run: the label is not on the bead after its write" ;;
+      esac
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$ta_id" "$ta_label" "$ta_l" "$ta_c" "$ta_cnt0" >>"$ta_tmp/record"
+    printf 'triage-apply: %s: label %s; comment %s\n' "$ta_id" "$ta_l" "$ta_c" >&2
+  done <"$ta_tmp/items"
+  # The read-back: an exit status says a write ran, not that the change is there.
+  : >"$ta_tmp/out"
+  while IFS=$ta_tab read -r ta_id ta_label ta_l ta_c ta_cnt0; do
+    if [ "$ta_l" = written ] || [ "$ta_c" = written ]; then
+      if ta_state "$ta_id" "$ta_label" "$ta_d/triage-$ta_id.txt" "$ta_d/after-triage-$ta_id.json"
+      then
+        if [ "$ta_l" = written ]; then
+          if [ "$ta_lab" = y ]; then ta_l=present; else ta_l="missing: the label is not on the bead"; fi
+        fi
+        if [ "$ta_c" = written ]; then
+          if [ "$ta_cnt" -gt "$ta_cnt0" ]; then ta_c=present
+          else ta_c="missing: $ta_cnt comments match the file, $ta_cnt0 before the write"; fi
+        fi
+      else
+        [ "$ta_l" != written ] || ta_l="not read back: $ta_why"
+        [ "$ta_c" != written ] || ta_c="not read back: $ta_why"
+      fi
+    fi
+    ta_done=n
+    case "$ta_l:$ta_c" in
+      already:already) ta_why="skipped: already has the change" ;;
+      present:present | present:already | already:present) ta_done=y ta_why='' ;;
+      *)
+        if [ "$ta_l" = "$ta_c" ]; then ta_why=$ta_l
+        else
+          case $ta_l in
+            present | already) ta_why="comment: $ta_c" ;;
+            *) ta_why="label: $ta_l" ;;
+          esac
+        fi
+        ;;
+    esac
+    printf '%s\t%s\t%s\t%s\n' "$ta_id" "$ta_label" "$ta_done" "$ta_why" >>"$ta_tmp/out"
+  done <"$ta_tmp/record"
+  if [ "$ta_ran" -gt 0 ]; then
+    echo "triage-apply: $ta_ran writes ran; the guard is the read before each, not enforced at write time, so a claim made in the gap is not caught" >&2
+  fi
+  # Not a did-NOT-run line: the writes have run by now, and only the table is lost.
+  cat "$ta_tmp/out" || {
+    echo "triage-apply: the writes ran, but printing the result failed; read the beads back" >&2
+    exit 1
+  }
+}
+
+# Step 5's Pass H: each spec-blocked bead's decision state,
+# read from `bd show --json --include-comments` output, slurped, so several arrays from one
+# xargs run read as one list. It writes nothing and runs no bd. A line is an event when it
+# sits in the notes or a comment:
+#   - a decision: `Decided <YYYY-MM-DD> by the owner`, at the start of the line;
+#   - an application of the label: a line starting `Triage <date>`, `Released <date>` or
+#     `Scope cap <date>`, or any other line naming spec-blocked, except a decision and this
+#     pass's own `Unblocked <date> (/bead-prep)` comment. The match is case-insensitive and
+#     takes `spec` and `block` or `blocked`, not followed by a letter, with any run of dashes
+#     (U+2010 HYPHEN, an en or em dash), a minus sign, format characters (a soft hyphen, a
+#     zero-width space), underscores or whitespace between them, `spec-block`, `specblocked`
+#     and `_spec-blocked_` included, because a line reading `Spec-Blocked again`, or
+#     `spec‐blocked` as pasted rich text gives it, is an application a narrower test would
+#     miss, and a missed application is what makes a stale decision read H1 (found in
+#     review). It takes every line the old
+#     `spec[-_ ]blocked` took except one where a letter follows `blocked`, so it can only move
+#     a bead out of H1. The letter rule keeps `the spec blocks this` out; `the spec block
+#     below` still counts, which can only keep a bead spec-blocked. A homoglyph, a line break
+#     inside the phrase, or a format character inside a word still passes.
+# An H1 decision that is a comment in the exact form decide-apply writes, `Decided <date> by
+# the owner, in chat (/bead-prep): `, is marked in the source field with `, in this pass's
+# form`. It says the shape, not the author: anyone with ledger access can type that line, and
+# `bd comments add -a` sets any author. A note, which decide-apply never writes, or a line
+# that only mentions (/bead-prep), is not marked. The bead still carries the label, so either
+# this pass's removal failed (the resume path), the label went back on since, or someone else
+# typed the line, and nothing in the ledger records which. The operator reads the bead to
+# tell them apart (SKILL.md's Pass H), as for every other H1.
+# A line in the description, design or acceptance criteria is no event: it was there at filing,
+# with the label. Two events are ordered only where they share a source: by their place in the
+# notes (appended in order), or by created_at among comments. **A note and a comment are never
+# ordered against each other**, because the only thing to compare is a date a bead's author
+# typed against one bd stamped in UTC: a note reading `Decided 2099-12-31 by the owner` would
+# otherwise order after every comment, and a note dated on a US evening after a comment stamped
+# the next day UTC would read as a decision after the application
+# (`AGENTS.md`: bd stamps UTC, so a bead can read a day ahead). Unordered is not "after", so it
+# is not H1. H1 is a bead with a decision after every application, the newest such decision
+# quoted, with its source. Newest is by date: a note's is
+# the first YYYY-MM-DD in its text, a comment's the day of its created_at. On one day a
+# comment beats a note and the later stamp beats the earlier, and two notes keep their read
+# order; between days a note's typed date ranks it, even against a later note, so a
+# mistyped date can quote a superseded line. That compares a note against a comment, which
+# the H1 test above never does: it picks which line to quote among decisions already judged
+# H1, and never makes or unmakes an H1, so a typed `Decided 2099-12-31` note can win the
+# quote but not the H1. The two
+# dates are on different clocks, a note's local and a comment's UTC, and a comment's own
+# typed date plays no part, so between sources "newest" can be a day out. H2 is any
+# other bead that states a question: a title starting `Decide`, a line saying "decide
+# whether", "either … or" or "option(s)", or the first line under a `Decisions`, `What to
+# decide` or `Options` heading. `none` states no question.
+# `skip` is a bead that is not open, is assigned, or no longer carries spec-blocked: nothing is
+# written to it. Every field is cut to 200 characters, each control a space, so a tab in bead
+# text cannot add a field to the TSV.
+#
+# A read whose comments are missing or are not a list is refused, as JQ_TRIAGE_STATE refuses
+# one: read without `--include-comments`, every
+# application recorded as a comment would be absent and a stale decision in the notes would
+# read H1. A bead with no comments at all passes only beside a comment_count of 0, the shape
+# `bd show --json --include-comments` prints for one (read 2026-10-31, the readback's `listed`).
+# A comment whose created_at is missing, empty or not YYYY-MM-DDTHH:MM:SSZ with each field
+# in range, a trailing newline included, is refused too, naming its bead, and so is a comment that is not an
+# object: comments are ordered by comparing that text, which
+# is the instant's order only in that one shape, and every stamp read off this repo's ledger
+# on 2026-11-09 was in it. An offset or a fractional second would misorder two comments
+# silently. The refusal covers every bead read, skip beads too, and stops the whole review.
+# shellcheck disable=SC2016  # jq's text, not the shell's
+JQ_DECIDE_REVIEW='def str: if type == "string" then . else "" end;
+  def cut: .[0:200] | gsub("[[:cntrl:]]"; " ");
+  def lines: split("\n") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0));
+  def decided: test("^Decided [0-9]{4}-[0-9]{2}-[0-9]{2} by the owner\\b");
+  def ours: test("^Unblocked [0-9]{4}-[0-9]{2}-[0-9]{2} \\(/bead-prep\\)");
+  def applies: ((decided or ours) | not)
+    and test("(?i)^(Triage|Released|Scope cap) [0-9]{4}-[0-9]{2}-[0-9]{2}\\b|spec[[:space:]\\p{Pd}\\p{Cf}\\x{2212}_]*block(ed)?(?!\\p{L})");
+  def mine: .src == "comment"
+    and (.text | test("^Decided [0-9]{4}-[0-9]{2}-[0-9]{2} by the owner, in chat \\(/bead-prep\\): "));
+  def after($a; $b):
+    if $a.src != $b.src then null
+    elif $a.src == "note" then $a.ord > $b.ord
+    else ([$a.ts, $a.ord] > [$b.ts, $b.ord]) end;
+  def stamped: type == "string"
+    and test("^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z\\z");
+  def newness: if .src == "note"
+    then [(.text | match("[0-9]{4}-[0-9]{2}-[0-9]{2}").string), ""]
+    else [.ts[0:10], .ts] end;
+  def qline: test("(?i)\\bdecide whether\\b|\\beither\\b.*\\bor\\b|\\boptions?\\b");
+  def qhead: test("(?i)^#{1,6}\\s*(decisions?|what to decide|options?)\\b");
+  def questions: . as $l | [range(0; length) as $i | $l[$i]
+    | if qhead then ($l[$i + 1] // empty | select((test("^#") or decided) | not))
+      elif (decided | not) and qline then . else empty end];
+  if any(.[]; type != "array") then error("bd show printed something other than a list") else . end
+  | [.[][]]
+  | if any(.[]; type != "object" or (.id | type) != "string") then error("a bead has no id") else . end
+  | (first(.[] | select(((.comments | type) == "array"
+      or (.comments == null and .comment_count == 0)) | not)) // null) as $bad
+  | if $bad != null then
+      error("bd show printed no comments list for \($bad.id); read it with --include-comments")
+    else . end
+  | (first(.[] | . as $b | (.comments // [])[]
+      | select(type != "object") | $b.id) // null) as $nob
+  | if $nob != null then
+      error("a comment on \($nob) is not an object, so its comments cannot be ordered")
+    else . end
+  | (first(.[] | . as $b | (.comments // [])[]
+      | select(.created_at | stamped | not) | $b.id) // null) as $odd
+  | if $odd != null then
+      error("a comment on \($odd) has a created_at that is not YYYY-MM-DDTHH:MM:SSZ, so its comments cannot be ordered")
+    else . end
+  | length as $n
+  | "beads\t\($n)",
+    ([.[] | . as $b
+      | ((.notes | str) | lines | to_entries
+         | map({src: "note", ord: .key, who: "note", text: .value})) as $nv
+      | ([(.comments // []) | to_entries[] | .key as $k
+          | (.value.created_at | str) as $ts
+          | (.value.author | str) as $who
+          | (.value.text | str) | lines | to_entries[]
+          | {src: "comment", ord: ($k * 100000 + .key), ts: $ts,
+             who: ("comment by " + (if $who == "" then "nobody named" else $who end)),
+             text: .value}]) as $cv
+      | ($nv + $cv) as $ev
+      | [$ev[] | select(.text | decided)] as $ds
+      | [$ev[] | select(.text | applies)] as $as
+      | ($ds | map(. as $d | select(all($as[]; after($d; .) == true)))
+         | to_entries | max_by((.value | newness) + [.key]) | .value) as $h1
+      | ([(.title | str) | select(test("^Decide\\b"))]
+         + ([(.description, .design, .acceptance_criteria, .notes) | str | lines | questions[]])
+         + ([(.comments // [])[] | .text | str | lines | questions[]])) as $qs
+      | ([(.description, .design, .acceptance_criteria, .notes) | str | lines[]]
+         + [(.comments // [])[] | .text | str | lines[]]
+         | map(select(test("(?i)\\brecommend") and (decided | not))) | first) as $rec
+      | ($ds | last) as $dn
+      | ([(.description, .design, .acceptance_criteria) | str | lines[]]
+         | map(select(decided)) | last) as $dd
+      | (if $dn == null then
+           (if $dd == null then "no owner decision recorded"
+            else "a Decided line sits in the description, not the notes or comments, so it has no place in the order: \($dd)" end)
+         else ([$as[] | select(after($dn; .) != true)] | last) as $a
+           | if $a == null then "no owner decision recorded"
+             elif after($dn; $a) == false then "the label was applied after the decision: \($a.text)"
+             else "the decision is not ordered against: \($a.text)" end end) as $why
+      | "P\(.priority // "?")" as $p
+      | if .status != "open" then {r: 3, f: ["skip", .id, "not open (\(.status | str))"]}
+        elif (.assignee // "") != "" then {r: 3, f: ["skip", .id, "assigned"]}
+        elif ((.labels // [] | if type == "array" then . else [] end) | index("spec-blocked")) == null
+          then {r: 3, f: ["skip", .id, "no spec-blocked label"]}
+        elif $h1 != null then
+          {r: 0, f: ["H1", .id, $p, $h1.text,
+             (($as | last | .text) // "no line in the notes or comments applied it"),
+             ($h1.who + (if $h1 | mine then ", in this pass'"'"'s form" else "" end))]}
+        elif ($qs | length) > 0 then {r: 1, f: ["H2", .id, $p, $qs[0], ($rec // "-"), $why]}
+        else {r: 2, f: ["none", .id, $p, $why]} end
+      | . + {p: ($b.priority // 9), id: $b.id}]
+     | sort_by(.r, .p, .id)[] | .f | map(str | cut) | join("\t"))'
+
+dv_fail() { echo "decide-review did NOT run: $1" >&2; exit 1; }
+
+cmd_decide_review() {
+  [ "$#" = 1 ] || usage_error "decide-review takes <shown.json>"
+  { [ -r "$1" ] && [ -f "$1" ]; } || dv_fail "cannot read $1"
+  command -v jq >/dev/null 2>&1 || dv_fail "no jq"
+  dv_tmp=$(mktemp -d "${TMPDIR:-/tmp}/bead-prep-decide-review.XXXXXX") || dv_fail "mktemp failed"
+  trap 'rm -rf "$dv_tmp"' EXIT
+  trap 'rm -rf "$dv_tmp"; exit 130' INT
+  trap 'rm -rf "$dv_tmp"; exit 143' TERM
+  trap 'rm -rf "$dv_tmp"; exit 129' HUP
+  dv_in=$1
+  case $dv_in in /* | ./* | ../*) ;; *) dv_in=./$dv_in ;; esac
+  jq -s -r "$JQ_DECIDE_REVIEW" "$dv_in" >"$dv_tmp/out" 2>"$dv_tmp/err" ||
+    dv_fail "$(head -n 1 "$dv_tmp/err" | LC_ALL=C tr -d '\000-\010\013-\037\177')"
+  cat "$dv_tmp/out" || dv_fail "writing the result failed"
+}
+
+# Step 7's Group H as one batch, triage-apply's loop with
+# its two writes the other way round: the comment that records the decision first, then the
+# removal of spec-blocked, so a bead never loses the label without the decision beside it.
+#   - The plan is <decide.tsv>, written by the Write tool: id TAB kind TAB text a line, the
+#     kind `asked` for an answer the owner gave in this chat (H2) or `recorded` for a decision
+#     already on the bead (H1), the text the owner's choice or the quoted decision line. The
+#     whole file is checked before any write, as triage-apply's is: a plan that fails writes
+#     nothing and runs no bd. awk then writes each comment to <dir>/decide-<id>.txt:
+#     `Decided <date> by the owner, in chat (/bead-prep): <text>` for asked, and
+#     `Unblocked <date> (/bead-prep): spec-blocked no longer applies; the owner's decision is
+#     already recorded: <text>` for recorded, which claims no new decision and no removal this
+#     run has yet made. decide-review leaves that comment out of the lines that applied the
+#     label, so a re-run after a failed removal reads each kind its own way. A `recorded` bead
+#     was H1, and the Unblocked comment adds no application, so it reads H1 again, whatever
+#     source the application had. An `asked` bead was H2, or none with the owner's choice
+#     stated in chat, and its new decision is a comment, so it reads H1 where the label's
+#     application was a comment or is not recorded at all, and as it did before where it was
+#     a note, since a note and a comment are never ordered against each other. The text is
+#     the plan's, so for a
+#     `recorded` line awk also writes it raw to text-<id>.txt in the script's own scratch
+#     directory, not <dir>, where `decide-text-<id>.txt` would be the comment file of a bead
+#     whose id starts `text-` (found in review), and the first
+#     guard read checks the bead holds it: see da_holds. An
+#     `asked` line is not checked, since its text is the owner's answer in this chat, which is
+#     not on the bead yet.
+#   - The guard, before each write, as triage-apply's: <dir>/before-decide-<id>.json before the
+#     comment and <dir>/guard-decide-<id>.json before the label. A bead not open, assigned, or
+#     no longer carrying spec-blocked is skipped, and nothing is written to it: a bead outside
+#     this pass's scope must not be given a comment saying the owner decided something, which
+#     a later run would read as evidence. So is a `recorded` bead that does not hold the
+#     plan's text, `skipped: the bead does not hold that decision`, since that comment is
+#     what a later decide-review reads as this pass's own. The label is removed only when the
+#     second read shows the comment on the bead.
+#   - The lock rule and the re-read of a failed write are triage-apply's.
+#   - The read-back, <dir>/after-decide-<id>.json: the comment counts as present as
+#     triage-apply's does, and the label as removed when it is not on the bead.
+# Output, one line per plan line: `<id> TAB <kind> TAB <y|n> TAB <why not>`. Progress on
+# stderr, `decide-apply: <id>: writing comment` or `writing unlabel` before each write, and
+# `decide-apply: <id>: comment ...; label ...` once the bead's writes are done.
+da_fail() { echo "decide-apply did NOT run: $1" >&2; exit 1; }
+
+# Whether a bead holds a `recorded` line's text: one line of
+# its notes or of a comment, each trimmed at both ends as JQ_TRIAGE_STATE's text check trims,
+# that is a `Decided <date> by the owner` line, decide-review's own `decided` test, and equals
+# the plan's text trimmed. Every H1 row quotes such a line, so the test refuses a slip that
+# copies an H2 row's question or recommendation, or any other line the bead holds. A line
+# also matches in the form decide-review prints it, cut to 200 characters with each control a
+# space, since SKILL.md says to copy the text from that row; so a plan text that is the first
+# 200 characters of a longer line passes. Text that trims to nothing matches no line. The text
+# is read by --rawfile, never from a command line. The read is the first guard's, already
+# checked by JQ_TRIAGE_STATE to be one bead with a list of comments. One membership test on
+# the bead the plan names, not decide-review's projection over again, so a decision the label
+# was applied after still passes it.
+# shellcheck disable=SC2016  # jq's text, not the shell's
+JQ_DECIDE_HOLDS='def t: gsub("^\\s+|\\s+$"; "");
+  def str: if type == "string" then . else "" end;
+  ($v | t) as $w
+  | [.[][0] | (.notes | str), ((.comments // [])[] | .text | str)
+     | split("\n")[] | t
+     | select(length > 0 and test("^Decided [0-9]{4}-[0-9]{2}-[0-9]{2} by the owner\\b"))
+     | select(. == $w or (.[0:200] | gsub("[[:cntrl:]]"; " ") | t) == $w)]
+  | if $w != "" and length > 0 then "y" else "n" end'
+
+# da_holds <id> <json file>: returns 0 when the bead holds $ta_tmp/text-<id>.txt's text;
+# otherwise sets da_why and returns 1.
+da_holds() {
+  if ! da_h=$(jq -s -r --rawfile v "$ta_tmp/text-$1.txt" "$JQ_DECIDE_HOLDS" "$2" \
+       2>"$ta_errf"); then
+    da_why="the decision was not checked: $(ta_err1)"
+    return 1
+  fi
+  [ "$da_h" = y ] && return 0
+  da_why="the bead does not hold that decision"
+  return 1
+}
+
+cmd_decide_apply() {
+  [ "$#" = 3 ] || usage_error "decide-apply takes <decide.tsv> <date> <dir>"
+  ta_name=decide-apply
+  da_plan=$1
+  ta_date=$2
+  ta_d=$3
+  [ -r "$da_plan" ] || da_fail "cannot read $da_plan"
+  { [ -d "$ta_d" ] && [ -w "$ta_d" ]; } || da_fail "$ta_d is not a writable directory"
+  case $ta_d in /* | ./* | ../*) ;; *) ta_d=./$ta_d ;; esac
+  case $ta_date in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+    *) da_fail "the date is not YYYY-MM-DD" ;;
+  esac
+  command -v jq >/dev/null 2>&1 || da_fail "no jq"
+  command -v bd >/dev/null 2>&1 || da_fail "no bd"
+  ta_tmp=$(mktemp -d "${TMPDIR:-/tmp}/bead-prep-decide.XXXXXX") || da_fail "mktemp failed"
+  trap 'rm -rf "$ta_tmp"' EXIT
+  trap 'rm -rf "$ta_tmp"; exit 130' INT
+  trap 'rm -rf "$ta_tmp"; exit 143' TERM
+  trap 'rm -rf "$ta_tmp"; exit 129' HUP
+  ta_tab=$(printf '\t')
+  ta_errf=$ta_tmp/err
+  ta_ran=0
+  TA_D=$ta_d TA_DATE=$ta_date TA_ITEMS=$ta_tmp/items TA_TMP=$ta_tmp awk -F '\t' '
+    BEGIN { d = ENVIRON["TA_D"]; date = ENVIRON["TA_DATE"]; items = ENVIRON["TA_ITEMS"]
+            tmp = ENVIRON["TA_TMP"] }
+    function bad(m) { printf "decide-apply did NOT run: line %d: %s\n", NR, m > "/dev/stderr"; err = 1 }
+    /^$/ { next }
+    {
+      if (NF > 3) { bad("the text holds a tab"); next }
+      if (NF != 3) { bad("want id, kind and text, tab-separated"); next }
+      if ($1 !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) bad("the id is not a bead id")
+      if ($2 != "asked" && $2 != "recorded") bad("the kind is not asked or recorded")
+      if ($3 !~ /[^[:space:]]/) bad("the text is blank")
+      # Case-insensitive: decide-<id>.txt and text-<id>.txt for abc and ABC are one file each
+      # on APFS by default.
+      k = tolower($1)
+      if (k in seen) bad("the id, letter case ignored, is on an earlier line")
+      seen[k] = 1
+      n++; id[n] = $1; kd[n] = $2; txt[n] = $3
+    }
+    END {
+      if (err) exit 1
+      if (n == 0) { print "decide-apply did NOT run: the plan has no line" > "/dev/stderr"; exit 1 }
+      for (i = 1; i <= n; i++) {
+        f = d "/decide-" id[i] ".txt"
+        if (kd[i] == "asked") printf "Decided %s by the owner, in chat (/bead-prep): %s\n", date, txt[i] > f
+        else printf "Unblocked %s (/bead-prep): spec-blocked no longer applies; the owner'"'"'s decision is already recorded: %s\n", date, txt[i] > f
+        close(f)
+        if (kd[i] == "recorded") {
+          f = tmp "/text-" id[i] ".txt"
+          printf "%s\n", txt[i] > f
+          close(f)
+        }
+        printf "%s\t%s\n", id[i], kd[i] > items
+      }
+    }' "$da_plan" || exit 1
+  : >"$ta_tmp/record"
+  while IFS=$ta_tab read -r ta_id da_kind; do
+    da_cf=$ta_d/decide-$ta_id.txt
+    if ! ta_state "$ta_id" spec-blocked "$da_cf" "$ta_d/before-decide-$ta_id.json"; then
+      da_c="skipped: $ta_why"
+      da_l=$da_c
+    elif [ "$ta_st" != ok ]; then
+      da_c="skipped: $ta_st"
+      da_l=$da_c
+    elif [ "$ta_lab" = n ]; then
+      da_c="skipped: no spec-blocked label"
+      da_l=$da_c
+    elif [ "$da_kind" = recorded ] && ! da_holds "$ta_id" "$ta_d/before-decide-$ta_id.json"; then
+      da_c="skipped: $da_why"
+      da_l=$da_c
+    else
+      if [ "$ta_cnt" -gt 0 ]; then
+        da_c=already
+      else
+        ta_write comment "$ta_id" spec-blocked "$da_cf" 0
+        da_c=$ta_res
+      fi
+      case $da_c in
+        already | written)
+          if ! ta_state "$ta_id" spec-blocked "$da_cf" "$ta_d/guard-decide-$ta_id.json"; then
+            da_l="skipped: $ta_why"
+          elif [ "$ta_st" != ok ]; then
+            da_l="skipped: $ta_st"
+          elif [ "$ta_cnt" -le 0 ]; then da_l="not run: the comment is not on the bead"
+          elif [ "$ta_lab" = n ]; then
+            da_l=already
+          else
+            ta_write unlabel "$ta_id" spec-blocked "$da_cf" 0
+            da_l=$ta_res
+          fi
+          ;;
+        *) da_l="not run: the comment is not on the bead after its write" ;;
+      esac
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$ta_id" "$da_kind" "$da_c" "$da_l" >>"$ta_tmp/record"
+    printf 'decide-apply: %s: comment %s; label %s\n' "$ta_id" "$da_c" "$da_l" >&2
+  done <"$ta_tmp/items"
+  # The read-back: an exit status says a write ran, not that the change is there.
+  : >"$ta_tmp/out"
+  while IFS=$ta_tab read -r ta_id da_kind da_c da_l; do
+    if [ "$da_c" = written ] || [ "$da_l" = written ]; then
+      if ta_state "$ta_id" spec-blocked "$ta_d/decide-$ta_id.txt" "$ta_d/after-decide-$ta_id.json"
+      then
+        if [ "$da_c" = written ]; then
+          if [ "$ta_cnt" -gt 0 ]; then da_c=present
+          else da_c="missing: $ta_cnt comments match the file, 0 before the write"; fi
+        fi
+        if [ "$da_l" = written ]; then
+          if [ "$ta_lab" = n ]; then da_l=present; else da_l="missing: spec-blocked is still on the bead"; fi
+        fi
+      else
+        [ "$da_c" != written ] || da_c="not read back: $ta_why"
+        [ "$da_l" != written ] || da_l="not read back: $ta_why"
+      fi
+    fi
+    da_done=n
+    case "$da_c:$da_l" in
+      already:already) da_why="skipped: already has the change" ;;
+      present:present | present:already | already:present) da_done=y da_why='' ;;
+      *)
+        if [ "$da_c" = "$da_l" ]; then da_why=$da_c
+        else
+          case $da_c in
+            present | already) da_why="label: $da_l" ;;
+            *) da_why="comment: $da_c" ;;
+          esac
+        fi
+        ;;
+    esac
+    printf '%s\t%s\t%s\t%s\n' "$ta_id" "$da_kind" "$da_done" "$da_why" >>"$ta_tmp/out"
+  done <"$ta_tmp/record"
+  if [ "$ta_ran" -gt 0 ]; then
+    echo "decide-apply: $ta_ran writes ran; the guard is the read before each, not enforced at write time, so a claim made in the gap is not caught" >&2
+  fi
+  cat "$ta_tmp/out" || {
+    echo "decide-apply: the writes ran, but printing the result failed; read the beads back" >&2
+    exit 1
+  }
+}
+
+# Step 5's Pass G: a review of the blocks edges already in the
+# ledger, which suggests edges for a human to remove or retype and writes nothing. Its inputs:
+#   - <blocked.json>, `bd list --limit 0 --json`: every bead that is not closed, with its
+#     dependencies typed. An edge counts when its type is blocks and both ends are in that
+#     list; an edge to a closed head holds nothing and is not counted.
+#   - <dir>/head-<id>.json, one `bd show --json --include-comments` per head, and
+#     <dir>/dependents.json, the dependents' reads batched by xargs. A bead with no read, or
+#     a read that answers with another id, is `unread`, and the reasons that need its text
+#     or comments are not judged for its edges.
+#   - <edge-footprint.tsv>, `bead-prep footprint` over <blocked.json>; <dispatchable.tsv>,
+#     step 4's; <merge-read.txt>, step 1.2's, and yes or no for whether that read ran.
+# The four reasons, each with the line that decides it:
+#   - stalled-head: the head carries spec-blocked, needs-spec, not-slingable or needs-land, or
+#     is in_progress with no merge-read row. With the merge read not run, an in_progress head
+#     is `unjudged`, never stalled: a read that did not run is not an empty one.
+#   - no-shared-work: both footprints name files, they share none, and no line of either
+#     bead's text says the order matters. A strong phrase counts on any line ("once … lands",
+#     "needs … first", "builds on", "blocked on/by", "waits on/for", "depends on"); a bare
+#     "after" or "before" only on a line naming the other bead, by its full id or the part
+#     after the prefix where that holds a letter and 3 or more characters, each as a word of
+#     its own, since most beads use the words about something else.
+#   - stale-chain: the dependent has a Group C comment (starting `Chain `, holding
+#     `(/bead-prep)`) naming a file both beads name by whole path, and fewer than 5 beads
+#     name that file by whole path: the dispatchable ones, the beads read here that carry
+#     such a comment for it, and the heads of those beads' edges, since a chain's first bead
+#     has no comment and leaves the dispatchable list once it starts. With a seventh argument,
+#     `narrowed`, the dispatchable list holds one topic's beads (--label), so the count would
+#     be too low: no stale-chain is judged and the list is not read. An edge the reason
+#     would have read, one whose dependent's chain comment names a file both beads name,
+#     gets an `unjudged TAB <dependent> TAB <head> TAB stale-chain: …` line instead of
+#     `kept`, beside any suggestion it has. The other
+#     three reasons read the whole edge list, which --label does not narrow, so they run.
+#   - cycle: the head reaches the dependent along blocks edges; every bead on the cycle, its
+#     strongly connected set, is named.
+# The ready count is the dependent, when it is open and this edge is its last open blocker.
+# Output: `edges TAB <n>`, then per edge one `suggest TAB <dependent> TAB <head> TAB <reason>
+# TAB <ready count> TAB <ready ids or -> TAB <quote>` line per reason, or one `kept TAB
+# <dependent> TAB <head> TAB <why>`; then `unjudged` and `unread` lines. Ids come from the JSON
+# only, and only in the bead-id shape; a quote is cut to 200 characters with control
+# characters and tabs made spaces.
+# shellcheck disable=SC2016  # jq's text, not the shell's
+JQ_DEP_IDS='def ok: type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]*$");
+  (map(select(.id | ok) | {key: .id, value: true}) | from_entries) as $o
+  | [.[] | .id as $i | (.dependencies // [])[] | select(.type == "blocks" and .issue_id == $i)
+     | select(($i | ok) and (.depends_on_id | ok) and ($o[.depends_on_id] // false))
+     | ("head\t" + .depends_on_id), ("dependent\t" + $i)] | unique[]'
+# shellcheck disable=SC2016  # jq's text, not the shell's
+JQ_DEP_REVIEW='def ok: type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]*$");
+  def list: split(",") | map(select(length > 0));
+  def clean: gsub("[[:cntrl:]]"; " ") | .[0:200];
+  def esc: gsub("(?<c>[.+*?()\\[\\]{}|^$\\\\])"; "\\\(.c)");
+  def bounded($s): test("(^|[^A-Za-z0-9._-])" + ($s | esc) + "($|[^A-Za-z0-9_-]|\\.(?![A-Za-z0-9]))");
+  def names($id): ($id | sub("^.*-"; "")) as $short
+    | bounded($id) or (($short | test("[A-Za-z]") and length >= 3) and bounded($short));
+  # The footprint'"'"'s path boundaries, the classes written in another order so the suite'"'"'s
+  # broken copies of JQ_FOOTPRINT still find their text there once.
+  def pathin($f): test("(^|[^-./_A-Za-z0-9])" + ($f | esc) + "(?:$|[^-/_A-Za-z0-9])");
+  def lines: [.title, .description, .design, .acceptance_criteria, .notes, ((.comments // [])[] | .text)]
+    | map(select(type == "string")) | join("\n") | split("\n")
+    | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0));
+  def order($o): lines | map(select(
+      test("(?i)(\\bonce\\b[^.]*\\blands?\\b|\\bneeds?\\b[^.]*\\bfirst\\b|\\bbuilds? on\\b|\\bblocked (on|by)\\b|\\bwaits? (on|for)\\b|\\bdepends? on\\b)")
+      or (test("(?i)\\b(after|before)\\b") and names($o))));
+  def chainlines: [(.comments // [])[] | .text // "" | select(test("^\\s*Chain ") and contains("(/bead-prep)"))];
+  ($shown | map(select(type == "object" and (.id | ok)) | {key: .id, value: .}) | from_entries) as $S
+  | (map(select(.id | ok) | {key: .id, value: .}) | from_entries) as $O
+  | ($fp | split("\n") | map(select(length > 0) | split("\t")
+      | {key: .[0], value: {all: ((.[2] // "") | list),
+                            whole: (((.[2] // "") | list) - ((.[3] // "") | list) - ((.[4] // "") | list))}})
+      | from_entries) as $F
+  | ($disp | split("\n") | map(select(length > 0) | split("\t")
+      | {id: .[0], whole: (((.[2] // "") | list) - ((.[3] // "") | list) - ((.[4] // "") | list))})) as $D
+  | ($mr | split("\n") | map(select(length > 0) | split(" ")[0])) as $M
+  | [.[] | .id as $i | (.dependencies // [])[] | select(.type == "blocks" and .issue_id == $i) | {d: $i, h: .depends_on_id}] as $raw
+  | ([$raw[] | select((.d | ok) and (.h | ok) and $O[.h] != null)] | unique) as $E
+  | ([$raw[] | select(((.d | ok) and (.h | ok)) | not)] | unique | length) as $bad
+  | ($E | group_by(.d) | map({key: .[0].d, value: map(.h)}) | from_entries) as $A
+  | def reach($x): {seen: [], todo: [$x]}
+      | until(.todo | length == 0;
+          .todo[0] as $n | .todo |= .[1:]
+          | if IN($n; .seen[]) then . else .seen += [$n] | .todo += ($A[$n] // []) end)
+      | .seen;
+    ([$E[] | .d, .h] | unique | map({key: ., value: reach(.)}) | from_entries) as $R
+  | ([$S[] | {id, cl: chainlines} | select(.cl | length > 0)]) as $C
+  | def chained($f): [$C[] | select(any(.cl[]; pathin($f)) and IN($f; ($F[.id].whole // [])[])) | .id];
+    def count($f): chained($f) as $c
+      | ([$D[] | select(IN($f; .whole[])) | .id] + $c
+         + [$E[] | select(IN(.d; $c[])) | .h | select(IN($f; ($F[.].whole // [])[]))]) | unique | length;
+  (["edges", ((($E | length) + $bad) | tostring)] | @tsv),
+  (if $bad > 0 then ["unread", "-", "\($bad) blocks edges whose id is not a bead id"] | @tsv else empty end),
+  ($E[] | .d as $d | .h as $h | $O[$h] as $H
+   | (($H.labels // []) - (($H.labels // []) - ["spec-blocked", "needs-spec", "not-slingable", "needs-land"])) as $sl
+   | ($F[$d].all // []) as $fd | ($F[$h].all // []) as $fh
+   | ($fd - ($fd - $fh)) as $both
+   | (if $S[$d] != null and $S[$h] != null then [($S[$d] | order($h)[]), ($S[$h] | order($d)[])] else null end) as $ord
+   | (($S[$d] // {}) | chainlines) as $dcl
+   | [($F[$d].whole // [])[] | . as $f | select(IN($f; ($F[$h].whole // [])[]) and any($dcl[]; pathin($f)))] as $cf
+   | [$cf[] | {f: ., n: count(.)} | select(.n < 5)] as $stale
+   | (if $O[$d].status == "open" and (($A[$d] - [$h]) | length) == 0 then [$d] else [] end) as $ready
+   | [(if ($sl | length) > 0 then {r: "stalled-head", q: "\($h) carries \($sl | join(", "))"}
+       elif $H.status == "in_progress" and $ran == "yes" and (IN($h; $M[]) | not)
+       then {r: "stalled-head", q: "\($h) is in_progress with no merge-read row"}
+       else empty end),
+      (if $ord != null and ($ord | length) == 0 and ($fd | length) > 0 and ($fh | length) > 0 and ($both | length) == 0
+       then {r: "no-shared-work", q: "\($d) names \($fd | join(",")); \($h) names \($fh | join(",")); no line says the order matters"}
+       else empty end),
+      (if $narrowed != "yes" and ($stale | length) > 0
+       then ($stale[0].f) as $f
+         | {r: "stale-chain", q: "\([$dcl[] | select(pathin($f))][0] | split("\n")[0] | gsub("^\\s+"; "")) | \($stale | map("\(.n) beads name \(.f) by whole path") | join("; "))"}
+       else empty end),
+      (if IN($d; $R[$h][]) then {r: "cycle", q: "cycle: \([$R[$d][] | select(IN($d; $R[.][]))] | sort | join(" "))"} else empty end)] as $why
+   | (if $narrowed == "yes" and ($cf | length) > 0
+      then [["unjudged", $d, $h, "stale-chain: the dispatchable list is narrowed by --label"]] else [] end) as $nj
+   | if ($why | length) > 0
+     then ($why[] | ["suggest", $d, $h, .r, ($ready | length | tostring), (if ($ready | length) > 0 then $ready | join(",") else "-" end), (.q | clean)]),
+          $nj[]
+     elif ($nj | length) > 0 then $nj[]
+     else ["kept", $d, $h,
+           ((if ($both | length) > 0 then "shares \($both | join(","))"
+             elif $ord == null then "not read"
+             elif ($ord | length) > 0 then "order: \($ord[0])"
+             elif ($fd | length) == 0 then "\($d) names no file"
+             elif ($fh | length) == 0 then "\($h) names no file"
+             else "no reason found" end) | clean)] end
+   | @tsv),
+  ($E[] | select($O[.h].status == "in_progress" and $ran != "yes")
+   | ["unjudged", .d, .h, "\(.h) is in_progress and the merge read did not run"] | @tsv),
+  ([$E[] | .d, .h] | unique[] | select($S[.] == null) | ["unread", ., "no bd show read answered with this id"] | @tsv)'
+
+dr_fail() { echo "dep-review did NOT run: $1" >&2; exit 1; }
+
+cmd_dep_review() {
+  [ "$#" = 6 ] || [ "$#" = 7 ] || usage_error \
+    "dep-review takes <blocked.json> <dir> <edge-footprint.tsv> <dispatchable.tsv> <merge-read.txt> <yes|no> [narrowed]"
+  case $6 in
+    yes | no) ;;
+    *) usage_error "dep-review's sixth argument is yes or no, whether the merge read ran" ;;
+  esac
+  # Narrowed, the dispatchable list is one topic's (--label), so it is not read at all.
+  dr_nar=no
+  dr_disp=$4
+  if [ "$#" = 7 ]; then
+    [ "$7" = narrowed ] || usage_error "dep-review's seventh argument, when given, is narrowed"
+    dr_nar=yes
+    dr_disp=/dev/null
+  fi
+  for f in "$1" "$3" "$dr_disp" "$5"; do
+    [ -r "$f" ] || dr_fail "cannot read $f"
+  done
+  [ -d "$2" ] || dr_fail "$2 is not a directory"
+  # As footprint's: a zero-byte list is a read that failed, not an empty ledger.
+  [ -s "$1" ] || dr_fail "$1 is empty"
+  command -v jq >/dev/null 2>&1 || dr_fail "no jq"
+  dr_tmp=$(mktemp -d "${TMPDIR:-/tmp}/bead-prep-dep-review.XXXXXX") || dr_fail "mktemp failed"
+  trap 'rm -rf "$dr_tmp"' EXIT
+  trap 'rm -rf "$dr_tmp"; exit 130' INT
+  trap 'rm -rf "$dr_tmp"; exit 143' TERM
+  trap 'rm -rf "$dr_tmp"; exit 129' HUP
+  dr_rc=0
+  jq -r "$JQ_DEP_IDS" "$1" >"$dr_tmp/ids" || dr_rc=$?
+  [ "$dr_rc" = 0 ] || dr_fail "jq exited $dr_rc on $1"
+  # Each read on its own, so one a jq cannot parse costs only its bead, which reads as unread.
+  : >"$dr_tmp/shown.jsonl"
+  dr_tab=$(printf '\t')
+  while IFS=$dr_tab read -r dr_kind dr_id; do
+    [ "$dr_kind" = head ] || continue
+    dr_f=$2/head-$dr_id.json
+    [ -r "$dr_f" ] || continue
+    if jq -c 'if type == "array" then .[] else . end' "$dr_f" >"$dr_tmp/one" 2>/dev/null; then
+      cat "$dr_tmp/one" >>"$dr_tmp/shown.jsonl"
+    fi
+  done <"$dr_tmp/ids"
+  if [ -r "$2/dependents.json" ] &&
+     jq -c 'if type == "array" then .[] else . end' "$2/dependents.json" >"$dr_tmp/one" 2>/dev/null
+  then
+    cat "$dr_tmp/one" >>"$dr_tmp/shown.jsonl"
+  fi
+  jq -r --slurpfile shown "$dr_tmp/shown.jsonl" --rawfile fp "$3" --rawfile disp "$dr_disp" \
+    --rawfile mr "$5" --arg ran "$6" --arg narrowed "$dr_nar" "$JQ_DEP_REVIEW" "$1" >"$dr_tmp/out" || dr_rc=$?
+  [ "$dr_rc" = 0 ] || dr_fail "jq exited $dr_rc"
+  cat "$dr_tmp/out" || dr_fail "writing the result failed"
+}
+
+# Step 7's read-back, moved here from the five jq filters
+# SKILL.md once carried inline: after the last write and before the push, one
+# `bd show '<id>' --json --include-comments > '<d>/after-<id>.json'` per bead a write ran on,
+# then one call of this per bead, naming each change that bead's writes made:
+#   label <label>                  the label is on the bead
+#   unlabel <label>                the label is not on the bead, Group H's removal
+#   close <reason.txt>             the bead is closed, its close_reason the file's text
+#   edge <earlier id>              a blocks dependency on <earlier id>
+#   ac <ac.txt>                    acceptance_criteria is the file's text
+#   comment <file.txt> <before.json>
+#                                  one more comment holds the file's text than the read
+#                                  before that write did, since the acnote text is the same
+#                                  for every bead on a date and an older one would pass
+# Text compares with whitespace trimmed from both ends of both sides, nothing inside: the
+# shell's $(cat …) drops a file's trailing newlines, and whether `bd comments add -f` keeps
+# them has not been read. A null labels, dependencies, comments, close_reason, criteria or
+# comment text reads as empty, and so does a labels, dependencies or comments that is not a
+# list. A blank close, ac or comment file is `not read back`, since it would match an empty
+# field. The pre-write read is the strict side: an older matching comment it fails to count
+# would pass as new, so it must hold a comments list, or none with comment_count 0, which is
+# how bd show --json --include-comments prints a bead with no comments (read 2026-10-31). A
+# comment counts only when its text is a string. The file is the one the write read, so no
+# bead text reaches a command line.
+# Output: one `<id> TAB <kind> TAB <what> TAB <verdict>` line per change, in the order given,
+# <what> being the label, the earlier id or the file's base name, and <verdict> `present`,
+# `missing: <what was read>` or `not read back: <why>`. A read that is not one bead with this
+# id (`bd show` failed and left the file empty, printed `[]`, printed more than one bead,
+# answered with another bead, or printed what jq cannot parse) is `not read back` for every
+# change: a verdict, exit 0. Exit 1, with nothing on stdout, is a change's own file
+# unreadable, no jq, a failed mktemp, or jq failing on a field of an unexpected type, such as
+# a close_reason that is a number.
+# shellcheck disable=SC2016  # jq's text, not the shell's
+JQ_READBACK='def t: gsub("^\\s+|\\s+$"; "");
+  def one: if type != "array" then "printed no list" elif length == 0 then "empty"
+    elif length != 1 then "printed more than one bead"
+    elif (.[0] | type) != "object" or .[0].id != $id then "answered with another bead" else "ok" end;
+  def list: if type == "array" then . else [] end;
+  def n($b): [($b.comments | list)[] | objects | select((.text | type) == "string" and (.text | t) == ($w | t))] | length;
+  def listed: (.comments | type) == "array" or (.comments == null and .comment_count == 0);
+  (try ($after | fromjson) catch null) as $a
+  | (if ($after | t) == "" then "bd show printed nothing" else ($a | one) end) as $st
+  | if $st != "ok" then "not read back: \($st)"
+    elif IN($kind; "close", "ac", "comment") and ($w | t) == "" then "not read back: the file is blank"
+    else $a[0] as $b
+    | if $kind == "label" then
+        if IN(($b.labels | list)[]; $arg) then "present"
+        else "missing: labels \($b.labels | list | tojson)" end
+      elif $kind == "unlabel" then
+        if IN(($b.labels | list)[]; $arg) then "missing: labels \($b.labels | list | tojson)"
+        else "present" end
+      elif $kind == "close" then
+        if $b.status == "closed" and (($b.close_reason // "") | t) == ($w | t) then "present"
+        else "missing: status \($b.status), close_reason \($b.close_reason // "" | length) chars, the file \($w | length)" end
+      elif $kind == "edge" then
+        if any(($b.dependencies | list)[]; type == "object" and .id == $arg and .dependency_type == "blocks") then "present"
+        else "missing: dependencies \([($b.dependencies | list)[] | objects | "\(.id) \(.dependency_type)"] | tojson)" end
+      elif $kind == "ac" then
+        if (($b.acceptance_criteria // "") | t) == ($w | t) then "present"
+        else "missing: acceptance_criteria is \($b.acceptance_criteria // "" | length) chars, the file \($w | length)" end
+      else
+        (try ($before | fromjson) catch null) as $p
+        | if ($p | one) != "ok" then "not read back: the pre-write read is not one bead with this id"
+          elif ($p[0] | listed | not) then "not read back: the pre-write read holds no comment list"
+          elif n($b) > n($p[0]) then "present"
+          else "missing: \(n($b)) comments match the file, \(n($p[0])) before the write" end
+      end
+    end
+  | [$id, $kind, $what, .] | map(gsub("[[:cntrl:]]"; " ")) | @tsv'
+
+rb_fail() { echo "readback did NOT run: $1" >&2; exit 1; }
+
+# rb_file <path>: a change's own file, which its write read; one that cannot be read is no check.
+rb_file() { { [ -r "$1" ] && [ -f "$1" ]; } || rb_fail "cannot read $1"; }
+
+cmd_readback() {
+  [ "$#" -ge 3 ] || usage_error "readback takes <id> <after.json> <change>..."
+  rb_id=$1
+  rb_after=$2
+  shift 2
+  case $rb_id in
+    '' | [!A-Za-z0-9]* | *[!A-Za-z0-9._-]*) usage_error "readback's id is not a bead id" ;;
+  esac
+  # Every change is checked before any is read, so a bad call prints nothing.
+  rb_k=0
+  for rb_a in "$@"; do
+    if [ "$rb_k" -gt 0 ]; then rb_k=$((rb_k - 1)); continue; fi
+    case $rb_a in
+      label | unlabel | close | edge | ac) rb_k=1 ;;
+      comment) rb_k=2 ;;
+      *) usage_error "readback: unknown change: $rb_a (label, unlabel, close, edge, ac or comment)" ;;
+    esac
+  done
+  [ "$rb_k" = 0 ] || usage_error "readback: the last change is missing its argument"
+  command -v jq >/dev/null 2>&1 || rb_fail "no jq"
+  rb_tmp=$(mktemp -d "${TMPDIR:-/tmp}/bead-prep-readback.XXXXXX") || rb_fail "mktemp failed"
+  trap 'rm -rf "$rb_tmp"' EXIT
+  trap 'rm -rf "$rb_tmp"; exit 130' INT
+  trap 'rm -rf "$rb_tmp"; exit 143' TERM
+  trap 'rm -rf "$rb_tmp"; exit 129' HUP
+  # The after-read may be missing or empty when its bd show failed; that is a verdict.
+  if [ -r "$rb_after" ] && [ -f "$rb_after" ]; then cp -f "$rb_after" "$rb_tmp/after"
+  else : >"$rb_tmp/after"; fi
+  : >"$rb_tmp/out"
+  while [ "$#" -gt 0 ]; do
+    rb_kind=$1
+    rb_w=/dev/null
+    rb_b=/dev/null
+    case $rb_kind in
+      label | unlabel | edge)
+        rb_arg=$2
+        rb_what=$2
+        case $rb_arg in
+          '' | *[!A-Za-z0-9._:/-]*) usage_error "readback: $rb_kind's argument is not a label or an id" ;;
+        esac
+        shift 2
+        ;;
+      close | ac)
+        rb_file "$2"
+        rb_w=$2
+        rb_arg=''
+        rb_what=${2##*/}
+        shift 2
+        ;;
+      comment)
+        rb_file "$2"
+        rb_file "$3"
+        rb_w=$2
+        rb_b=$3
+        rb_arg=''
+        rb_what=${2##*/}
+        shift 3
+        ;;
+    esac
+    jq -n -r --arg id "$rb_id" --arg kind "$rb_kind" --arg arg "$rb_arg" --arg what "$rb_what" \
+      --rawfile after "$rb_tmp/after" --rawfile w "$rb_w" --rawfile before "$rb_b" \
+      "$JQ_READBACK" >>"$rb_tmp/out" || rb_fail "jq exited on the $rb_kind change"
+  done
+  cat "$rb_tmp/out" || rb_fail "writing the result failed"
+}
+
+[ "$#" -ge 1 ] || usage_error "no subcommand"
+sub=$1
+shift
+case $sub in
+  version) cmd_version "$@" ;;
+  footprint) cmd_footprint "$@" ;;
+  ac-check) cmd_ac_check "$@" ;;
+  triage-apply) cmd_triage_apply "$@" ;;
+  decide-review) cmd_decide_review "$@" ;;
+  decide-apply) cmd_decide_apply "$@" ;;
+  dep-review) cmd_dep_review "$@" ;;
+  readback) cmd_readback "$@" ;;
+  label-check) cmd_label_check "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage_error "unknown subcommand: $sub" ;;
+esac
