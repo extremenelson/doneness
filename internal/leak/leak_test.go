@@ -17,10 +17,12 @@ import (
 	"time"
 )
 
-// TestMain clears CDPATH, which a developer's shell may export: with it
-// set, the guard refuses the bare `cd sub` many tests follow.
+// TestMain clears CDPATH and BASHOPTS, which a developer's shell may
+// export: with either set, the guard may refuse the bare `cd sub` many
+// tests follow.
 func TestMain(m *testing.M) {
 	_ = os.Unsetenv("CDPATH")
+	_ = os.Unsetenv("BASHOPTS")
 	os.Exit(m.Run())
 }
 
@@ -2455,6 +2457,11 @@ func TestUnmarshalNumbersRejectsTrailingText(t *testing.T) {
 	if err := unmarshalNumbers([]byte("{\"a\":1}\n "), &v); err != nil {
 		t.Errorf("trailing whitespace: %v", err)
 	}
+	// Where the decoder has an error of its own, that error is returned.
+	var syn *json.SyntaxError
+	if err := unmarshalNumbers([]byte(`{"a":1} x`), &v); !errors.As(err, &syn) {
+		t.Errorf("trailing x: %v, want the decoder's *json.SyntaxError", err)
+	}
 }
 
 // TestGuardedCoversMonitor: the Monitor tool runs a shell command as Bash
@@ -2479,7 +2486,7 @@ func TestGuardedCoversMonitor(t *testing.T) {
 // skip CDPATH and are followed. CDPATH set by the command itself counts too.
 func TestCdUnderCDPATH(t *testing.T) {
 	t.Setenv("CDPATH", "/elsewhere")
-	for _, c := range []string{"cd sub && bd ready", "cd sub/x && bd create y"} {
+	for _, c := range []string{"cd sub && bd ready", "cd sub/x && bd create y", "cd .hidden && bd ready"} {
 		if got, ok := LedgerDirs(c, "/cwd"); ok {
 			t.Errorf("CDPATH set: LedgerDirs(%q) = %q, want refused", c, got)
 		}
@@ -2494,6 +2501,8 @@ func TestCdUnderCDPATH(t *testing.T) {
 		"cd /r && bd ready":    {"/cwd", "/r"},
 		"cd ~/r && bd ready":   {"/cwd", "/h/r"}, // home, not CDPATH
 		"cd && bd ready":       {"/cwd", "/h"},
+		"cd . && bd ready":     {"/cwd"},
+		"cd .. && bd ready":    {"/cwd", "/"},
 	}
 	for c, want := range follow {
 		got, ok := LedgerDirs(c, "/cwd")
@@ -2527,6 +2536,241 @@ func TestCdUnderCDPATH(t *testing.T) {
 	}
 	if got, ok := LedgerDirs("cd sub && bd ready", "/cwd"); !ok || strings.Join(got, " ") != "/cwd /cwd/sub" {
 		t.Errorf("CDPATH unset: LedgerDirs = %q, %v", got, ok)
+	}
+}
+
+// TestCdRedirectForms: forms that send a cd somewhere other than its first
+// argument are refused. zsh's `cd old new` replaces old with new in $PWD,
+// `cd +N` and `cd -N` pick from the directory stack, zsh reads any other
+// dash word that is no cd flag as a directory, and after `--` a word
+// starting with - is a directory, not a flag.
+func TestCdRedirectForms(t *testing.T) {
+	for _, c := range []string{
+		"cd projA projB && bd create x",
+		"cd -P projA projB && bd create x",
+		"cd -- a b && bd ready",
+		"cd +1 && bd ready",
+		"cd -- -x && bd ready",
+		"cd -- +1 && bd ready",
+		"cd -1 && bd ready",
+		"cd -P -0 && bd ready",
+		"chdir +1 && bd create x", // zsh's chdir is cd
+		"cd -x && bd create x",
+		"cd -1a && bd ready",
+		"cd -e && bd ready", // zsh's cd takes only -q, -s, -L and -P
+		"cd -P -x && bd ready",
+		"CD''PATH=/x; cd sub && bd ready", // quotes do not hide CDPATH
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused", c, got)
+		}
+	}
+	if got, ok := PublishTarget("cd +1 && bd dolt push", "/cwd"); ok {
+		t.Errorf("PublishTarget(cd +1) = %q, want refused", got)
+	}
+	for c, want := range map[string]string{
+		"cd -- /x && bd ready":     "/cwd /x",
+		"chdir sub && bd create x": "/cwd /cwd/sub",
+		"cd -q /x && bd ready":     "/cwd /x",
+		"cd -LP /x && bd ready":    "/cwd /x",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); !ok || strings.Join(got, " ") != want {
+			t.Errorf("LedgerDirs(%q) = %q, %v; want %s", c, got, ok, want)
+		}
+	}
+}
+
+// TestOptionSettingRefusesRelativeCd: shell options can send a relative cd
+// elsewhere (cdable_vars, spelt many ways), so a command that runs any
+// option-setting command (set, setopt, unsetopt, shopt, emulate, or a
+// BASHOPTS or SHELLOPTS assignment) has its relative cd refused, whatever
+// the option. A cd to ./<dir>, ../<dir> or an absolute path is still
+// followed. A shell started with option flags (bash -i, zsh -o name) is
+// refused outright: its options and start-up files are unseen, and an
+// interactive bash's autocd changes directory with no cd word.
+func TestOptionSettingRefusesRelativeCd(t *testing.T) {
+	for _, c := range []string{
+		"set -e; cd sub && bd ready",
+		"set -euo pipefail; cd sub && bd ready",
+		"t=/x; setopt CD_ABLE_VARS; cd t && bd create x",
+		"set -T; cd proj && bd create x",
+		"unsetopt +T; cd proj && bd create x",
+		"setopt -m 'cd?ble*'; cd proj && bd create x",
+		"setopt cd${x}vars; cd proj && bd create x",
+		"shopt -s cd''able_vars; cd proj && bd create x",
+		"emulate zsh -o cdablevars; cd proj && bd create x",
+		"BASHOPTS=cd''able_vars bash -c 'cd proj && bd create x'",
+		"builtin set -o posix; cd proj && bd ready",
+		"zsh -c 'setopt foo; cd proj && bd ready'",
+		// Options set with no option command the guard can name: zsh's
+		// precommand modifiers, its options array, a command name the
+		// shell expands, a backslash-newline the shell drops.
+		"noglob setopt cd_able_vars; cd proj && bd create x",
+		"nocorrect setopt cd_able_vars; cd proj && bd create x",
+		"- setopt cd_able_vars; cd proj && bd create x",
+		"options[cd_able_vars]=on; cd proj && bd create x",
+		"options=(cd_able_vars on); cd proj && bd create x",
+		"s=setopt; $s cd_able_vars; cd proj && bd create x",
+		"$(echo setopt) cd_able_vars; cd proj && bd create x",
+		"\"set\\\nopt\" cd_able_vars; cd proj && bd create x",
+		// BASHOPTS, SHELLOPTS and the start-up files a child shell reads.
+		"BASHOPTS=$v bash -c 'cd proj && bd create x'",
+		"SHELLOPTS=x bash -c 'cd proj && bd create x'",
+		"BASH_ENV=./e bash -c 'cd proj && bd create x'",
+		"ZDOTDIR=./z zsh -c 'cd proj && bd create x'",
+		// A shell with option flags is refused whatever its cd.
+		"bash -i -c 'shopt -s autocd; sub; bd create x'",
+		"bash -lc 'cd /x && bd ready'",
+		"zsh -T -c 'cd /x && bd create x'",
+		"zsh --cdablevars -c 'cd /x && bd create x'",
+		"zsh -o cdablevars -c 'cd /x && bd create x'",
+		"sh -ec 'cd /x && bd ready'",
+		"zsh +o nocdablevars -c 'cd /x && bd create x'",
+		"F=-i; bash $F -c 'cd /x && bd create x'",
+		"exec -l bash -c 'cd /x && bd create x'",
+		"exec -a -zsh zsh -c 'cd /x && bd create x'",
+		"mksh -i -c 'cd /x && bd create x'",
+		"tcsh -f -c 'cd /x && bd create x'",
+		// sudo -i runs the command in the target user's home.
+		"sudo -i bd create x",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused", c, got)
+		}
+	}
+	for c, want := range map[string]string{
+		"set -e; cd ./sub && bd ready":           "/cwd /cwd/sub",
+		"set -e; cd ../sub && bd ready":          "/cwd /sub",
+		"set -e; cd /x && bd ready":              "/cwd /x",
+		"setopt cdablevars; cd . && bd ready":    "/cwd",
+		"zsh -c 'cd sub && bd ready'":            "/cwd /cwd/sub",
+		"bash -c 'cd /x && bd ready'":            "/cwd /x",
+		"timeout 60 bash -c 'cd /x && bd ready'": "/cwd /x",
+		// zsh applies AUTO_CD only to commands read from standard input,
+		// and bash autocd only in an interactive shell, so under `zsh -c`
+		// or `bash -c` a bare name runs no cd.
+		"setopt autocd; sub; bd ready": "/cwd",
+		"cd sub && bd create 'set -e'": "/cwd /cwd/sub",
+		// A partly quoted assignment is still an assignment, so the shell
+		// after it and its script are read.
+		"A=''b bash -c 'cd /x && bd create y'": "/cwd /x",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); !ok || strings.Join(got, " ") != want {
+			t.Errorf("LedgerDirs(%q) = %q, %v; want %s", c, got, ok, want)
+		}
+	}
+}
+
+// TestShellScriptsAndStoredCode: the script a shell runs is found as the
+// shell finds it (past --, flags and -o values), also after a wrapper's
+// flag value (env -u X bash -c); code stored for later (trap, alias,
+// zsh's functions array) is read or counts as option-setting.
+func TestShellScriptsAndStoredCode(t *testing.T) {
+	for _, c := range []string{
+		"zsh -c -o x 'bd create y'",
+		"bash -c -- 'bd create y'",
+		"env -u X bash -c 'bd create y'",
+		"trap 'bd create y' EXIT",
+		"alias b='bd create y'",
+	} {
+		if !MentionsBd(c) {
+			t.Errorf("MentionsBd(%q) = false, want the script read", c)
+		}
+	}
+	for _, c := range []string{
+		"zsh -c -o x 'cd /x && bd create y'",
+		"env -u X bash -c 'cd /x && bd create y'",
+		"sudo -u me bash -c 'cd /x && bd create y'",
+		"csh -c 'cd /x && bd create y'", // csh and fish always read rc files
+		"fish -c 'cd /x; bd create y'",
+		"trap 'setopt cd_able_vars' DEBUG; cd proj && bd create x",
+		"alias s='setopt cd_able_vars'; cd proj && bd create x",
+		"functions[f]=x; cd proj && bd create x",
+		": ${options[cd_able_vars]::=on}; cd proj && bd create x",
+		"sudo -Hi bd create x",
+		"sudo -iu root bd create x",
+		"sudo --logi bd create x",
+		"sudo -D/x bd create x",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused", c, got)
+		}
+	}
+	for c, want := range map[string]string{
+		"bash -c -- 'cd /x && bd ready'":    "/cwd /x",
+		"bash -c \"cd /x && bd create $T\"": "/cwd /x", // a script with a variable is still read
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); !ok || strings.Join(got, " ") != want {
+			t.Errorf("LedgerDirs(%q) = %q, %v; want %s", c, got, ok, want)
+		}
+	}
+}
+
+// TestShellReaderReviewRegressions: forms the dn-2jd rules first misread.
+// A shell script is still read when the shell's flags are not the ones
+// shellScript models (bash --rcfile F, zsh's valueless -O); a cd in a trap
+// or alias body runs later, so it is refused rather than followed; and an
+// -i or -D cluster or --login moves the directory only after sudo, so a
+// search such as rg -i is followed, as is a bd argument named like a shell.
+func TestShellReaderReviewRegressions(t *testing.T) {
+	for _, c := range []string{
+		"bash --rcfile /dev/null -c 'bd create y'",
+		"bash --init-file f -c 'bd create y'",
+		"zsh -O -c 'bd create y'",
+		"zsh -cO 'bd create y'",
+	} {
+		if !MentionsBd(c) {
+			t.Errorf("MentionsBd(%q) = false, want the script read", c)
+		}
+	}
+	for _, c := range []string{
+		"trap 'cd /tmp' EXIT; cd ledger && bd create x",
+		"alias a='cd /tmp'; cd ledger && bd create x",
+		"sudo -u me -E bash -c 'cd /x && bd create y'",
+		"find . -execdir bd ready ;",
+		"/usr/bin/sudo -Hi bd create x",
+		"sudo -HD/x bd create t",                    // -D with its value attached in a cluster
+		"sudo -iuroot1 bd create t",                 // -i, then -u with an attached user
+		"SUDO -i bd create t",                       // a case-insensitive file system runs sudo
+		"trap 'bd -C sub create x' EXIT; cd /other", // runs later, from elsewhere
+		"sudo -g grp -u me bash -c 'cd /x && bd create y'",
+		"env -u A FOO=1 bash -c 'cd /x && bd create y'",
+		"timeout -s KILL 60 bash -c 'cd /x && bd create y'",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused", c, got)
+		}
+	}
+	for _, c := range []string{
+		"rg -i dolt README.md",
+		"grep -rni bd .",
+		"docker run -it dolthub/dolt",
+		"env -i bd ready",
+		"timeout -s KILL 60 bd create fish",
+		"nice -n 5 bd list --label sh",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); !ok || strings.Join(got, " ") != "/cwd" {
+			t.Errorf("LedgerDirs(%q) = %q, %v; want /cwd", c, got, ok)
+		}
+	}
+}
+
+// TestCdUnderBASHOPTS: an exported BASHOPTS holding cdable_vars turns the
+// option on in a child bash, so a relative cd is refused as under CDPATH.
+func TestCdUnderBASHOPTS(t *testing.T) {
+	t.Setenv("BASHOPTS", "checkwinsize:cdable_vars:cmdhist")
+	if got, ok := LedgerDirs("cd sub && bd ready", "/cwd"); ok {
+		t.Errorf("BASHOPTS cdable_vars: LedgerDirs = %q, want refused", got)
+	}
+	if got, ok := PublishTarget("cd sub && bd dolt push", "/cwd"); ok {
+		t.Errorf("BASHOPTS cdable_vars: PublishTarget = %q, want refused", got)
+	}
+	if got, ok := LedgerDirs("cd ./sub && bd ready", "/cwd"); !ok || strings.Join(got, " ") != "/cwd /cwd/sub" {
+		t.Errorf("BASHOPTS cdable_vars: LedgerDirs(cd ./sub) = %q, %v", got, ok)
+	}
+	t.Setenv("BASHOPTS", "checkwinsize:cmdhist")
+	if got, ok := LedgerDirs("cd sub && bd ready", "/cwd"); !ok || strings.Join(got, " ") != "/cwd /cwd/sub" {
+		t.Errorf("BASHOPTS without cdable_vars: LedgerDirs = %q, %v", got, ok)
 	}
 }
 

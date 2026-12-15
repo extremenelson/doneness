@@ -152,7 +152,7 @@ denylist, or one with no patterns, every mode warns once and passes.
 |---|---|
 | `files` | the path and text of every tracked file in the working tree (binary files' text and symlinks skipped) |
 | `commits <revs>...` | the raw commit object (every header, `mergetag` and other extra headers included, and the whole message, past any NUL), paths and added lines of the commits `git rev-list` selects, e.g. `origin/main..HEAD`; every file's bytes are read as text, without textconv. A pattern sees each header line with its keyword (`author Name <email>`, `tree `), but not the object names or timestamps, so a short hex or numeric pattern does not match them at random. A commit with an `encoding` header is scanned again as `git log` re-encodes its people and message to UTF-8 |
-| `beads` | every record of `bd export --all` (comments and memories included), keys and values, and every past version of each current issue from `bd history`, with its committer |
+| `beads` | every record of `bd export --all` (comments and memories included), keys and values, and every past version of each current issue from `bd history`, with its committer. Number values are scanned as bd wrote their digits, so a loose digit pattern such as `\d{4}` can match a number such as an estimate and make the hook and the publish-time guard refuse the push |
 | `pre-push <remote> [<url>]` | git's pre-push hook: what the push would publish: the pushed ref names, annotated tags' text and the commits the remote does not hold yet (read from the URL with `git ls-remote`; without a URL, or where that fails, every commit the pushed refs reach that the remote does not hold at a ref pushed, the failure with a warning); a ref at a tree or blob is refused |
 | `install [--apply \| --check] [--bin <dir>]` | sets up the publish-time ledger guard for the ledger in the current directory (see "At publish time" below) |
 | `hook` | Claude Code PreToolUse hook for Bash and Monitor, an early warning and not a guarantee: blocks any `bd`, `bops` or `dolt` command it sees while bd auto-push is on, and lets a ledger publish it sees run only on its own and only after a clean `beads` scan |
@@ -374,12 +374,12 @@ is blocked, whatever flags or quoting surround it (`bd backup sync`,
 is a `dolt_push` in SQL, a word the guard cannot read where bd takes its
 subcommand (`bd $S`, `bd "$(echo sync)"`), any such word given to `dolt`,
 `bd sql` reading its query from a variable, a file (`-f`, `--file`) or a `<`
-redirect, and a command
-that only mentions a publish, such as a commit message: write that text to a
-file and use `git commit -F`. A `bd`, `bops` or `dolt` word counts wherever it
-stands, so `xargs -I {} bd …`, `sudo -u me bd …` and `find -exec bd …` are
-seen; so is a command name the shell would expand (`$BD`). A plain mention
-such as `rg dolt README.md` costs only the auto-push check below.
+redirect, and a command that only mentions a publish, such as a commit
+message: write that text to a file and use `git commit -F`. A `bd`, `bops`
+or `dolt` word counts wherever it stands, so `xargs -I {} bd …`,
+`sudo -u me bd …` and `find -exec bd …` are seen; so is a command name the
+shell would expand (`$BD`). A plain mention such as `rg dolt README.md`
+costs only the auto-push check below.
 
 While auto-push is on (an unset `dolt.auto-push` counts as on), the hook
 blocks every `bd`, `bops` or `dolt` command except the `bd config` command
@@ -387,10 +387,37 @@ that turns it off. It checks each ledger the command may write, following
 `cd <dir>` and `-C <dir>`; a directory that does not exist yet has no ledger.
 It blocks a command that names a ledger in a way it cannot follow: `--db`,
 `--global`, `--database`, `--data-dir`, a `BEADS_` variable set anywhere
-(`export BEADS_DIR=…` included), `pushd`, `cd -`, a relative `cd <dir>`
-while `CDPATH` is set in the hook's environment or the command mentions
-`CDPATH`, zsh's `cdpath`, or `cdable_vars` anywhere (write `cd ./<dir>`),
-or a wrapper that changes directory (`env -C`, `sudo -D`, `find -execdir`).
+(`export BEADS_DIR=…` included), `pushd`, `cd -`, zsh's `cd +N`, `cd -N`
+and `cd old new` (any `cd` given two words, so `cd sub >/dev/null`
+too, until the hook reads redirects), a `cd` word starting with `-`
+other than `-L`, `-P`, or zsh's `-q` and `-s`, such as bash's `cd -e`
+(zsh reads `cd -x` as a directory), a `cd` or a relative `-C` in the
+body of a `trap` or an `alias`, which runs later, a shell started with
+any option flag (`bash -i`, `bash -l`, `zsh -o name`, `zsh -c -o name`, a
+flag in a variable, or a login shell through `exec -l`; `-c` alone is
+fine) or after a wrapper given a flag (`sudo -u me bash`,
+`nice -n 5 sh`), any `csh`, `tcsh` or `fish`, whose start-up files and
+option syntax the hook does not model, or a wrapper that changes
+directory (`env -C`, `sudo -D`, `sudo -i` or `--login` in any cluster
+or abbreviation, `find -execdir`). It reads `chdir` as `cd`, and zsh's
+`noglob`, `nocorrect` and `-` as wrappers.
+
+Shell options can send a relative `cd` elsewhere (`cdable_vars` sends
+`cd name` to `$name`), and they have too many spellings to read one by
+one. So the hook does not try: it refuses a relative `cd <dir>` (one not
+starting with `/`, `~`, `./` or `../`) whenever the same command runs
+any command that sets options, whatever the option: `set` (even
+`set -e`), `setopt`, `unsetopt`, `shopt` or `emulate`, a command whose
+name the shell expands (`$s`, `$(…)`), which may be any of them, or an
+assignment to zsh's `options` or `functions` array (`options[name]=on`,
+`functions[f]=…`); it reads the body of a `trap` or an `alias` as a
+command too. It does the same while `CDPATH` is set in the hook's
+environment or an exported `BASHOPTS` there holds
+`cdable_vars`, and when the command mentions `CDPATH`, zsh's `cdpath`,
+`cdable_vars`, `BASHOPTS`, `SHELLOPTS`, `BASH_ENV` or `ZDOTDIR`
+anywhere. Write `cd ./<dir>` or an absolute path instead. A command that
+only mentions one of these in text, such as a bead's title, is blocked
+too: put that text in a file.
 
 Without the publish-time guard, people pushing the ledger by hand run
 `doneness leak beads && bd dolt push`.
@@ -415,15 +442,24 @@ the guard was in place is already public. What the checks do not see:
   and release events, branch and merge request names); arguments fed through
   stdin or `find` (`echo sync | xargs bd`); SQL that builds its push at run
   time (split quotes, `PREPARE`, a query piped in); a script on stdin
-  (`bash <<<`, `| sh`) or an alias; a quoted `"bd"` behind a wrapper's flag
-  value; a glob or brace expansion forming a word; `env -S`; a `BEADS_DIR`
+  (`bash <<<`, `| sh`) or an alias set outside the command; a quoted
+  `"bd"` behind a wrapper's flag value; a glob or brace expansion forming
+  a word; `env -S`; a `BEADS_DIR`
   set in the shell's profile, or a `CDPATH` set there but not in the
-  hook's environment, or `cdable_vars` turned on there; `bd init` in the
+  hook's environment, or `cdable_vars` turned on there (zsh reads
+  `.zshenv` on every run, `-c` included, and bash reads an inherited
+  `BASH_ENV`); a login shell started through zsh's `ARGV0=-bash`; `..`
+  resolved through a symlink under `set -P`, `cd -P` or zsh's
+  `chase_dots`, which the hook reads as text; `bd init` in the
   same command; another tool, a script or Makefile the command runs, a
   file it sources (`. ./env.sh`, which can set `CDPATH`), or a second
-  agent between the scan and the push. A `-C` path through a symlink is read as text, not followed. The
-  publish-time guard does not depend on the command text and covers all of
-  these.
+  agent between the scan and the push. A `-C` path through a symlink is
+  read as text, not followed. zsh's `AUTO_CD` set in a profile is not a
+  miss: zsh applies it only to commands read from standard input, not
+  under `zsh -c` as Claude Code runs them (zshoptions(1), and checked).
+  bash applies `autocd` only in an interactive shell, which takes a
+  flag (`bash -i`) the hook refuses. The publish-time guard does not
+  depend on the command text and covers all of these.
 - The publish-time guard covers the remotes `install` found, in the global
   git config. It does not cover a Dolt remote added later (run `install`
   again; `--check` notices), a remote that is not a git remote (DoltHub,
@@ -431,9 +467,10 @@ the guard was in place is already public. What the checks do not see:
   unguarded), or a push run with the global config bypassed
   (`GIT_CONFIG_GLOBAL`, another `HOME`) or with a rewritten push URL.
   There, only the hook's scan runs, which neither checks Dolt tags nor
-  commits that hold wisp table data. `--check` reads the global rules; it does not ask git what a push from
-  Dolt's cache repository resolves to, so a `pushurl` or a longer matching
-  rule in another config goes unnoticed. git matches `pushInsteadOf` as a
+  commits that hold wisp table data. `--check` reads the global rules; it
+  does not ask git what a push from Dolt's cache repository resolves to,
+  so a `pushurl` or a longer matching rule in another config goes
+  unnoticed. git matches `pushInsteadOf` as a
   prefix, so the rule also catches pushes to a URL that starts with the
   ledger's (`…/repo.git-old`), and the helper refuses those. It
   guards against mistakes, not against someone removing the rule. It scans
