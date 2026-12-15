@@ -301,7 +301,10 @@ and refuses the push. Delete a tag with `dolt tag -d <name>`, run in
 `.beads/embeddeddolt/<db>`. With `dolt`, the guard also counts the
 branches itself, not only through bd, and refuses when `dolt` has another
 branch checked out than bd, since a `dolt` of another version than bd's
-embedded Dolt may then not read the database as bd does. It verifies only
+embedded Dolt may then not read the database as bd does. A push refused
+for another branch, a tag or a wisp commit still has the branch bd reads
+scanned, and any findings are printed with the refusal, so they are not
+learned of only once the refusal is cleared. It verifies only
 an embedded-mode ledger (`dolt_mode` `embedded` or
 unset in `metadata.json`), and refuses a push from any other. Like every
 `beads` scan, it also refuses when the scan may have seen less than the

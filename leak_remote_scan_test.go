@@ -443,6 +443,38 @@ func TestRemoteHelperScanBudgetReportsFindings(t *testing.T) {
 	}
 }
 
+// A scope refusal is the push's refusal even where the scan that follows it
+// runs out of budget: the user is told of the branch to delete, not only of
+// the budget, and of what the scan found before it stopped.
+func TestRemoteHelperScopeRefusalOutlivesTheBudget(t *testing.T) {
+	f := newPushFixture(t)
+	gitDir := filepath.Join(f.root, ".beads/embeddeddolt/tt/.dolt/git-remote-cache/h/repo.git")
+	if err := os.MkdirAll(gitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_DIR", gitDir)
+	old := pushScanBudget
+	pushScanBudget = time.Second
+	t.Cleanup(func() { pushScanBudget = old })
+	calls := 0
+	inner := pushBdWith("planted zebrafish-42", &calls, `{"branches":["main","wip"],"current":"main"}`)
+	slow := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if len(args) > 2 && args[2] == "history" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return inner(ctx, dir, args...)
+	}
+	var stdout, stderr bytes.Buffer
+	err := remoteHelper([]string{"origin", "file://" + filepath.Join(t.TempDir(), "remote.git")}, f.list, helperStdin(t), &stdout, &stderr, slow)
+	if code(err) != 2 || !strings.Contains(stderr.String(), "branches besides main (wip)") || !strings.Contains(stderr.String(), "tt-1 notes:1") {
+		t.Fatalf("remoteHelper = %v, want the branch refusal and the finding:\n%s", err, &stderr)
+	}
+	if strings.Contains(stderr.String(), "zebrafish") {
+		t.Errorf("the refusal repeats the denylisted text:\n%s", &stderr)
+	}
+}
+
 // helperStdin is git's side of a connect session, as a file remoteHelper
 // can read.
 func helperStdin(t *testing.T) *os.File {
@@ -703,6 +735,143 @@ func TestScanForPushRefusesOtherRefs(t *testing.T) {
 	useDolt(historyDolt(`{}`))
 	if out, err := f.scan(t, pushBd("fine", &calls)); err != nil {
 		t.Fatalf("scan with one branch and no tags = %v:\n%s", err, out)
+	}
+}
+
+// scopeDolt is historyDolt for a ledger whose scope query answers row, so a
+// tag, a second branch or a wisp commit can be refused while the rest of the
+// scan reads the history as usual.
+func scopeDolt(row string) leak.DoltRunner {
+	inner := historyDolt(`{}`)
+	return func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if strings.Contains(args[len(args)-1], "dolt_tags") {
+			return []byte(`{"rows": [` + row + `]}`), nil
+		}
+		return inner(ctx, dir, args...)
+	}
+}
+
+// A ledger refused for what a push would carry beyond the branch the scan
+// reads (another branch, a tag, a wisp commit) is still scanned, so its
+// findings are reported with the refusal rather than after the user has
+// cleared it. The refusal is the error, nothing is cached, and a ledger with
+// no findings prints no report.
+func TestScanForPushScopeRefusalReportsFindings(t *testing.T) {
+	cases := []struct {
+		name, branches, row, want string
+	}{
+		{name: "bd branch", branches: `{"branches":["main","wip"],"current":"main"}`, want: "branches besides main (wip)"},
+		{name: "dolt branch", row: `{"tag_count":0,"wisp_commits":0,"branch_count":2,"active_branch":"main"}`, want: "counts 2 branch(es)"},
+		{name: "tag", row: `{"tag_count":1,"wisp_commits":0,"branch_count":1,"active_branch":"main"}`, want: "1 tag(s)"},
+		{name: "wisp commit", row: `{"tag_count":0,"wisp_commits":3,"branch_count":1,"active_branch":"main"}`, want: "3 commit(s) that hold wisp table data"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			branches := c.branches
+			if branches == "" {
+				branches = `{"branches":["main"],"current":"main"}`
+			}
+			for _, notes := range []string{"planted zebrafish-42", "fine"} {
+				f := newPushFixture(t)
+				if c.row != "" {
+					useDolt(scopeDolt(c.row))
+				}
+				calls := 0
+				out, err := f.scan(t, pushBdWith(notes, &calls, branches))
+				if err == nil || errors.Is(err, errFound) || !strings.Contains(err.Error(), c.want) {
+					t.Fatalf("%s: scan = %v, want the refusal %q", notes, err, c.want)
+				}
+				var scope *leak.ScopeRefusal
+				if !errors.As(err, &scope) {
+					t.Errorf("%s: the refusal %v is not a ScopeRefusal", notes, err)
+				}
+				if notes == "fine" {
+					if strings.Contains(out, "ledger push refused") {
+						t.Errorf("a clean ledger refused for its scope printed a report:\n%s", out)
+					}
+				} else {
+					for _, s := range []string{"1 finding(s)", "tt-1 notes:1: matches denylist line", "before the scan stopped", "rewritten out of the history"} {
+						if !strings.Contains(out, s) {
+							t.Errorf("the scope refusal's report lacks %q:\n%s", s, out)
+						}
+					}
+				}
+				if strings.Contains(out+err.Error(), "zebrafish") {
+					t.Errorf("the refusal repeats the denylisted text: %v\n%s", err, out)
+				}
+				if entries, _ := os.ReadDir(filepath.Join(f.state, "doneness", "leak-push")); len(entries) != 0 {
+					t.Error("a scope refusal was cached")
+				}
+			}
+		})
+	}
+}
+
+// A scope refusal whose scan stops part way says so, without the text the
+// stop names, since the ledger may hold more than it reports.
+func TestScanForPushScopeRefusalWarnsOfAStoppedScan(t *testing.T) {
+	f := newPushFixture(t)
+	calls := 0
+	inner := pushBdWith("fine", &calls, `{"branches":["main","wip"],"current":"main"}`)
+	broken := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if len(args) > 2 && args[2] == "history" {
+			return nil, errors.New("bd failed on zebrafish-42")
+		}
+		return inner(ctx, dir, args...)
+	}
+	out, err := f.scan(t, broken)
+	var scope *leak.ScopeRefusal
+	if !errors.As(err, &scope) || !strings.Contains(out, "did not finish, so it may hold more") {
+		t.Fatalf("scan = %v, want the refusal and the stop warning:\n%s", err, out)
+	}
+	if strings.Contains(out+err.Error(), "zebrafish") {
+		t.Errorf("the warning repeats the denylisted text: %v\n%s", err, out)
+	}
+}
+
+// bd's branch list refuses before dolt is checked against bd's branch, so
+// the scan that follows reads with bd alone, never with that dolt, and says
+// the Dolt history went unscanned.
+func TestScanForPushBdBranchRefusalScansWithoutDolt(t *testing.T) {
+	f := newPushFixture(t)
+	useDolt(func(context.Context, string, ...string) ([]byte, error) {
+		t.Error("dolt ran after a refusal made before it was checked")
+		return nil, errors.New("unchecked dolt")
+	})
+	calls := 0
+	out, err := f.scan(t, pushBdWith("planted zebrafish-42", &calls, `{"branches":["main","wip"],"current":"main"}`))
+	var scope *leak.ScopeRefusal
+	if !errors.As(err, &scope) || scope.DoltChecked() || !strings.Contains(out, "tt-1 notes:1: matches denylist line") {
+		t.Fatalf("scan = %v, want the branch refusal and the finding:\n%s", err, out)
+	}
+	if !strings.Contains(out, "Dolt history was not scanned") {
+		t.Errorf("no warning that the Dolt history went unscanned:\n%s", out)
+	}
+}
+
+// A refusal that leaves the scan unable to vouch for what it reads, such as
+// bd reading another directory than the one pushing, is not a scope refusal:
+// the ledger is not scanned and nothing is reported.
+func TestScanForPushNoScanWhereTheScopeIsUnknown(t *testing.T) {
+	f := newPushFixture(t)
+	calls := 0
+	inner := pushBd("planted zebrafish-42", &calls)
+	elsewhere := func(ctx context.Context, dir string, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "--sandbox --readonly where --json" {
+			return json.Marshal(map[string]string{"database_path": t.TempDir()})
+		}
+		if len(args) > 2 && args[2] == "export" {
+			t.Error("the ledger was scanned though bd reads another directory")
+		}
+		return inner(ctx, dir, args...)
+	}
+	out, err := f.scan(t, elsewhere)
+	var scope *leak.ScopeRefusal
+	if err == nil || errors.As(err, &scope) || !strings.Contains(err.Error(), "another directory") {
+		t.Fatalf("scan = %v, want the directory refusal", err)
+	}
+	if strings.Contains(out, "ledger push refused") {
+		t.Errorf("a refusal with the scope unknown printed a report:\n%s", out)
 	}
 }
 

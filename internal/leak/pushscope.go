@@ -247,6 +247,28 @@ func IsolateSnapshot(snap, db string) error {
 	return nil
 }
 
+// ScopeRefusal is a PushScope refusal of what a push would carry beyond the
+// branch the scan reads: another branch, a tag, or a commit that holds wisp
+// data. bd still reads the database the push publishes, so the push guard
+// scans it anyway and reports its findings with the refusal. Any other
+// PushScope error (bd reading another directory, a dolt CLI that reads the
+// database differently, output that cannot be read) leaves the scan unable
+// to vouch for what it reads, and is not one. Its text has been through
+// SafeErr where it names anything.
+type ScopeRefusal struct {
+	err error
+	// doltUnchecked: the refusal came before the dolt CLI was checked
+	// against bd's branch, so the scan must not read with it.
+	doltUnchecked bool
+}
+
+func (e *ScopeRefusal) Error() string { return e.err.Error() }
+func (e *ScopeRefusal) Unwrap() error { return e.err }
+
+// DoltChecked reports whether PushScope checked, before refusing, that the
+// dolt CLI has bd's branch checked out, so the scan may read Dolt with it.
+func (e *ScopeRefusal) DoltChecked() bool { return !e.doltUnchecked }
+
 // PushScope refuses a ledger whose Dolt database holds anything a push could
 // publish besides the branch bd has checked out: another branch, a tag, or a
 // commit that holds wisp tables. The scan does not vouch for wisps' history,
@@ -296,8 +318,9 @@ func PushScope(ctx context.Context, dir, dbDir string, d *Denylist, bd BdRunner,
 		// A merged branch still exists, and bd cannot delete one, so the
 		// way out is the dolt CLI.
 		// SafeErr too: a pattern can match across the joined names.
-		return d.SafeErr(fmt.Errorf("the ledger's Dolt database has branches besides %s (%s), and a push can publish them unscanned; "+
-			"delete them first with the dolt CLI (dolt branch -d <name>, or -D for an unmerged branch, run in the ledger's .beads/embeddeddolt/%s)", d.name(*br.Current), strings.Join(others, ", "), d.name(filepath.Base(dbDir))))
+		return &ScopeRefusal{err: d.SafeErr(fmt.Errorf("the ledger's Dolt database has branches besides %s (%s), and a push can publish them unscanned; "+
+			"delete them first with the dolt CLI (dolt branch -d <name>, or -D for an unmerged branch, run in the ledger's .beads/embeddeddolt/%s)", d.name(*br.Current), strings.Join(others, ", "), d.name(filepath.Base(dbDir)))),
+			doltUnchecked: true}
 	}
 	if dolt == nil {
 		return nil
@@ -344,16 +367,16 @@ func PushScope(ctx context.Context, dir, dbDir string, d *Denylist, bd BdRunner,
 		return fmt.Errorf("the dolt CLI counts %d branch(es) in the ledger's Dolt database where bd has one checked out, so the two do not read it alike; "+
 			"use a dolt of the version bd embeds", n)
 	} else if n > 1 {
-		return d.SafeErr(fmt.Errorf("the dolt CLI counts %d branch(es) in the ledger's Dolt database where bd lists only %s, so a push can publish what the scan did not read; "+
-			"delete every other branch with the dolt CLI (dolt branch -d <name>, or -D for an unmerged branch, run in the ledger's .beads/embeddeddolt/%s)", n, d.name(*br.Current), db))
+		return &ScopeRefusal{err: d.SafeErr(fmt.Errorf("the dolt CLI counts %d branch(es) in the ledger's Dolt database where bd lists only %s, so a push can publish what the scan did not read; "+
+			"delete every other branch with the dolt CLI (dolt branch -d <name>, or -D for an unmerged branch, run in the ledger's .beads/embeddeddolt/%s)", n, d.name(*br.Current), db))}
 	}
 	if n := *row.TagCount; n > 0 {
-		return d.SafeErr(fmt.Errorf("the ledger's Dolt database has %d tag(s), and a push can publish them unscanned; "+
-			"delete them first with the dolt CLI (dolt tag -d <name>, run in the ledger's .beads/embeddeddolt/%s)", n, db))
+		return &ScopeRefusal{err: d.SafeErr(fmt.Errorf("the ledger's Dolt database has %d tag(s), and a push can publish them unscanned; "+
+			"delete them first with the dolt CLI (dolt tag -d <name>, run in the ledger's .beads/embeddeddolt/%s)", n, db))}
 	}
 	if n := *row.WispCommits; n > 0 {
-		return fmt.Errorf("the ledger's Dolt history has %d commit(s) that hold wisp table data, which bd keeps out of commits "+
-			"(dolt_ignore), and a push would publish them unscanned; the history must be rewritten before a push (see 'Limits' in the doneness README)", n)
+		return &ScopeRefusal{err: fmt.Errorf("the ledger's Dolt history has %d commit(s) that hold wisp table data, which bd keeps out of commits "+
+			"(dolt_ignore), and a push would publish them unscanned; the history must be rewritten before a push (see 'Limits' in the doneness README)", n)}
 	}
 	return nil
 }

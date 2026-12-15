@@ -331,9 +331,9 @@ func TestLedgerGuardEndToEnd(t *testing.T) {
 	// opens the database, so the wisp is created first, and the rule removed
 	// and the wisp committed with dolt before bd runs again. Its later
 	// re-seed commit does not take the wisp out of the history, so every
-	// later push is refused for it before the scan runs: this subtest stays
-	// after every one that expects a finding, and before only those whose
-	// refusal PushScope raises first (another Dolt branch).
+	// later push is refused for it, findings or not: this subtest stays
+	// after every one that expects a finding alone, and before only those
+	// whose refusal PushScope raises first (another Dolt branch).
 	t.Run("committed wisp", func(t *testing.T) {
 		if _, err := exec.LookPath("dolt"); err != nil {
 			t.Skip("dolt not on PATH")
@@ -363,8 +363,8 @@ func TestLedgerGuardEndToEnd(t *testing.T) {
 		}
 	})
 	// Last, since bd cannot delete the branch again: a ledger with a second
-	// Dolt branch is refused before its beads are scanned, because the scan
-	// reads only the checked-out branch.
+	// Dolt branch is refused, because the scan reads only the checked-out
+	// branch, whose findings are still reported with the refusal.
 	t.Run("other dolt branch", func(t *testing.T) {
 		e.mustT(t, e.led, "bd", "branch", "wip")
 		before := e.refs(t)
