@@ -399,3 +399,157 @@ func TestLedgerKey(t *testing.T) {
 		t.Error("a ledger write kept the key")
 	}
 }
+
+func writeLedgerFiles(t *testing.T, root string, files ...string) {
+	t.Helper()
+	for _, p := range files {
+		full := filepath.Join(root, ".beads", p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// bd and Dolt write these while other bd processes run; none holds ledger
+// content, so they stay out of the copy and the key.
+func TestSnapshotSkipsVolatileFiles(t *testing.T) {
+	root := fakeLedger(t)
+	k1, err := LedgerKey(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLedgerFiles(t, root,
+		"bd.sock.startlock", ".exclusive-lock", "daemon.log", "daemon.pid",
+		"dolt-server.log", "dolt-server.port", "dolt-server.activity",
+		"dolt.gate.lock.1", "embeddeddolt/dn/.dolt/temptf/tf1",
+	)
+	k, err := LedgerKey(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k != k1 {
+		t.Errorf("LedgerKey = %s, want %s; volatile files changed the key", k, k1)
+	}
+	// The same shapes inside the Dolt data, and a temptf outside .dolt, are
+	// not bd's runtime files, so they are copied and keyed.
+	writeLedgerFiles(t, root, "embeddeddolt/dn/.dolt/noms/x.log", "temptf/t")
+	if k, err := LedgerKey(root); err != nil || k == k1 {
+		t.Errorf("LedgerKey = %s, %v; files that are not volatile left the key", k, err)
+	}
+	snap, err := Snapshot(root, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	_ = filepath.WalkDir(snap, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			rel, _ := filepath.Rel(snap, p)
+			got = append(got, rel)
+		}
+		return nil
+	})
+	want := []string{
+		".beads/config.yaml",
+		".beads/embeddeddolt/dn/.dolt/noms/manifest",
+		".beads/embeddeddolt/dn/.dolt/noms/vvvvvvvvvvvvvvvvvvv",
+		".beads/embeddeddolt/dn/.dolt/noms/x.log",
+		".beads/temptf/t",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("snapshot holds %q, want %q", got, want)
+	}
+}
+
+func TestInDoltData(t *testing.T) {
+	for rel, want := range map[string]bool{
+		"embeddeddolt/dn/x":      true,
+		"EmbeddedDolt/dn/x":      true,
+		"dolt/dn/x":              true,
+		"other/db/.DOLT/noms/m":  true,
+		"config.yaml":            false,
+		"export-state/s.json":    false,
+		"embeddeddolt.gate.lock": false,
+	} {
+		if got := inDoltData(filepath.FromSlash(rel)); got != want {
+			t.Errorf("inDoltData(%q) = %v, want %v", rel, got, want)
+		}
+	}
+}
+
+// removeDuringWalk makes walkLedger remove victim (relative to .beads) when
+// it reaches the entry at trigger, after the directory listing named both.
+func removeDuringWalk(t *testing.T, root, trigger, victim string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(root, ".beads", victim)); err != nil {
+		t.Fatalf("the victim must exist before the walk: %v", err)
+	}
+	prev := walkVisit
+	fired := false
+	t.Cleanup(func() {
+		walkVisit = prev
+		if !fired {
+			t.Errorf("the walk never reached %s, so %s was not removed mid-walk", trigger, victim)
+		}
+	})
+	walkVisit = func(rel string) {
+		if rel == filepath.FromSlash(trigger) {
+			fired = true
+			if err := os.RemoveAll(filepath.Join(root, ".beads", victim)); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+}
+
+func TestSnapshotFileVanishesMidWalk(t *testing.T) {
+	for _, victim := range []string{"issues.jsonl.tmp", "export-state"} {
+		t.Run(victim, func(t *testing.T) {
+			root := fakeLedger(t)
+			writeLedgerFiles(t, root, "issues.jsonl.tmp", "export-state/s.json")
+			removeDuringWalk(t, root, "config.yaml", victim)
+			snap, err := Snapshot(root, t.TempDir())
+			if err != nil {
+				t.Fatalf("Snapshot = %v; a vanished non-Dolt entry counts as absent", err)
+			}
+			if _, err := os.Stat(filepath.Join(snap, ".beads", "embeddeddolt/dn/.dolt/noms/manifest")); err != nil {
+				t.Errorf("the rest of the ledger was not copied: %v", err)
+			}
+			for _, gone := range []string{"issues.jsonl.tmp", "export-state/s.json"} {
+				_, err := os.Stat(filepath.Join(snap, ".beads", gone))
+				if copied := err == nil; copied == strings.HasPrefix(gone, victim) {
+					t.Errorf("%s copied = %v after %s vanished", gone, copied, victim)
+				}
+			}
+			writeLedgerFiles(t, root, "issues.jsonl.tmp", "export-state/s.json")
+			if _, err := LedgerKey(root); err != nil {
+				t.Errorf("LedgerKey = %v; a vanished non-Dolt entry counts as absent", err)
+			}
+		})
+	}
+}
+
+// A file under the Dolt data directory that vanishes could hold ledger
+// content the scan never sees, so the push is still refused.
+func TestSnapshotDoltFileVanishesMidWalk(t *testing.T) {
+	for _, c := range []struct{ trigger, victim string }{
+		{"embeddeddolt/dn/.dolt/noms/manifest", "embeddeddolt/dn/.dolt/noms/vvvvvvvvvvvvvvvvvvv"},
+		// bd's server-mode data directory, outside any .dolt directory.
+		{"dolt/aa.json", "dolt/zz.json"},
+	} {
+		t.Run(c.victim, func(t *testing.T) {
+			root := fakeLedger(t)
+			writeLedgerFiles(t, root, c.trigger, c.victim)
+			removeDuringWalk(t, root, c.trigger, c.victim)
+			if _, err := Snapshot(root, t.TempDir()); err == nil {
+				t.Error("Snapshot succeeded with a Dolt file gone mid-walk")
+			}
+			writeLedgerFiles(t, root, c.victim)
+			if _, err := LedgerKey(root); err == nil {
+				t.Error("LedgerKey succeeded with a Dolt file gone mid-walk")
+			}
+		})
+	}
+}
