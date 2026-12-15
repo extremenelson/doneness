@@ -737,3 +737,132 @@ func TestLeakInstallReportsWhatIsMissing(t *testing.T) {
 		t.Errorf("check without a denylist = %v:\n%s", err, out)
 	}
 }
+
+// TestLeakInstallWithholdsDenylistedNames checks that install prints no
+// remote name, URL or path the denylist matches, on any of its lines, with
+// --check (a likely CI step) and with --apply.
+func TestLeakInstallWithholdsDenylistedNames(t *testing.T) {
+	installEnv(t)
+	bin := filepath.Join(t.TempDir(), "zebrafish-9", "bin")
+	git, _ := exec.LookPath("git")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+filepath.Dir(git))
+	bd := remotesBd(`[{"name":"zebrafish-1","url":"git+ssh://git@zebrafish-42.example/o/r.git"},` +
+		`{"name":"hub","url":"https://zebrafish-43.example/o/r"},` +
+		`{"name":"bare","url":"git+ssh://zebrafish-44.example"}]`)
+	leaked := func(step, out string) {
+		t.Helper()
+		if strings.Contains(out, "zebrafish") {
+			t.Errorf("%s printed a denylisted name:\n%s", step, out)
+		}
+	}
+
+	out, err := runInstall(t, bd, "--check", "--bin", bin)
+	if code(err) != 1 || !strings.Contains(out, "TO ADD") || !strings.Contains(out, "TO LINK   (path withheld)") ||
+		!strings.Contains(out, "UNGUARDED hub") || !strings.Contains(out, "UNGUARDED bare") {
+		t.Fatalf("check = %v:\n%s", err, out)
+	}
+	leaked("check", out)
+
+	out, err = runInstall(t, bd, "--apply", "--bin", bin)
+	if !strings.Contains(out, "ADDED") || !strings.Contains(out, "LINKED") {
+		t.Fatalf("apply = %v:\n%s", err, out)
+	}
+	leaked("apply", out)
+
+	out, _ = runInstall(t, bd, "--check", "--bin", bin)
+	if !strings.Contains(out, "OK        (name withheld): pushes to (URL withheld)") {
+		t.Errorf("check after apply does not say what it withheld:\n%s", out)
+	}
+	leaked("check after apply", out)
+
+	// Another helper first on PATH, and a link to another binary.
+	other := filepath.Join(t.TempDir(), "zebrafish-5")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, helperName), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", other+string(os.PathListSeparator)+bin+string(os.PathListSeparator)+filepath.Dir(git))
+	link := filepath.Join(bin, helperName)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(other, helperName), link); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runInstall(t, bd, "--check", "--bin", bin)
+	if !strings.Contains(out, "SHADOWED") || !strings.Contains(out, "CONFLICT") || !strings.Contains(out, "(path withheld)") {
+		t.Errorf("check shadowed = %v:\n%s", err, out)
+	}
+	leaked("check shadowed", out)
+
+	// A remote the global config already rewrites elsewhere.
+	if err := exec.Command("git", "config", "--global", "url.zebrafish-7::ssh://h/r.git.pushInsteadOf", "ssh://h/r.git").Run(); err != nil {
+		t.Fatal(err)
+	}
+	out, _ = runInstall(t, remotesBd(`[{"name":"o","url":"git+ssh://h/r.git"}]`), "--check", "--bin", bin)
+	if !strings.Contains(out, "CONFLICT  o:") {
+		t.Errorf("check with a conflicting rule:\n%s", out)
+	}
+	leaked("check with a conflicting rule", out)
+
+	// No remotes: the failure names the working directory.
+	t.Chdir(filepath.Dir(bin))
+	out, _ = runInstall(t, remotesBd(`[]`), "--check", "--bin", bin)
+	if !strings.Contains(out, "no Dolt remote") {
+		t.Errorf("no remotes:\n%s", out)
+	}
+	leaked("no remotes", out)
+
+	// A list that exists but does not load cannot be checked against, so
+	// every name, URL and path is withheld.
+	if err := os.WriteFile(os.Getenv(leak.PathEnv), []byte("zebrafish-[0-9]+\n(unclosed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, _ = runInstall(t, bd, "--check", "--bin", bin)
+	if !strings.Contains(out, "NO LIST") || !strings.Contains(out, "CONFLICT  (path withheld) points at (path withheld), not (path withheld)") ||
+		!strings.Contains(out, "UNGUARDED (name withheld): (URL withheld)") {
+		t.Errorf("check with a list that does not load:\n%s", out)
+	}
+	leaked("check with a list that does not load", out)
+	// An early failure says why its names are withheld, and withholds the
+	// list's own path too.
+	t.Chdir(filepath.Dir(bin))
+	out, err = runInstall(t, remotesBd(`[]`), "--check", "--bin", bin)
+	if code(err) != 2 || !strings.Contains(out, "(path withheld) has no Dolt remote") || !strings.Contains(out, "names withheld, as the denylist did not load") ||
+		strings.Contains(out, os.Getenv(leak.PathEnv)) {
+		t.Errorf("a failure with a list that does not load = %v:\n%s", err, out)
+	}
+	leaked("a failure with a list that does not load", out)
+
+	// With no patterns there is nothing to withhold against.
+	if err := os.WriteFile(os.Getenv(leak.PathEnv), []byte("#only\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := runInstall(t, bd, "--check", "--bin", bin); !strings.Contains(out, "zebrafish-42.example") {
+		t.Errorf("a list with no patterns withheld a name:\n%s", out)
+	}
+}
+
+// TestLeakInstallWithholdsSpanningLine checks that a pattern matching only
+// across a name and the text beside it withholds the whole line, keeping its
+// status, on stdout and in a failure on stderr.
+func TestLeakInstallWithholdsSpanningLine(t *testing.T) {
+	bin := installEnv(t)
+	if err := os.WriteFile(os.Getenv(leak.PathEnv), []byte("origin: pushes\ninstall: the ledger\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
+	if _, err := runInstall(t, bd, "--apply", "--bin", bin); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runInstall(t, bd, "--check", "--bin", bin)
+	if err != nil || !strings.Contains(out, "OK        (line withheld: it matches the denylist)") || strings.Contains(out, "origin: pushes") {
+		t.Errorf("check with a pattern spanning a name = %v:\n%s", err, out)
+	}
+	out, err = runInstall(t, remotesBd(`[]`), "--check", "--bin", bin)
+	if code(err) != 2 || !strings.Contains(out, "doneness leak install: the error is withheld") || strings.Contains(out, "install: the ledger") {
+		t.Errorf("a failure matching the list = %v:\n%s", err, out)
+	}
+}
