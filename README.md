@@ -229,6 +229,15 @@ doneness leak install --apply   # change it
 doneness leak install --check   # exit 1 unless the guard is in place
 ```
 
+Install's report names each remote and the paths it links, so a remote name,
+URL or path the denylist matches is printed as `(name withheld)`,
+`(URL withheld)` or `(path withheld)` (git's own output as
+`(output withheld)`), and `--check` is safe in a public CI
+log. A line that matches only as a whole keeps its status word and reads
+`(line withheld: it matches the denylist)`, and an error that matches is
+withheld whole and says so. With no denylist, or one with no patterns, they print as they are;
+a denylist that exists but does not load withholds every name, URL and path.
+
 For each git remote of the ledger, `--apply` adds a rule to the global git
 config:
 

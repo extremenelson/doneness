@@ -548,9 +548,76 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 		fl.Usage()
 		return exitCode(2)
 	}
-	say := func(format string, a ...any) { _, _ = fmt.Fprintf(stdout, format+"\n", a...) }
+	// The denylist is loaded before anything prints, so a remote's name or
+	// URL, or a path, that it matches can be withheld: install --check is a
+	// likely CI step, and its log may be public. With no list, or one with no
+	// patterns, nothing is withheld. A list that exists but cannot be loaded
+	// (a bad pattern, a read error) cannot be checked against, so every name,
+	// URL and path is withheld, as the push guard does. Either is reported at
+	// the end.
+	if listPath == "" {
+		if p, err := leak.DefaultPath(); err == nil {
+			listPath = p
+		}
+	}
+	d, listErr := leak.Load(listPath)
+	usable := listErr == nil && d.Len() > 0
+	broken := listErr != nil && !errors.Is(listErr, leak.ErrNoDenylist)
+	hide := func(s, what string) string {
+		if s != "" && (broken || usable && d.WithholdPath(s) != s) {
+			return "(" + what + " withheld)"
+		}
+		return s
+	}
+	// An install error is withheld whole, naming the denylist line it
+	// matched; a refusal of a remote's URL withholds only the names in it.
+	hideErr := func(err error) error {
+		switch {
+		case usable:
+			return d.SafeErr(err)
+		case broken:
+			return errors.New("an error that cannot be checked against the denylist (withheld)")
+		}
+		return err
+	}
+	hideRefusal := func(err error) error {
+		switch {
+		case usable:
+			return leak.Withhold(err, d)
+		case broken:
+			return leak.Withhold(err, nil)
+		}
+		return err
+	}
+	// A pattern can match across a name and the text around it, so each
+	// whole line must pass too. A report line keeps its status, the first
+	// statusWidth bytes of every say format, cut at a verb so a name never
+	// enters it.
+	const statusWidth = 10
+	say := func(format string, a ...any) {
+		line := fmt.Sprintf(format, a...)
+		if usable && d.WithholdPath(line) != line {
+			status, _, _ := strings.Cut(format[:min(len(format), statusWidth)], "%")
+			line = fmt.Sprintf("%-*s(line withheld: it matches the denylist)", statusWidth, strings.TrimSpace(status))
+		}
+		_, _ = fmt.Fprintln(stdout, line)
+	}
 	failure := func(format string, a ...any) error {
-		_, _ = fmt.Fprintf(stderr, "doneness leak install: "+format+"\n", a...)
+		line := "doneness leak install: " + fmt.Sprintf(format, a...)
+		switch {
+		case usable && d.WithholdPath(line) != line:
+			line = "doneness leak install: the error is withheld: it matches the denylist"
+		case broken:
+			// An early failure never reaches the NO LIST line, so it says
+			// why its names are withheld. The list's own path is withheld
+			// too, as nothing could check it.
+			why := listErr.Error()
+			if listPath != "" {
+				why = strings.ReplaceAll(why, listPath, "(path withheld)")
+			}
+			line += fmt.Sprintf(" (names withheld, as the denylist did not load: %s)", why)
+		}
+		_, _ = fmt.Fprintln(stderr, line)
 		return exitCode(2)
 	}
 
@@ -558,18 +625,18 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 	defer stop()
 	wd, err := os.Getwd()
 	if err != nil {
-		return failure("%v", err)
+		return failure("%v", hideErr(err))
 	}
 	out, err := bd(ctx, wd, "dolt", "remote", "list", "--json")
 	if err != nil {
-		return failure("listing the ledger's remotes: %v", err)
+		return failure("listing the ledger's remotes: %v", hideErr(err))
 	}
 	var remotes []doltRemote
 	if err := json.Unmarshal(out, &remotes); err != nil {
-		return failure("reading the ledger's remotes: %v", err)
+		return failure("reading the ledger's remotes: %v", hideErr(err))
 	}
 	if len(remotes) == 0 {
-		return failure("the ledger in %s has no Dolt remote, so there is nothing to guard", wd)
+		return failure("the ledger in %s has no Dolt remote, so there is nothing to guard", hide(wd, "path"))
 	}
 
 	rulesOut, _ := exec.CommandContext(ctx, "git", "config", "--global", "--get-regexp", `^url\..*\.pushinsteadof$`).Output()
@@ -577,100 +644,101 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 
 	exe, err := helperTarget()
 	if err != nil {
-		return failure("%v", err)
+		return failure("%v", hideErr(err))
 	}
 	if *bin == "" {
 		*bin = filepath.Dir(exe)
 	}
 	if *bin == "~" || strings.HasPrefix(*bin, "~/") {
-		return failure("--bin %s starts with ~, which the shell did not expand; give the directory in full", *bin)
+		return failure("--bin %s starts with ~, which the shell did not expand; give the directory in full", hide(*bin, "path"))
 	}
 	// A relative --bin would be compared as text with the absolute PATH entry
 	// and linked against the working directory, so it is made absolute.
 	if *bin, err = filepath.Abs(*bin); err != nil {
-		return failure("%v", err)
+		return failure("%v", hideErr(err))
 	}
 	link := filepath.Join(*bin, helperName)
+	showLink, showExe, showBin := hide(link, "path"), hide(exe, "path"), hide(*bin, "path")
 
 	missing := 0
 	for _, r := range remotes {
+		name := hide(r.Name, "name")
 		u, ok := leak.GitRemoteURL(r.URL)
 		if !ok {
-			say("UNGUARDED %s: %s is not a git remote, which no git setting can guard; push the ledger only to git+ssh:// remotes", r.Name, r.URL)
+			say("UNGUARDED %s: %s is not a git remote, which no git setting can guard; push the ledger only to git+ssh:// remotes", name, hide(r.URL, "URL"))
 			missing++
 			continue
 		}
 		if err := leak.CheckRemoteURL(u); err != nil {
-			say("UNGUARDED %s: %v", r.Name, err)
+			say("UNGUARDED %s: %v", name, hideRefusal(err))
 			missing++
 			continue
 		}
 		want := leak.HelperURL(u)
+		showU := hide(u, "URL")
 		switch got, ok := rules[u]; {
 		case ok && got == want:
-			say("OK        %s: pushes to %s go through doneness", r.Name, u)
+			say("OK        %s: pushes to %s go through doneness", name, showU)
 		case ok:
-			say("CONFLICT  %s: the global git config already rewrites pushes to %s (to %s); remove that rule first", r.Name, u, got)
+			say("CONFLICT  %s: the global git config already rewrites pushes to %s (to %s); remove that rule first", name, showU, hide(got, "URL"))
 			missing++
 		case *apply:
 			key := "url." + want + ".pushInsteadOf"
 			if out, err := exec.CommandContext(ctx, "git", "config", "--global", "--add", key, u).CombinedOutput(); err != nil {
-				return failure("git config: %v: %s", err, strings.TrimSpace(string(out)))
+				return failure("git config: %v: %s", hideErr(err), hide(strings.TrimSpace(string(out)), "output"))
 			}
-			say("ADDED     %s: pushes to %s now go through doneness", r.Name, u)
+			say("ADDED     %s: pushes to %s now go through doneness", name, showU)
 		default:
-			say("TO ADD    %s: git config --global --add %q %q", r.Name, "url."+want+".pushInsteadOf", u)
+			if showU != u {
+				say("TO ADD    %s: a pushInsteadOf rule for %s (run install --apply)", name, showU)
+			} else {
+				say("TO ADD    %s: git config --global --add %q %q", name, "url."+want+".pushInsteadOf", u)
+			}
 			missing++
 		}
 	}
 
 	switch target, err := os.Readlink(link); {
 	case err == nil && linkCurrent(link, target, exe):
-		say("OK        %s -> %s", link, target)
+		say("OK        %s -> %s", showLink, hide(target, "path"))
 	case err == nil && !linksTo(link, exe) && !staleLink(link, target):
-		say("CONFLICT  %s points at %s, not %s; remove it, then run install again", link, target, exe)
+		say("CONFLICT  %s points at %s, not %s; remove it, then run install again", showLink, hide(target, "path"), showExe)
 		missing++
 	case *apply && err == nil:
 		// A link left by an older or moved doneness binary, or one naming
 		// the versioned file this binary resolves to, is replaced.
 		if err := placeLink(exe, link); err != nil {
-			return failure("%v", err)
+			return failure("%v", hideErr(err))
 		}
-		say("RELINKED  %s -> %s (was %s)", link, exe, target)
+		say("RELINKED  %s -> %s (was %s)", showLink, showExe, hide(target, "path"))
 	case err == nil:
-		say("TO LINK   %s -> %s (now %s)", link, exe, target)
+		say("TO LINK   %s -> %s (now %s)", showLink, showExe, hide(target, "path"))
 		missing++
 	case *apply && errors.Is(err, os.ErrNotExist):
 		if err := os.MkdirAll(*bin, 0o755); err != nil {
-			return failure("%v", err)
+			return failure("%v", hideErr(err))
 		}
 		if err := placeLink(exe, link); err != nil {
-			return failure("%v", err)
+			return failure("%v", hideErr(err))
 		}
-		say("LINKED    %s -> %s", link, exe)
+		say("LINKED    %s -> %s", showLink, showExe)
 	case errors.Is(err, os.ErrNotExist):
-		say("TO LINK   %s -> %s", link, exe)
+		say("TO LINK   %s -> %s", showLink, showExe)
 		missing++
 	default:
-		return failure("%s exists and is not a symlink; move it away first", link)
+		return failure("%s exists and is not a symlink; move it away first", showLink)
 	}
 	if found, err := exec.LookPath(helperName); err != nil {
-		say("NOT FOUND %s is not on PATH, so every guarded push fails until %s is on PATH", helperName, *bin)
+		say("NOT FOUND %s is not on PATH, so every guarded push fails until %s is on PATH", helperName, showBin)
 		missing++
 	} else if !sameDir(filepath.Dir(found), *bin) {
-		say("SHADOWED  git runs %s, not %s", found, link)
+		say("SHADOWED  git runs %s, not %s", hide(found, "path"), showLink)
 		missing++
 	}
 
 	// The helper refuses every push without a denylist it can use, so a
 	// missing one is reported here, before a push finds out.
-	if listPath == "" {
-		if p, err := leak.DefaultPath(); err == nil {
-			listPath = p
-		}
-	}
-	d, err := leak.Load(listPath)
-	switch {
+	switch err := listErr; {
 	case err != nil:
 		say("NO LIST   %v, so every guarded push is refused until it exists", err)
 		missing++
@@ -680,7 +748,7 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 	default:
 		say("OK        denylist %s (%d patterns)", d.WithholdPath(listPath), d.Len())
 	}
-	if err == nil {
+	if listErr == nil {
 		for _, w := range d.Warnings() {
 			say("WARN      %s", w)
 		}
