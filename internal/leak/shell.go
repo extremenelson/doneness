@@ -12,25 +12,231 @@ type word struct {
 	quoted bool // some part of it was quoted
 	dyn    bool // the shell would expand part of it: a variable, a substitution or an escape in $'...'
 	assign bool // an assignment, NAME=value, its name unquoted (A=''b is one, 'A=b' is not)
+	redir  bool // the input marker, not a word the command was given (see inWord)
+	// fd marks a run of digits written against a redirection operator that
+	// the shells read differently: zsh passes 10>f's 10 as an argument, bash
+	// takes it as the fd. The word is kept, since zsh is the shell here, but
+	// a directory read from it would be the wrong one under bash, so a cd or
+	// a -C given it is refused instead. zsh's {n}> fd variable is marked the
+	// same way: both shells spell it, but a shell without the syntax, dash
+	// for one, passes {n} on as an argument.
+	fd bool
+	// amb marks a command whose redirection the shells lex apart, carried by
+	// a marker word appended at its end (see ambWord). No word of such a
+	// command can be trusted, so LedgerDirs refuses the whole line.
+	amb bool
 }
 
 // dynWord stands for a command substitution that splits a simple command:
 // what it prints becomes words the guard cannot read.
 var dynWord = word{text: "$(", dyn: true}
 
+// fdVarRE matches the identifier in zsh's {n}> fd-variable syntax.
+var fdVarRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// inWord marks a simple command that reads input the guard cannot see. It is
+// appended at the end of the command, never where the operator stood, so a
+// leading `<in cd sub` does not read "<" as the command name and lose the cd.
+// Its redir flag is what tells a directory check that this is no path: the
+// text alone cannot, since `cd '<'` is a real directory named <.
+var inWord = word{text: "<", redir: true}
+
+// ambWord marks a simple command whose redirection operator the shells read
+// apart. zsh's force suffix written clear of its target (`>! out`) makes out
+// the target, while bash, which has no >!, takes the ! as the target and runs
+// out as a word of the command. Both readings cannot be kept: dropping the
+// word hides the command bash runs, and keeping it moves bd's subcommand
+// along by one, hiding a publish. So the reader keeps it, which is what lets
+// the guard see a bd there at all, and marks the command for refusal. Like
+// inWord it is appended at the end, so it never stands as the command name.
+var ambWord = word{text: "!", redir: true, amb: true}
+
+// ambiguous reports whether a simple command carries the marker for a
+// redirection the shells lex apart (see ambWord). The word such a command
+// keeps may be the filename zsh redirects to, so no reading of its words
+// holds -- a name lookup above all, since treating the line as one exempts it
+// from the guard entirely rather than merely reading a directory wrong.
+func ambiguous(ws []word) bool {
+	for _, w := range ws {
+		if w.amb {
+			return true
+		}
+	}
+	return false
+}
+
+// redirOps are the redirection operators the reader knows, longest first so
+// that >> is not read as > and then a word, and so that an operator ahead of
+// its own prefix wins (>>& before >>). input marks the ones that feed the
+// command text the guard cannot see, which the reader marks with inWord. The
+// force and combine suffixes zsh allows on the output operators (>! >>| >&|
+// &>! and so on) are not listed: redirOp absorbs a trailing ! or | instead,
+// and reports a ! that parts the shells so the command can be refused (see
+// ambWord). A ! against a # it leaves alone, since there the comment branch
+// would eat the line (see redirOp).
+var redirOps = []struct {
+	op    string
+	input bool
+}{
+	{"&>>", false}, {"&>", false},
+	{"<<<", true}, {"<<-", true}, {"<<", true}, {"<>", true}, {"<&", true},
+	{">>&", false}, {">>", false},
+	{">|", false}, {">&", false},
+	{">", false}, {"<", true},
+}
+
+// redirOp matches the redirection operator at rs[i], which the caller has
+// found to start one. It returns its length in runes, whether it reads input,
+// and whether the shells lex it apart (see ambWord).
+func redirOp(rs []rune, i int) (n int, input, amb bool) {
+	for _, r := range redirOps {
+		if i+len(r.op) > len(rs) {
+			continue
+		}
+		match := true
+		for k := 0; k < len(r.op); k++ {
+			if rs[i+k] != rune(r.op[k]) {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		n = len(r.op)
+		// zsh writes force-clobber and combine as a ! or | against the
+		// operator (>! >>| >&| &>! >>&!). Absorbing one keeps the target a
+		// target: left as a word it would settle the drop in the target's
+		// place, and the real target would become a word of the command --
+		// its name, when the redirection leads. Only an operator ending in >
+		// or & takes one, so >| is not read as >||.
+		if last := r.op[n-1]; last == '>' || last == '&' {
+			if i+n < len(rs) && (rs[i+n] == '!' || rs[i+n] == '|') {
+				force := rs[i+n]
+				// A ! against a # is left alone. Absorbed, it would put the #
+				// at the start of a word, where the comment branch eats the
+				// rest of the line and the command behind it is never read.
+				// bash reads the target word as !#..., # beginning no comment
+				// inside a word, and runs that command; zsh parse-errors on
+				// the spelling, so following bash loses nothing. Left here,
+				// the ! starts the target word, which the caller drops.
+				if force == '!' && i+n+1 < len(rs) && rs[i+n+1] == '#' {
+					return n, r.input, false
+				}
+				n++
+				// Absorbing a ! picks zsh, which the | suffixes do not need:
+				// bash spells >| the same way and rejects the others, so one
+				// word is dropped either way. bash has no >! at all and reads
+				// the ! itself as the target, running the word behind it --
+				// but only where the suffix stands clear of that word.
+				// Written against it (>!out) both shells drop exactly one
+				// word, so that spelling needs no refusal.
+				if force == '!' && (i+n >= len(rs) || strings.ContainsRune(" \t;&|()\n\r", rs[i+n])) {
+					amb = true
+				}
+			}
+		}
+		return n, r.input, amb
+	}
+	// Unreachable while the caller admits only > < and &>, each of which
+	// matches above. If it ever admits more, reading the operator as
+	// unreadable input fails closed rather than mis-lexing the rest of the
+	// command.
+	return 1, true, false
+}
+
+// expands reports whether the shell would expand a word rather than pass it
+// through as written: it holds a variable, a command substitution or a
+// backtick. Such a word is never dropped as a redirection target, since what
+// a substitution in it runs is a command the guard must still read.
+func expands(w word) bool {
+	return w.dyn || strings.Contains(w.text, "$(") || strings.Contains(w.text, "`")
+}
+
+// fdDigit reports whether s is a digit written against a redirection
+// operator, which the shell reads as the fd to redirect (the 2 of 2>). Only
+// one digit counts, because the shells disagree past that: zsh reads 2>f as
+// fd 2 but 10>f as the argument 10 and then >f, while bash reads both as
+// fds. A longer run is kept as a word rather than dropping an argument zsh
+// would have passed, and marked word.fd so that no directory or command name
+// is read from it. The caller must also have found the digit unquoted and
+// unescaped: only a bare digit is an fd, so `'2'>f` and `\2>f` both pass 2
+// as an argument.
+func fdDigit(s string) bool {
+	return len(s) == 1 && allDigits(s)
+}
+
+// allDigits reports whether s is a non-empty run of digits.
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// notACommandName reports whether name is one this reader made from a
+// redirection it could not fold into the operator, rather than a command the
+// shell would run: a bare run of digits is an fd kept as a word because the
+// shells disagree on it (10>f, see fdDigit), and {n} is zsh's fd-varid form.
+// Either way the command the shell really runs stands further along the
+// words, so reading the name as the command would miss a cd behind it.
+func notACommandName(name string) bool {
+	if name == "" {
+		return false
+	}
+	return fdVarBrace(name) || allDigits(name)
+}
+
+// fdVarBrace reports whether s is zsh's {n}> fd-variable form, braces around
+// an identifier. Anything else inside braces is some other tool's
+// placeholder, xargs -I {} above all, which this must not refuse.
+func fdVarBrace(s string) bool {
+	if len(s) > 2 && s[0] == '{' && s[len(s)-1] == '}' {
+		return fdVarRE.MatchString(s[1 : len(s)-1])
+	}
+	return false
+}
+
 // simpleCommands splits a command line into simple commands at unquoted
-// separators (; & | newline ( ) and backticks), with quotes and backslash
+// separators (; & | newline ( ) and backticks, except where & or | is part
+// of a redirection operator: see redirOps), with quotes and backslash
 // escapes removed from each word. A `#` that starts a word comments out the
 // rest of the line. It is a reading for the guard, not a shell: it expands
 // nothing. A word the shell would expand is marked dyn; an unquoted command
 // substitution ends the command it is in with a dynWord, and a quoted one
-// stays inside its word (see invocations). An input redirection is kept as
-// the word "<", since it feeds the command text the guard cannot see.
+// stays inside its word (see invocations). A redirection is no part of the
+// command's words: its operator, the fd number written against it and its
+// target are dropped, wherever in the simple command they stand, so a
+// redirect neither hides the command name (>/dev/null cd sub) nor adds a
+// word to it (cd sub >/dev/null). A target the shell would expand is kept
+// and read, since a substitution in one still runs. An input redirection
+// also appends inWord at the end of the command, since it feeds command
+// text the guard cannot see.
 func simpleCommands(s string) [][]word {
 	var cmds [][]word
 	var cur []word
 	var b strings.Builder
 	started, quoted, dyn, assign := false, false, false, false
+	// escaped marks a word holding a backslash escape. The shell treats such
+	// a word as quoted, so an escaped digit is an argument, not an fd.
+	escaped := false
+	// drop marks the next word finished as a redirection target, which is no
+	// word of the command.
+	drop := false
+	// sawInput marks an input redirection in the command being read; endCmd
+	// appends inWord for it.
+	sawInput := false
+	// ambigFd marks the word being finished as a digit run the shells read
+	// differently (see word.fd).
+	ambigFd := false
+	// sawAmb marks a redirection in the command being read that the shells
+	// lex apart; endCmd appends ambWord for it.
+	sawAmb := false
 	// quote marks the word quoted; where its unquoted start is NAME=, it
 	// is still an assignment.
 	quote := func() {
@@ -42,13 +248,31 @@ func simpleCommands(s string) [][]word {
 	isAssign := func() bool { return assign || !quoted && assignRE.MatchString(b.String()) }
 	endWord := func() {
 		if started {
-			cur = append(cur, word{text: b.String(), quoted: quoted, dyn: dyn, assign: isAssign()})
+			w := word{text: b.String(), quoted: quoted, dyn: dyn, assign: isAssign(), fd: ambigFd}
+			// A redirection target is no word of the command, so it is
+			// dropped, unless the shell would expand it: a substitution in a
+			// target still runs (`> "$(bd create x)"` runs bd), so such a
+			// word is kept and read like any other.
+			if !drop || expands(w) {
+				cur = append(cur, w)
+			}
+			drop = false
 		}
 		b.Reset()
-		started, quoted, dyn, assign = false, false, false, false
+		started, quoted, dyn, assign, escaped, ambigFd = false, false, false, false, false, false
 	}
 	endCmd := func() {
 		endWord()
+		drop = false // a redirection at the end of a command takes no word from the next
+		// The marker goes last, so that a redirection leading the command
+		// (<in cd sub) leaves the command's own name in front of it.
+		if sawInput && len(cur) > 0 {
+			cur = append(cur, inWord)
+		}
+		if sawAmb && len(cur) > 0 {
+			cur = append(cur, ambWord)
+		}
+		sawInput, sawAmb = false, false
 		if len(cur) > 0 {
 			cmds = append(cmds, cur)
 		}
@@ -91,23 +315,56 @@ func simpleCommands(s string) [][]word {
 				b.WriteRune(rs[i])
 			}
 		case c == '\\':
-			started = true
 			if i+1 < len(rs) {
 				i++
-				if rs[i] != '\n' {
-					b.WriteRune(rs[i])
+				if rs[i] == '\n' {
+					// A line continuation: the shell deletes both runes, so
+					// no word starts here. Starting one would finish an empty
+					// word that takes the pending drop in the real target's
+					// place, leaving the target a word of the command.
+					break
 				}
+				b.WriteRune(rs[i])
+				started, escaped = true, true
 			}
 		case c == '#' && !started:
 			for i < len(rs) && rs[i] != '\n' {
 				i++
 			}
 			endCmd()
-		case c == ' ' || c == '\t' || c == '>':
+		case c == ' ' || c == '\t':
 			endWord()
-		case c == '<':
+		case c == '>' || c == '<' || (c == '&' && i+1 < len(rs) && rs[i+1] == '>'):
+			n, input, amb := redirOp(rs, i)
+			// An fd digit written against the operator (the 2 of 2>) is part
+			// of the redirection, not a word; one separated by a space (bd
+			// list 2 >f) has been finished as a word already. Quoted or
+			// escaped it is an argument, so the shell passes it on.
+			if started && !quoted && !dyn && !escaped {
+				switch w := b.String(); {
+				case fdDigit(w):
+					b.Reset()
+					started = false
+				case allDigits(w) || fdVarBrace(w):
+					// A longer digit run is zsh's argument but bash's fd, and
+					// {n} is an fd variable to both but a plain argument to a
+					// shell without the syntax. Keep the word, but mark it so
+					// no directory is ever read from it.
+					ambigFd = true
+				}
+			}
 			endWord()
-			cur = append(cur, word{text: "<"})
+			if input {
+				sawInput = true
+			}
+			if amb {
+				sawAmb = true
+			}
+			i += n - 1 // the loop's i++ steps past the operator's last rune
+			// An ambiguous force suffix keeps its target, since that is the
+			// word bash runs and dropping it would hide a bd the guard must
+			// see. ambWord refuses the command instead.
+			drop = !amb
 		case c == '`' || (c == '$' && i+1 < len(rs) && rs[i+1] == '('):
 			// VAR=$(...) runs only what is inside; anywhere else the output
 			// becomes words the guard cannot read.
@@ -417,7 +674,7 @@ func ledgerCalls(command string) []ledgerCall {
 	invs := invocations(command)
 	onlyLookups := len(invs) > 0
 	for _, inv := range invs {
-		onlyLookups = onlyLookups && inv.lookup
+		onlyLookups = onlyLookups && inv.lookup && !ambiguous(inv.words)
 	}
 	if onlyLookups {
 		return nil // their words are names they print, not commands they run

@@ -397,8 +397,7 @@ that turns it off. It checks each ledger the command may write, following
 It blocks a command that names a ledger in a way it cannot follow: `--db`,
 `--global`, `--database`, `--data-dir`, a `BEADS_` variable set anywhere
 (`export BEADS_DIR=…` included), `pushd`, `cd -`, zsh's `cd +N`, `cd -N`
-and `cd old new` (any `cd` given two words, so `cd sub >/dev/null`
-too, until the hook reads redirects), a `cd` word starting with `-`
+and `cd old new` (any `cd` given two directories), a `cd` word starting with `-`
 other than `-L`, `-P`, or zsh's `-q` and `-s`, such as bash's `cd -e`
 (zsh reads `cd -x` as a directory), a `cd` or a relative `-C` in the
 body of a `trap` or an `alias`, which runs later, a shell started with
@@ -410,6 +409,54 @@ option syntax the hook does not model, or a wrapper that changes
 directory (`env -C`, `sudo -D`, `sudo -i` or `--login` in any cluster
 or abbreviation, `find -execdir`). It reads `chdir` as `cd`, and zsh's
 `noglob`, `nocorrect` and `-` as wrappers.
+
+A redirection is no part of the command it stands in, so when the hook reads
+a `cd` it drops the operator, the fd digit written against it (the `2` of
+`2>`) and its target, wherever in the command they stand. It knows `>`, `>>`,
+`>|`, `>&`, `>>&`, `&>`, `&>>`, `<`, `<>`, `<<`, `<<-`, `<<<` and `<&`, plus
+zsh's combine suffixes on any output form (`>>|`, `>&|`, `&>|` and so on),
+which bash either spells the same way or rejects outright. So
+`>/dev/null cd sub && bd create x` is checked in `sub` rather than in the
+directory it was run from, and `cd sub >/dev/null` is followed as `cd sub`
+rather than refused as two directories. This is how the hook follows a
+directory; a command that publishes is held to the stricter shape above,
+where only a trailing `2>&1` is allowed.
+
+zsh's force suffix is the one spelling where the hook will not pick a shell.
+Written against its target (`>!out`) both shells drop exactly one word, so it
+is read like any other redirect. Written clear of it (`>! out`) only zsh takes
+`out` as the target: bash, which has no `>!`, redirects to a file named `!`
+and runs `out` as a word of the command. The hook keeps that word, so a `bd`
+standing behind the suffix is still seen, and refuses the command rather than
+follow one shell's directory while the other writes somewhere else. Because
+the word is kept, a command that reads as nothing but a name lookup is refused
+too where such a suffix stands in it (`command >! -v bd create x`): the `-v`
+the hook reads as a lookup flag is the filename zsh redirects to, and zsh runs
+the `bd` behind it.
+
+Against a `#` the suffix is read as bash reads it, since zsh rejects the
+spelling outright. `>!#foo` redirects to a file named `!#foo` — inside a word
+a `#` starts no comment — and the command behind it runs.
+
+An fd digit separated by a space is still an argument (`bd list 2 >f` passes
+`2` to bd), and so is one the shell quotes or escapes (`'2'>f`, `\2>f`). A
+longer run is an argument in zsh, which reads `2>f` as fd 2 but `10>f` as
+`10` and then `>f`, while bash reads both as fds. The hook keeps such a run
+as a word, but refuses the command rather than pick a shell wherever the two
+readings part: a `cd` or a `-C` whose directory would come from the run
+(`cd 10>f`), a `cd` that already has one, which then reads as two
+(`cd sub 10>f`), and a run standing in place of the command name
+(`10>f cd sub`). zsh's `{n}>f` names an fd variable, which bash spells too but
+a shell without the syntax passes on as an argument, so it is refused in all
+three shapes the same way. A directory really named `10` or `{n}` is
+untouched: only a run written against an operator is ambiguous.
+
+An input redirect still counts as command text the hook cannot see, so
+`dolt sql < query.sql` is blocked as before, and a heredoc body is still read
+as commands. Since that text is unseen, a `cd` or a `-C` that would take its
+directory from it is refused. A target the shell would expand is not dropped:
+a substitution in one runs (`> "$(bd create x)"` runs bd), so it is read like
+any other word.
 
 Shell options can send a relative `cd` elsewhere (`cdable_vars` sends
 `cd name` to `$name`), and they have too many spellings to read one by
