@@ -4,7 +4,9 @@ Make a repository safe for parallel Claude Code agents: one command gives it
 an **enforced definition of done**. A Claude Code Stop hook runs the repo's own
 check before an agent may finish, the check is only allowed to verify (never
 rewrite files), checks share a machine-wide concurrency cap, and every pass
-leaves a receipt tied to the exact tree that was tested.
+leaves a receipt tied to the exact tree that was tested. It is built against
+mistakes, not adversaries: [What the guarantee covers](#what-the-guarantee-covers)
+says what that does and does not promise.
 
 ```sh
 go install github.com/extremenelson/doneness@latest
@@ -603,3 +605,7 @@ make guard-test  # the ledger guard end to end, with real bd, dolt and bops (slo
 ```
 
 Design and review notes: [`docs/designs/agent-ready-gate.md`](docs/designs/agent-ready-gate.md).
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
