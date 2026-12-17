@@ -2580,6 +2580,369 @@ func TestCdRedirectForms(t *testing.T) {
 	}
 }
 
+// TestRedirectionsAreNotWords: a redirection's operator and its target are
+// not words of the command. Before this, a redirect before a command hid the
+// command's name (so a cd was not followed and the guard checked the wrong
+// directory), a redirect after a cd was read as a second directory, and an fd
+// number written against the operator (2>) was left as a word of its own.
+func TestRedirectionsAreNotWords(t *testing.T) {
+	for c, want := range map[string]string{
+		// A redirect before the command no longer hides `cd`.
+		">/dev/null cd sub && bd create x":  "/cwd /cwd/sub",
+		"2>/dev/null cd sub && bd create x": "/cwd /cwd/sub",
+		"&>/dev/null cd sub && bd create x": "/cwd /cwd/sub",
+		"> /dev/null cd sub && bd create x": "/cwd /cwd/sub",
+		// A redirect after it is not a second directory (zsh's `cd old new`).
+		"cd sub >/dev/null && bd create x":   "/cwd /cwd/sub",
+		"cd sub >>log 2>&1 && bd create x":   "/cwd /cwd/sub",
+		"cd sub 2>&1 >/dev/null && bd ready": "/cwd /cwd/sub",
+		"cd sub >|clobber && bd ready":       "/cwd /cwd/sub",
+		"cd sub >&2 && bd ready":             "/cwd /cwd/sub",
+		"bd ready >out.txt":                  "/cwd",
+		// An fd number against the operator belongs to the redirection; one
+		// separated by a space is still an argument.
+		"bd list 2>/dev/null":              "/cwd",
+		"bd list 2 >/dev/null":             "/cwd",
+		"cd -- sub >/dev/null && bd ready": "/cwd /cwd/sub",
+		// Only one digit is an fd: zsh reads 10>f as the argument 10 and
+		// then >f, so the 10 is kept as a word rather than dropped.
+		"bd list 10>/dev/null": "/cwd",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); !ok || strings.Join(got, " ") != want {
+			t.Errorf("LedgerDirs(%q) = %q, %v; want %s", c, got, ok, want)
+		}
+	}
+	// A `cd` whose only following word is a redirect target goes home, not to
+	// that target. Only this case needs the home directory, so only it is
+	// conditional: the rest of the suite runs without one.
+	if home, err := os.UserHomeDir(); err == nil {
+		c, want := "cd >/tmp/x && bd ready", "/cwd "+home
+		if got, ok := LedgerDirs(c, "/cwd"); !ok || strings.Join(got, " ") != want {
+			t.Errorf("LedgerDirs(%q) = %q, %v; want %s", c, got, ok, want)
+		}
+	}
+	// A multi-digit run before the operator is kept, so a cd given one is
+	// refused as two directories rather than sent somewhere unchecked.
+	for _, c := range []string{
+		"cd sub 10>log && bd ready",
+		"cd sub 50>log && bd create x",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused", c, got)
+		}
+	}
+	// A publish still counts when a redirect stands before it.
+	for _, c := range []string{
+		"make check; 2>/dev/null bd dolt push",
+		">/dev/null bd dolt push",
+		"2>&1 bd sync",
+	} {
+		if !PublishesLedger(c) {
+			t.Errorf("PublishesLedger(%q) = false, want true", c)
+		}
+	}
+	// An input redirection still feeds text the guard cannot read, so it
+	// keeps failing closed even though its target is no longer a word.
+	for _, c := range []string{
+		"dolt sql < query.sql",
+		"dolt sql <query.sql",
+		"dolt sql 0< query.sql",
+		"dolt sql <<< 'select 1'",
+	} {
+		if !PublishesLedger(c) {
+			t.Errorf("PublishesLedger(%q) = false, want true (unreadable input)", c)
+		}
+	}
+	// Dropping the target must not hide a command the guard reads: a heredoc
+	// body and a process substitution are still read, and a target the shell
+	// expands is kept, since a substitution in one runs.
+	for _, c := range []string{
+		"cat <<EOF\nbd dolt push\nEOF",
+		"diff <(bd list) old.txt",
+		"diff >(bd create x) old.txt",
+		"echo hi >\"$(bd -C /other create x)\"",
+		"echo hi >$(bd create x)",
+		"echo hi >`bd create x`",
+	} {
+		if !MentionsBd(c) {
+			t.Errorf("MentionsBd(%q) = false, want the inner command read", c)
+		}
+	}
+	if !PublishesLedger("cat <<EOF\nbd dolt push\nEOF") {
+		t.Error("PublishesLedger(heredoc holding a push) = false, want true")
+	}
+}
+
+// TestRedirectionShapesFailClosed covers the spellings the first reading of
+// redirections got wrong, each of which let a cd go unseen and so sent the
+// guard at the wrong ledger. The rule they share: a redirection must leave
+// no word of its own where a command name or a directory is read, and a word
+// the shell quotes or deletes must never be folded into the redirection.
+func TestRedirectionShapesFailClosed(t *testing.T) {
+	// zsh writes force-clobber and combine against the operator. Left
+	// unknown, the trailing | took the drop and the real target became the
+	// command name, hiding the cd behind it. bash spells >| the same way and
+	// rejects the other combine forms outright, so one word is dropped under
+	// both shells and the reader goes on reading. The ! spellings part the
+	// shells and are refused instead, below.
+	for c, want := range map[string]string{
+		">>| out cd sub && bd create x":  "/cwd /cwd/sub",
+		">>& out cd sub && bd create x":  "/cwd /cwd/sub",
+		">&| out cd sub && bd create x":  "/cwd /cwd/sub",
+		"&>| out cd sub && bd create x":  "/cwd /cwd/sub",
+		"&>>| out cd sub && bd create x": "/cwd /cwd/sub",
+		"cd sub >>&1 && bd ready":        "/cwd /cwd/sub",
+		// The testing pass found &>> listed but unexercised.
+		"cd sub &>>log && bd create x": "/cwd /cwd/sub",
+		// Dropping the target must not displace a flag's value: the shell
+		// strips `<f` and hands bd `-C create x`, so create is the directory.
+		"bd -C <f create x": "/cwd /cwd/create",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); !ok || strings.Join(got, " ") != want {
+			t.Errorf("LedgerDirs(%q) = %q, %v; want %s", c, got, ok, want)
+		}
+	}
+	// The ! spellings are zsh's alone: bash reads the ! as the target and
+	// runs the word behind it, so following either shell's reading would miss
+	// what the other does. See TestFdVarAndForceSuffixFailClosed for the bd
+	// the guard must still see in them.
+	for _, c := range []string{
+		">! out cd sub && bd create x",
+		">>! out cd sub && bd create x",
+		">&! out cd sub && bd create x",
+		"&>! out cd sub && bd create x",
+		"cd sub >! out && bd ready",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused (only zsh spells >!)", c, got)
+		}
+	}
+	// A line continuation is deleted by the shell, so it starts no word. An
+	// empty one used to finish in the real target's place, taking the drop
+	// and leaving the target a word of the command, which shifted bd's
+	// positionals and hid an unreadable sql query file.
+	for _, c := range []string{
+		"bd > \\\n out sql -f q.sql",
+		"bd \\\n sql -f q.sql",
+	} {
+		if !PublishesLedger(c) {
+			t.Errorf("PublishesLedger(%q) = false, want true (an unreadable sql query)", c)
+		}
+	}
+	if got, ok := LedgerDirs("cd sub \\\n && bd ready", "/cwd"); !ok || strings.Join(got, " ") != "/cwd /cwd/sub" {
+		t.Errorf("LedgerDirs(cd over a continuation) = %q, %v; want /cwd /cwd/sub", got, ok)
+	}
+	// An input redirection feeds text the guard cannot read, so the reader
+	// marks the command. The marker is no path and no command name: it goes
+	// at the end, and a cd or -C given it is refused rather than resolved.
+	for _, c := range []string{
+		"<in cd sub && bd create x",
+		"<<<x cd sub && bd create x",
+		"<>rw cd sub && bd create x",
+		"cd </dev/null && bd create x",
+		"cd -P <f && bd ready",
+		"bd -C <f",
+		// `<>` opens stdin read-write, so it is unreadable input too. The
+		// shell does cd here, so refusing is the fail-closed over-refusal.
+		"cd sub <>rw && bd ready",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused (input the guard cannot read)", c, got)
+		}
+	}
+	if !PublishesLedger("dolt sql <>q.sql") {
+		t.Error("PublishesLedger(dolt sql <>q.sql) = false, want true (unreadable input)")
+	}
+	// A digit the shell quotes is an argument, not an fd, so it stays a word
+	// of the command. Escaped it used to be dropped, which sent a cd
+	// somewhere the guard never checked.
+	for c, want := range map[string]string{
+		`cd \2>/dev/null && bd ready`:  "/cwd /cwd/2",
+		`cd '2'>/dev/null && bd ready`: "/cwd /cwd/2",
+		`bd -C '2'>log ready`:          "/cwd /cwd/2",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); !ok || strings.Join(got, " ") != want {
+			t.Errorf("LedgerDirs(%q) = %q, %v; want %s", c, got, ok, want)
+		}
+	}
+	// Kept as a word, such a digit makes a cd that already has a directory
+	// read as zsh's `cd old new`, which is refused.
+	for _, c := range []string{
+		`cd sub \2>log && bd ready`,
+		`cd sub '2'>log && bd ready`,
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused (a quoted digit is an argument)", c, got)
+		}
+	}
+	// A multi-digit run is kept as a word because the shells disagree on it.
+	// In command position that word is no command, so the guard must refuse
+	// rather than read it as the name and miss the cd behind it.
+	for _, c := range []string{
+		"10>out cd sub && bd create x",
+		"{n}>out cd sub && bd create x",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused (an fd stands where the command name should)", c, got)
+		}
+	}
+	// A directory must never be read from such a run either: zsh would cd to
+	// /cwd/10 and bash would go home, so the hook refuses rather than check
+	// a ledger the shell may not be writing in.
+	for _, c := range []string{
+		"cd 10>out && bd create x",
+		"bd -C 10>out create x",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused (zsh and bash read the run differently)", c, got)
+		}
+	}
+	// A plain directory named 10 is unaffected: only a run written against
+	// an operator is ambiguous.
+	if got, ok := LedgerDirs("cd 10 && bd create x", "/cwd"); !ok || strings.Join(got, " ") != "/cwd /cwd/10" {
+		t.Errorf("LedgerDirs(cd 10) = %q, %v; want /cwd /cwd/10, true", got, ok)
+	}
+	// Only an fd variable's braces hold an identifier. Another tool's
+	// placeholder must still be read, xargs -I {} above all.
+	if got, ok := LedgerDirs("ls | xargs -I {} bd close {}", "/cwd"); !ok || strings.Join(got, " ") != "/cwd" {
+		t.Errorf("LedgerDirs(xargs placeholder) = %q, %v; want /cwd, true", got, ok)
+	}
+	// The reader follows a redirect around a cd, but a publish carrying one
+	// still fails the shape check: only a trailing 2>&1 is allowed through.
+	if got, ok := PublishTarget("cd sub >/dev/null && bd dolt push", "/cwd"); ok {
+		t.Errorf("PublishTarget(a publish behind a redirect) = %q, want refused", got)
+	}
+	if got, ok := PublishTarget("bd dolt push 2>&1", "/cwd"); !ok || got != "/cwd" {
+		t.Errorf("PublishTarget(bd dolt push 2>&1) = %q, %v; want /cwd, true", got, ok)
+	}
+}
+
+// TestFdVarAndForceSuffixFailClosed: two shapes the reader's first pass at
+// redirections got half right. zsh's {n}> names an fd variable, which the
+// reader folded away only where the command name stands; in a directory's
+// place the braces survived as a word, so `cd {n}>f` resolved to /cwd/{n}, a
+// directory neither shell visits -- both read {n}> as the operator and run cd
+// with no argument, which goes home. And zsh's force suffix written clear of
+// its target (`>! out`) parts the shells: zsh reads out as the target, while
+// bash, which has no >!, takes the ! as the target and runs out as a word of
+// the command. Neither reading can be kept -- dropping the word hides bash's
+// command, keeping it moves bd's subcommand along by one and hides a publish
+// -- so the reader keeps the word, which is what lets the guard see a bd at
+// all, and refuses the command whole.
+func TestFdVarAndForceSuffixFailClosed(t *testing.T) {
+	// An fd variable is no directory, wherever in the command it stands.
+	for _, c := range []string{
+		"cd {n}>f && bd create x",
+		"cd sub {n}>f && bd create x",
+		"bd -C {n}>f create x",
+		"bd --directory {n}>f create x",
+	} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused (an fd variable is no directory)", c, got)
+		}
+	}
+	// Quoted, the braces are a real directory and must still resolve.
+	if got, ok := LedgerDirs("cd '{n}'>f && bd ready", "/cwd"); !ok || strings.Join(got, " ") != "/cwd /cwd/{n}" {
+		t.Errorf("LedgerDirs(quoted braces) = %q, %v; want /cwd /cwd/{n}, true", got, ok)
+	}
+	// A quoted or escaped digit against an operator is an argument in both
+	// shells, so it stands where the command name should: the guard refuses
+	// rather than read it as the name and miss the cd behind it.
+	for _, c := range []string{`'2'>out cd sub && bd create x`, `\2>out cd sub && bd create x`} {
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused (a quoted digit is no command name)", c, got)
+		}
+	}
+	// A force suffix clear of its target: bash runs the word zsh redirects to,
+	// so the guard must still see a bd behind it, and must refuse rather than
+	// resolve one shell's directory.
+	for _, c := range []string{
+		">! bd create x",
+		">! cd sub && bd create x",
+		">>! bd create x",
+		"&>! bd create x",
+		">&! bd create x",
+		"bd >! out sql -f q.sql",
+	} {
+		if !MentionsBd(c) {
+			t.Errorf("MentionsBd(%q) = false; bash runs bd here", c)
+		}
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused (the shells part over the target)", c, got)
+		}
+	}
+	// Written against its target the suffix is exact: both shells drop one
+	// word, so the reader goes on following the command.
+	if got, ok := LedgerDirs("cd sub >!out && bd create x", "/cwd"); !ok || strings.Join(got, " ") != "/cwd /cwd/sub" {
+		t.Errorf("LedgerDirs(cd sub >!out) = %q, %v; want /cwd /cwd/sub, true", got, ok)
+	}
+	// The combine suffixes do not part the shells: bash spells >| the same way
+	// and rejects the others outright, so their target is dropped under both.
+	if got, ok := LedgerDirs("cd sub >| out && bd create x", "/cwd"); !ok || strings.Join(got, " ") != "/cwd /cwd/sub" {
+		t.Errorf("LedgerDirs(cd sub >| out) = %q, %v; want /cwd /cwd/sub, true", got, ok)
+	}
+	// A publish carrying such a suffix still fails the shape check.
+	if got, ok := PublishTarget(">! bd dolt push", "/cwd"); ok {
+		t.Errorf("PublishTarget(>! bd dolt push) = %q, want refused", got)
+	}
+}
+
+// TestForceSuffixBeforeHashFailsClosed: a ! force suffix written against a #
+// is no comment start. bash has no >! operator, so it reads >!#foo as > with
+// the target word !#foo -- # begins no comment inside a word -- and runs the
+// rest of the line; zsh parse-errors on the spelling. Absorbing the ! left the
+// # at the start of a word, where the reader's comment branch ate the whole
+// line, command and all, so the guard never saw the bd behind it.
+func TestForceSuffixBeforeHashFailsClosed(t *testing.T) {
+	for _, c := range []string{
+		">!#foo bd create x",
+		">>!#foo bd create x",
+		"2>!#foo bd create x",
+		"&>!#foo bops claim dn-1",
+		">!#foo bd -C other create x",
+		"cd sub >!#foo && bd create x",
+		"bash -c '>!#foo bd create x'",
+	} {
+		if !MentionsBd(c) {
+			t.Errorf("MentionsBd(%q) = false, want true: bash runs the command behind the suffix", c)
+		}
+	}
+	// The directory must be the one bash reaches, or refused -- never a silent
+	// cwd that hides the cd.
+	if got, ok := LedgerDirs("cd sub >!#foo && bd create x", "/cwd"); ok {
+		want := []string{"/cwd", "/cwd/sub"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("LedgerDirs(cd sub >!#foo && bd create x) = %q, want %q or a refusal", got, want)
+		}
+	}
+}
+
+// TestAmbiguousRedirectIsNoLookup: a force suffix clear of its target can
+// leave a lookup flag standing where zsh reads the filename. To the reader
+// `command >! -v bd create x` is a name lookup, which ledgerCalls exempts
+// whole-line -- but zsh redirects to -v and runs bd. The exemption turns both
+// MentionsBd and PublishesLedger false, so guarded() never calls the guard and
+// LedgerDirs' own amb refusal is never reached.
+func TestAmbiguousRedirectIsNoLookup(t *testing.T) {
+	for _, c := range []string{
+		"command >! -v bd create x",
+		"command >! -V bd create x",
+		"command >! -pv bd create x",
+		"command >! -v bops claim dn-1",
+	} {
+		if !MentionsBd(c) {
+			t.Errorf("MentionsBd(%q) = false; zsh runs bd here, so the guard must look", c)
+		}
+		if got, ok := LedgerDirs(c, "/cwd"); ok {
+			t.Errorf("LedgerDirs(%q) = %q, want refused (the shells part over the target)", c, got)
+		}
+	}
+	// A plain lookup with no ambiguous redirection is still exempt.
+	if MentionsBd("command -v bd create x") {
+		t.Error("MentionsBd(command -v bd create x) = true; a lookup runs nothing")
+	}
+}
+
 // TestOptionSettingRefusesRelativeCd: shell options can send a relative cd
 // elsewhere (cdable_vars, spelt many ways), so a command that runs any
 // option-setting command (set, setopt, unsetopt, shopt, emulate, or a

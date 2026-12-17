@@ -332,6 +332,12 @@ func LedgerDirs(command, cwd string) ([]string, bool) {
 			if beadsVarRE.MatchString(w.text) {
 				return nil, false
 			}
+			if w.amb {
+				return nil, false // the shells lex this redirection apart, so no word of the command holds
+			}
+		}
+		if notACommandName(inv.name) {
+			return nil, false // an fd this reader kept as a word stands where the command name should be
 		}
 		switch inv.name {
 		case "pushd", "popd":
@@ -353,6 +359,14 @@ func LedgerDirs(command, cwd string) ([]string, bool) {
 			}
 			if len(args) > 1 {
 				return nil, false // zsh's cd old new replaces old with new in $PWD
+			}
+			// The input marker is no path: `cd <f` runs cd with no target at
+			// all and goes home. An ambiguous fd run is no reliable one:
+			// `cd 10>f` is /cwd/10 in zsh and home in bash. Refuse either
+			// rather than resolve the wrong directory. Two words are already
+			// refused above, so the one left is the only one to check.
+			if len(args) == 1 && (args[0].redir || args[0].fd) {
+				return nil, false
 			}
 			target := "~"
 			if len(args) > 0 {
@@ -378,6 +392,9 @@ func LedgerDirs(command, cwd string) ([]string, bool) {
 				switch t := a.text; {
 				case t == "-C" || t == "--directory":
 					if j+1 < len(c.after) {
+						if v := c.after[j+1]; v.redir || v.fd {
+							return nil, false // neither the input marker nor an ambiguous fd run is a directory
+						}
 						val, isDir = c.after[j+1].text, true
 					}
 				case strings.HasPrefix(t, "--directory="):
