@@ -1959,6 +1959,35 @@ func TestPrePushScanRefsAndTags(t *testing.T) {
 	}
 }
 
+// TestPrePushScanNestedTags: tags of tags are read down to the commit, each
+// named by 12 digits, and a chain of ten or more is refused, not passed.
+func TestPrePushScanNestedTags(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	zero := strings.Repeat("0", 40)
+	target := "HEAD"
+	push := func(n int) ([]Finding, string, error) {
+		name := fmt.Sprintf("n%d", n)
+		gitIn(t, root, "tag", "-a", name, "-m", "release for acme", target)
+		target = name
+		sha := gitIn(t, root, "rev-parse", name)
+		got, err := PrePushScan(context.Background(), root, []byte(fmt.Sprintf("refs/tags/v %s refs/tags/v %s\n", sha, zero)), nil, d)
+		return got, sha, err
+	}
+	for n := 1; n <= 9; n++ {
+		got, sha, err := push(n)
+		if err != nil || len(got) != n {
+			t.Fatalf("%d nested tag(s): %v, %v; want a finding in each", n, strs(got), err)
+		}
+		if want := "tag " + sha[:12]; got[0].Where != want {
+			t.Errorf("finding at %q, want %q", got[0].Where, want)
+		}
+	}
+	if got, _, err := push(10); err == nil {
+		t.Fatalf("10 nested tags passed: %v", strs(got))
+	}
+}
+
 // TestPrePushScanSkipsWhatTheRemoteHolds: a leak the remote already holds is
 // public, so a new branch on top of it is scanned only for its own commits.
 // Without the remote's shas every ancestor is scanned again.

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -113,8 +114,13 @@ func PublishTarget(command, cwd string) (string, bool) {
 	if m == nil {
 		return "", false
 	}
-	// Past the shape's own -C, no flag may move the push elsewhere.
-	if len(ledgerFlagRE.FindAllString(command, -1)) > countSet(m[2], m[3]) {
+	// Past the shape's own -C (bd's or bops's, never both), no flag may move
+	// the push elsewhere.
+	allowed := 0
+	if m[2] != "" || m[3] != "" {
+		allowed = 1
+	}
+	if len(ledgerFlagRE.FindAllString(command, -1)) > allowed {
 		return "", false
 	}
 	dir := cwd
@@ -135,16 +141,6 @@ func PublishTarget(command, cwd string) (string, bool) {
 		dir = next
 	}
 	return dir, true
-}
-
-func countSet(ss ...string) int {
-	n := 0
-	for _, s := range ss {
-		if s != "" {
-			n++
-		}
-	}
-	return n
 }
 
 // beadsVarRE is a BEADS_ variable being set, in any position (BEADS_DIR=x
@@ -317,12 +313,9 @@ func chdirFlag(w string, afterSudo bool) bool {
 func LedgerDirs(command, cwd string) ([]string, bool) {
 	dirs, cur := []string{cwd}, cwd
 	add := func(d string) {
-		for _, x := range dirs {
-			if x == d {
-				return
-			}
+		if !slices.Contains(dirs, d) {
+			dirs = append(dirs, d)
 		}
-		dirs = append(dirs, d)
 	}
 	if shellWithOptions(command) {
 		return nil, false
