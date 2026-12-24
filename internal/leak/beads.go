@@ -3,6 +3,7 @@ package leak
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -203,7 +204,7 @@ func BeadsWithCommitted(ctx context.Context, dir string, d *Denylist, bd BdRunne
 		var versions []struct {
 			CommitHash string
 			Committer  string
-			Issue      map[string]any
+			Issue      json.RawMessage
 		}
 		if err := unmarshalNumbers(hout, &versions); err != nil {
 			return findings, d.SafeErr(fmt.Errorf("reading bd history %s: %w", id, err))
@@ -217,13 +218,28 @@ func BeadsWithCommitted(ctx context.Context, dir string, d *Denylist, bd BdRunne
 			return findings, d.SafeErr(fmt.Errorf("bd history %s has no committed version, so its history cannot be scanned; "+
 				"remove any denylisted text from the uncommitted issues, then commit (bd vc commit) and try again", d.name(id)))
 		}
+		// bd history has a version for every commit of the ledger since the
+		// issue was made, most of them the same issue again. One whose bytes
+		// a newer version had can only repeat its findings, so just its
+		// committer is scanned.
+		scanned := map[[sha256.Size]byte]bool{}
 		for _, v := range versions {
-			if v.Issue == nil {
-				// A renamed field would otherwise scan nothing, silently.
-				return findings, d.SafeErr(fmt.Errorf("reading bd history %s: a version without its issue", id))
+			var fs []Finding
+			if sum := sha256.Sum256(v.Issue); !scanned[sum] {
+				var issue map[string]any
+				if len(v.Issue) > 0 {
+					if err := unmarshalNumbers(v.Issue, &issue); err != nil {
+						return findings, d.SafeErr(fmt.Errorf("reading bd history %s: %w", id, err))
+					}
+				}
+				if issue == nil {
+					// A renamed field would otherwise scan nothing, silently.
+					return findings, d.SafeErr(fmt.Errorf("reading bd history %s: a version without its issue", id))
+				}
+				fs = walk(id, issue, d)
+				scanned[sum] = true
 			}
 			short := v.CommitHash[:min(12, len(v.CommitHash))]
-			fs := walk(id, v.Issue, d)
 			fs = append(fs, d.Scan(d.name(id)+" committer", v.Committer)...)
 			label := d.name(id) + " "
 			for i := range fs {

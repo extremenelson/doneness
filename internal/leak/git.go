@@ -30,7 +30,9 @@ var readFile = readRegular
 var errNotRegular = errors.New("not a regular file")
 
 // readRegular reads p only if it is still a regular file when opened: it
-// does not follow a symlink, and a FIFO swapped in cannot block the read.
+// does not follow a symlink, and a FIFO swapped in cannot block the read. Of
+// a binary file it returns only the first binarySniff bytes, which are all
+// isBinary looks at.
 func readRegular(p string) ([]byte, error) {
 	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, syscall.ELOOP) {
@@ -47,7 +49,11 @@ func readRegular(p string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errNotRegular
 	}
-	return io.ReadAll(f)
+	head, err := io.ReadAll(io.LimitReader(f, binarySniff))
+	if err != nil || isBinary(head) {
+		return head, err
+	}
+	return io.ReadAll(io.MultiReader(bytes.NewReader(head), f))
 }
 
 // gone reports whether err says a work-tree path is no longer there: deleted,
@@ -123,81 +129,168 @@ func isBinary(b []byte) bool {
 // stripSignatures). A commit with an encoding header is scanned again as git
 // log re-encodes it to UTF-8.
 func Commits(ctx context.Context, root string, revs []string, d *Denylist) ([]Finding, error) {
-	out, err := git(ctx, root, append([]string{"rev-list"}, revs...)...)
+	// scanCommits needs full names: --no-abbrev keeps them full under an
+	// --abbrev-commit in revs.
+	out, err := git(ctx, root, append([]string{"rev-list", "--no-abbrev"}, revs...)...)
 	if err != nil {
 		return nil, err
 	}
-	return scanCommits(ctx, root, strings.Fields(string(out)), d)
+	// Options such as -g and --parents can name a commit twice.
+	var shas []string
+	seen := map[string]bool{}
+	for _, sha := range strings.Fields(string(out)) {
+		if !seen[sha] {
+			seen[sha] = true
+			shas = append(shas, sha)
+		}
+	}
+	return scanCommits(ctx, root, shas, d)
 }
 
+// scanCommits reads every commit with two git processes, one for the commit
+// objects and one for the diffs, however many commits there are, and one more
+// for each commit with an encoding header, whose re-encoded message is free
+// text that could imitate a stream's marks. shas are full names, none twice.
+// A stream that does not hold exactly shas, in order, is an error.
 func scanCommits(ctx context.Context, root string, shas []string, d *Denylist) ([]Finding, error) {
-	var findings []Finding
-	for _, sha := range shas {
-		short := sha[:min(12, len(sha))]
-		raw, err := git(ctx, root, "cat-file", "commit", sha)
-		if err != nil {
-			return nil, err
-		}
-		// Headers end at the first empty line; a header's own blank
-		// continuation line is a single space, so it does not end them.
-		// Only the headers hold a commit's signatures (gpgsig, mergetag).
-		headers, msg, _ := strings.Cut(string(raw), "\n\n")
-		findings = append(findings, d.Scan(short+" (commit headers)", stripSignatures(scrubHeaders(headers)))...)
-		findings = append(findings, d.Scan(short+" (commit message)", msg)...)
-		if strings.HasPrefix(headers, "encoding ") || strings.Contains(headers, "\nencoding ") {
-			// The raw bytes are in another encoding; git log re-encodes the
-			// people and message to UTF-8, which the denylist is written in.
-			enc, err := git(ctx, root, "log", "-1", "--encoding=UTF-8", "--no-show-signature",
-				"--format=%an <%ae>%n%cn <%ce>%n%B", sha)
-			if err != nil {
-				return nil, err
-			}
-			findings = append(findings, d.Scan(short+" (people and message, re-encoded)", string(enc))...)
-		}
+	// With nothing on its stdin, git log would read HEAD.
+	if len(shas) == 0 {
+		return nil, nil
+	}
+	stdin := []byte(strings.Join(shas, "\n") + "\n")
+	text, diffs := make([][]Finding, len(shas)), make([][]Finding, len(shas))
 
-		// The flags pin every diff setting scanAdded reads, so no user or
-		// repository config (diff.noprefix, diff.submodule, diff.relative,
-		// diff.ignoreSubmodules or a .gitmodules ignore, diff.interHunkContext,
-		// log.showSignature) changes the paths, headers or lines it sees.
-		diff, err := git(ctx, root, "-c", "core.quotePath=false", "-c", "log.showRoot=true", "show", "--format=", "--no-color",
-			"--no-ext-diff", "--no-textconv", "--text", "--no-renames", "--diff-merges=first-parent", "-U0",
-			"--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short",
-			"--ignore-submodules=none", "--no-relative", "--no-show-signature", sha)
+	var encoded []int // the commits with an encoding header
+	n := 0
+	err := gitStream(ctx, root, stdin, func(r io.Reader) error {
+		return eachCommitObject(r, shas, func(i int, raw string) {
+			n++
+			// Headers end at the first empty line; a header's own blank
+			// continuation line is a single space, so it does not end them.
+			// Only the headers hold a commit's signatures (gpgsig, mergetag).
+			short := shortSHA(shas[i])
+			headers, msg, _ := strings.Cut(raw, "\n\n")
+			text[i] = append(d.Scan(short+" (commit headers)", stripSignatures(scrubHeaders(headers))),
+				d.Scan(short+" (commit message)", msg)...)
+			if strings.HasPrefix(headers, "encoding ") || strings.Contains(headers, "\nencoding ") {
+				encoded = append(encoded, i)
+			}
+		})
+	}, "cat-file", "--batch")
+	if err != nil {
+		return nil, err
+	}
+	if n != len(shas) {
+		return nil, fmt.Errorf("git cat-file gave %d of %d commits", n, len(shas))
+	}
+	for _, i := range encoded {
+		// The raw bytes are in another encoding; git log re-encodes the
+		// people and message to UTF-8, which the denylist is written in.
+		enc, err := git(ctx, root, "log", "-1", "--encoding=UTF-8", "--no-show-signature",
+			"--format=%an <%ae>%n%cn <%ce>%n%B", shas[i])
 		if err != nil {
 			return nil, err
 		}
-		fs, err := scanAdded(short, diff, d)
-		if err != nil {
-			return nil, fmt.Errorf("reading commit %s: %w", short, err)
-		}
-		findings = append(findings, fs...)
+		text[i] = append(text[i], d.Scan(shortSHA(shas[i])+" (people and message, re-encoded)", string(enc))...)
+	}
+
+	// The flags pin every diff setting scanAdded reads, so no user or
+	// repository config (diff.noprefix, diff.submodule, diff.relative,
+	// diff.ignoreSubmodules or a .gitmodules ignore, diff.interHunkContext,
+	// log.showSignature) changes the paths, headers or lines it sees, or the
+	// marks (i18n.logOutputEncoding).
+	n = 0
+	err = gitStream(ctx, root, stdin, func(r io.Reader) (err error) {
+		n, err = scanAdded(r, shas, d, diffs)
+		return err
+	}, "-c", "core.quotePath=false", "-c", "log.showRoot=true", "log", "--no-walk=unsorted", "--stdin", "-p",
+		"--format="+commitMark+"%H", "--encoding=UTF-8", "--no-color",
+		"--no-ext-diff", "--no-textconv", "--text", "--no-renames", "--diff-merges=first-parent", "-U0",
+		"--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short",
+		"--ignore-submodules=none", "--no-relative", "--no-show-signature")
+	if err != nil {
+		return nil, err
+	}
+	if n != len(shas) {
+		return nil, fmt.Errorf("git log gave the diffs of %d of %d commits", n, len(shas))
+	}
+
+	var findings []Finding
+	for i := range shas {
+		findings = append(append(findings, text[i]...), diffs[i]...)
 	}
 	return findings, nil
 }
 
+func shortSHA(sha string) string { return sha[:min(12, len(sha))] }
+
+// eachCommitObject calls f with each commit in r, the output of git cat-file
+// --batch for shas: "<sha> commit <size>", the raw object and a newline. It
+// stops where r ends, so the caller counts the calls.
+func eachCommitObject(r io.Reader, shas []string, f func(i int, raw string)) error {
+	br := bufio.NewReader(r)
+	for i, sha := range shas {
+		head, err := br.ReadString('\n')
+		if errors.Is(err, io.EOF) {
+			return nil // git's own error, or the count, says what is missing
+		}
+		if err != nil {
+			return err
+		}
+		size, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(head, sha+" commit "), "\n"))
+		if err != nil || size < 0 {
+			return fmt.Errorf("reading commit %s: git cat-file did not give a commit", shortSHA(sha))
+		}
+		raw := make([]byte, size+1) // the object and the newline after it
+		if _, err := io.ReadFull(br, raw); err != nil {
+			return fmt.Errorf("reading commit %s: %w", shortSHA(sha), err)
+		}
+		f(i, string(raw[:size]))
+	}
+	if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+		return errors.New("git cat-file gave more than the commits asked for")
+	}
+	return nil
+}
+
 var hunkRE = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
 
-// scanAdded scans the paths and added lines of a unified diff, numbering
-// each line by its line in the new file. "diff --git" starts a file and
-// "@@" a hunk; inside a hunk every "+" line is text, even one that reads
-// like a "+++" header. A path that matches is withheld and named by its
-// place in the diff; a deleted file's path is not reported, since the
-// commit no longer holds it.
-func scanAdded(short string, diff []byte, d *Denylist) ([]Finding, error) {
-	var findings []Finding
+// commitMark starts the line git log prints before each commit's diff. No
+// line of a diff can: a hunk's lines start with "+", "-" or "\", and git
+// quotes a line break in a path.
+const commitMark = "commit "
+
+// scanAdded scans the paths and added lines of the diffs in r, each after a
+// commitMark line naming the next commit of shas, into found, by commit, and
+// returns how many commits it read. It numbers each line by its line in the
+// new file. "diff --git" starts a file and "@@" a hunk; inside a hunk every
+// "+" line is text, even one that reads like a "+++" header. A path that
+// matches is withheld and named by its place in its commit's diff; a deleted
+// file's path is not reported, since the commit no longer holds it.
+func scanAdded(r io.Reader, shas []string, d *Denylist, found [][]Finding) (int, error) {
+	n := 0               // commits begun; the current one is n-1
 	var pathHit *Finding // the current file's path finding, kept until its header shows it is not a deletion
 	flush := func() {
 		if pathHit != nil {
-			findings = append(findings, *pathHit)
+			found[n-1] = append(found[n-1], *pathHit)
 			pathHit = nil
 		}
 	}
-	label, next, nfile, inHunk := "", 0, 0, false
-	sc := bufio.NewScanner(bytes.NewReader(diff))
+	short, label, next, nfile, inHunk := "", "", 0, 0, false
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
 	for sc.Scan() {
 		line := sc.Text()
 		switch {
+		case strings.HasPrefix(line, commitMark):
+			flush()
+			if n == len(shas) || line != commitMark+shas[n] {
+				return n, errors.New("git log did not give the commits asked for, in order")
+			}
+			short, nfile, inHunk = shortSHA(shas[n]), 0, false
+			n++
+		case n == 0:
+			return n, errors.New("git log gave a diff before its first commit")
 		case strings.HasPrefix(line, "diff --git "):
 			flush()
 			nfile++
@@ -217,13 +310,16 @@ func scanAdded(short string, diff []byte, d *Denylist) ([]Finding, error) {
 			}
 		case inHunk && strings.HasPrefix(line, "+"):
 			if p, ok := d.match(line[1:]); ok {
-				findings = append(findings, Finding{Where: short + " " + label, Line: next, Pattern: p})
+				found[n-1] = append(found[n-1], Finding{Where: short + " " + label, Line: next, Pattern: p})
 			}
 			next++
 		}
 	}
 	flush()
-	return findings, sc.Err()
+	if err := sc.Err(); err != nil {
+		return n, fmt.Errorf("reading commit %s: %w", short, err)
+	}
+	return n, nil
 }
 
 // diffPath reads the path from the rest of a "diff --git a/<p> b/<p>" line.
@@ -580,6 +676,12 @@ func stripTrailingSignature(text string) string {
 // Replace refs are ignored: a push sends the real objects.
 func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	return gitInput(ctx, dir, nil, nil, args...)
+}
+
+// gitStream is git with stdin as git's standard input and its stdout given
+// to read as it is written (see runStream).
+func gitStream(ctx context.Context, dir string, stdin []byte, read func(io.Reader) error, args ...string) error {
+	return runStream(ctx, dir, stdin, read, "git", append([]string{"--no-replace-objects"}, args...)...)
 }
 
 // gitInput is git with stdin as git's standard input (none if nil) and env
