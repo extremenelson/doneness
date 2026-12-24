@@ -222,7 +222,10 @@ func scanCommits(ctx context.Context, root string, shas []string, d *Denylist) (
 	return findings, nil
 }
 
-func shortSHA(sha string) string { return sha[:min(12, len(sha))] }
+// shortSHALen is how much of a git or Dolt commit or tag name a report shows.
+const shortSHALen = 12
+
+func shortSHA(sha string) string { return sha[:min(shortSHALen, len(sha))] }
 
 // eachCommitObject calls f with each commit in r, the output of git cat-file
 // --batch for shas: "<sha> commit <size>", the raw object and a newline. It
@@ -544,10 +547,14 @@ func PrePushScan(ctx context.Context, root string, stdin []byte, held []string, 
 	return append(findings, fs...), nil
 }
 
+// maxTagDepth is how many objects tags reads from a pushed ref, the commit at
+// the end included, before it refuses the ref.
+const maxTagDepth = 10
+
 // tags scans each annotated tag from sha down to the commit it names.
 func tags(ctx context.Context, root, sha string, d *Denylist) ([]Finding, error) {
 	var findings []Finding
-	for range 10 {
+	for range maxTagDepth {
 		out, err := git(ctx, root, "cat-file", "-t", sha)
 		if err != nil {
 			return nil, err
@@ -563,7 +570,7 @@ func tags(ctx context.Context, root, sha string, d *Denylist) ([]Finding, error)
 			// A signature is either a gpgsig-sha256 header or the block
 			// that ends the message.
 			headers, msg, _ := strings.Cut(string(body), "\n\n")
-			findings = append(findings, d.Scan("tag "+sha[:min(12, len(sha))],
+			findings = append(findings, d.Scan("tag "+shortSHA(sha),
 				stripSignatures(scrubHeaders(headers))+"\n\n"+stripTrailingSignature(msg))...)
 			first, _, _ := strings.Cut(string(body), "\n")
 			sha = strings.TrimPrefix(first, "object ")

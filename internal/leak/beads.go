@@ -8,8 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -239,7 +240,7 @@ func BeadsWithCommitted(ctx context.Context, dir string, d *Denylist, bd BdRunne
 				fs = walk(id, issue, d)
 				scanned[sum] = true
 			}
-			short := v.CommitHash[:min(12, len(v.CommitHash))]
+			short := shortSHA(v.CommitHash)
 			fs = append(fs, d.Scan(d.name(id)+" committer", v.Committer)...)
 			label := d.name(id) + " "
 			for i := range fs {
@@ -379,7 +380,7 @@ func DoltHistory(ctx context.Context, dbDir string, d *Denylist, dolt DoltRunner
 	// add records fs, found in a version at commit, once per place: the
 	// key leaves the commit out, so only the newest version is reported.
 	add := func(label, commit string, fs []Finding) {
-		short := commit[:min(12, len(commit))]
+		short := shortSHA(commit)
 		for _, f := range fs {
 			k := f.String()
 			issue, isIssue := strings.CutPrefix(k, "dolt issues ")
@@ -506,12 +507,7 @@ func walk(id string, v any, d *Denylist) []Finding {
 			// denylisted account or phone number can match.
 			out = append(out, d.Scan(id+" "+path, string(x))...)
 		case map[string]any:
-			keys := make([]string, 0, len(x))
-			for k := range x {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
+			for _, k := range slices.Sorted(maps.Keys(x)) {
 				p := d.name(k)
 				if path != "" {
 					p = path + "." + p
