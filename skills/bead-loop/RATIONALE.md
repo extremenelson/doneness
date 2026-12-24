@@ -380,6 +380,31 @@ about and released, and the released bead was the next pick, so the run ended.
 **The circuit breaker at 5 no longer ends the run**
 ([Ending](#ending-continuing-and-waiting)).
 
+### The readiness lint
+
+- **Why a layer over `bops lint`.** bops already judges whether a bead is workable: its
+  status, holds, gates, capabilities and blocking labels. It does not judge whether an agent
+  can work from the bead's text, which is `/bead-prep`'s rubric. The layer adds the rubric and
+  passes bops's own rules through under their numbers, so there is no second copy of them. It
+  reads the verdict from the JSON, since exit 0 does not mean workable: read 2026-12-24,
+  `bops lint <id> --json` exits 0 for a bead it calls unworkable. Any other exit is no
+  verdict, `unknown`.
+- **Why only `no-done` blocks.** The rubric's other items are word tests, and `/bead-prep`'s
+  rationale records that none of them predicts a bead failing in the loop. A bead wrongly
+  failed is skipped on every run with nobody looking, so they warn. Whether the bead has any
+  criteria at all is the one item with a plain yes or no.
+- **Why a `Done when` section counts.** Read 2026-12-24 on this repo's ledger, most open
+  beads kept their criteria in the description and left the field empty. bops's W01 reads the
+  field alone, so taking it as is would have stopped most of a queue whose beads do say what
+  done is. The warning `ac-field-empty` asks for the text to be moved, and the dispatch prompt
+  carries the section in the field's place, so the review still gets it.
+- **Why W13 is dropped.** Under a protocol's Pools line the primary pool takes beads with no
+  `pool:` label. bops's pooled run fails exactly those, so the two would disagree on every
+  unlabelled bead. `ready` and the read-back apply the protocol's rule.
+- **Why the read-back checks again.** The lint runs from this skill's text, which a run could
+  misread or skip, and a bead can be edited between the lint and the claim. `readback=ok` is
+  the one gate every dispatch passes, so the rule that must never fail is there too.
+
 ### The conflict screen
 
 Every MR in a run branches from one base, so two that edit one file conflict, whether or not

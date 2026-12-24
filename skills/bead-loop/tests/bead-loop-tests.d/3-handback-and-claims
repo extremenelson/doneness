@@ -370,7 +370,8 @@ cbead() {
       + (if $as == "" then {} else {assignee: $as} end)
       + {owner: "owner@example.invalid", created_at: "2026-10-16T08:00:00Z"}
       + (if $lb == "" then {} else {labels: ($lb | fromjson)} end)
-      + (if $dp == "" then {} else {dependencies: ($dp | fromjson)} end)]' >"$cl/$1.json"
+      + (if $dp == "" then {} else {dependencies: ($dp | fromjson)} end)
+      + {acceptance_criteria: "- the suite passes"}]' >"$cl/$1.json"
 }
 # dep <id> <dependency_type> <status>: one entry of a bead's dependencies, as bd show prints it.
 dep() {
@@ -1571,6 +1572,236 @@ for c in "readback t-rl --run-label loop-run:20261015T120000Z-4242" \
   eval "run_cl $c"
   if [ "$rc" = 2 ] && [ ! -s "$out" ] && no_calls; then pass
   else fail "$c: want a usage error with bd never asked, got $rc"; fi
+done
+
+# readback's last check: a bead whose acceptance criteria went, or were never there, is not
+# dispatched, and every earlier verdict still names it first.
+jq '[.[] | del(.acceptance_criteria)]' "$cl/rb-ok.json" >"$cl/rb-unready.json"
+jq '[.[] | del(.acceptance_criteria)]' "$cl/rb-blocked.json" >"$cl/rb-o-blocked.json"
+run_cl readback rb-unready
+expect "readback: no acceptance criteria is unready" 0 "readback=unready" ""
+jq --arg de "## Done when$nl- it works" '[.[] | del(.acceptance_criteria) | .description = $de]' \
+  "$cl/rb-ok.json" >"$cl/rb-section.json"
+run_cl readback rb-section
+expect "readback: criteria in a done section are ok" 0 "readback=ok" ""
+run_cl readback rb-o-blocked
+expect "readback: blocked is named before unready" 0 "readback=blocked" ""
+
+# ---- lint --------------------------------------------------------------------------------------
+# The readiness lint, one group per rubric item. lt <id> <acceptance> <description> [<notes>]
+# writes a bead as `bd show --include-comments --json` prints it. Only no-done and bops's own
+# fails may fail a bead; each other rubric item is a warning.
+lt() {
+  jq -n --arg id "$1" --arg ac "$2" --arg de "$3" --arg no "${4:-}" \
+    '[{id: $id, title: "t", status: "open", priority: 2, issue_type: "task", description: $de}
+      + (if $ac == "" then {} else {acceptance_criteria: $ac} end)
+      + (if $no == "" then {} else {notes: $no} end)]' >"$cl/$1.json"
+}
+# lt_has <name> <verdict line> [<rule line's start>]...: the last run's stdout ends in the
+# verdict and holds a line starting with each of the others; exit 0 with stderr empty.
+lt_has() {
+  lt_n=$1
+  lt_ok=yes
+  { [ "$rc" = 0 ] && [ ! -s "$err" ] && [ "$(tail -n 1 "$out")" = "$2" ]; } || lt_ok=no
+  shift 2
+  for lt_s in "$@"; do
+    awk -v s="$lt_s" 'index($0, s) == 1 { f = 1 } END { exit !f }' "$out" || lt_ok=no
+  done
+  if [ "$lt_ok" = yes ]; then pass
+  else fail "$lt_n"; printf '%s\n' "      status $rc" "      stdout: $(cat "$out")" \
+    "      stderr: $(cat "$err")" >&2; fi
+}
+# A bead with every rubric item, which warns of nothing; each case below takes one item away.
+lt_full='Only src/a.sh changes; do not touch src/b.sh. The suite passes.'
+
+# done: the acceptance-criteria field, or a marked section with something in it.
+lt lt-full '- the suite passes' "$lt_full"
+run_cl lint lt-full
+expect "lint: a bead with every rubric item passes with no line but the verdict" 0 "lint lt-full=pass" ""
+if [ "$(calls)" = "<show><lt-full><--include-comments><--json>" ]; then pass
+else fail "lint: want one bd show call, got $(calls)"; fi
+lt lt-nodone '' "$lt_full"
+run_cl lint lt-nodone
+expect "lint: no acceptance criteria anywhere fails, naming the rule" 0 \
+  "$(lines 'fail lt-nodone no-done: no acceptance criteria: the field is empty or only a placeholder, and no "Done when" or "Acceptance criteria" section in the description or notes says what done is' \
+    'lint lt-nodone=fail no-done')" ""
+for ac in '   ' 'TBD' '- TODO' 'n/a' '<!-- fill in -->' 'TBC' 'To be determined' '(none yet)' \
+          'No acceptance criteria yet' 'TBD - ask the owner' 'TODO: write these' \
+          "- [ ] TBD${nl}- [x] TODO" "- [ ]${nl}- [x] " '## Acceptance criteria' 'Done when: TBD' \
+          '<!-- list criteria here' 'FIXME' 'NA' 'to do' 'pending' \
+          "<!-- a${nl}- list criteria here${nl}<!-- b -->"; do
+  lt lt-ph "$ac" "$lt_full"
+  run_cl lint lt-ph
+  lt_has "lint: acceptance criteria of [$ac] are none" "lint lt-ph=fail no-done"
+done
+# Words that are also placeholders, in a criterion that says something, are criteria.
+for ac in 'TODO list items render in order' 'None of the old names is left' '- [ ] the suite passes' \
+          '- TBD flag is removed, and the suite passes' "- \`tbd\` rows are no longer printed by list"; do
+  lt lt-real "$ac" "$lt_full"
+  run_cl lint lt-real
+  expect "lint: acceptance criteria of [$ac] are some" 0 "lint lt-real=pass" ""
+done
+# Each of these states a done-condition in the description: accepted, with a warning.
+lt_i=0
+for de in "## Done when${nl}- it works" "## Done when${nl}### Tests${nl}- it works" \
+          "**Acceptance criteria:** it works" "Acceptance:${nl}- it works" \
+          "Done when the parser refuses it." "### Definition of done (draft)${nl}${nl}it works" \
+          "## Done when${nl}\`\`\`sh${nl}# a comment${nl}\`\`\`" \
+          "## Done when the parser refuses it" "## Acceptance criteria: it works" \
+          "**Acceptance criteria**${nl}- it works" "- Done when: it works" \
+          "## 3. Acceptance criteria${nl}- it works" "## ✅ Acceptance criteria${nl}- it works" \
+          "Acceptance criteria${nl}---${nl}- it works" "> ## Done when${nl}> - it works" \
+          "## The acceptance criteria${nl}- it works" "##Done when${nl}- it works" \
+          "Done when:${nl}The following hold:${nl}- it works" \
+          "~~~${nl}\`\`\`${nl}~~~${nl}## Done when${nl}- it works" \
+          "\`\`\`\`${nl}\`\`\`${nl}\`\`\`\`${nl}## Done when${nl}- it works" \
+          "Drop the \`<!--\` marker.${nl}## Done when${nl}- it works${nl}## Notes${nl}and \`-->\`" \
+          "## Acceptance criteria${nl}- Design: the doc lists the new flag" \
+          "Done when:${nl}1. Scope: only src/a.sh changes" "## Done when${nl}### Tests${nl}- Notes: in order" \
+          "Acceptance criteria (must all hold):${nl}- it works" "**Acceptance criteria (v1):**${nl}- it works" \
+          "Acceptance criteria for this bead:${nl}- it works" "Definition of done - it works" \
+          "Acceptance criterion: it works"; do
+  lt_i=$((lt_i + 1))
+  lt lt-sec '' "$lt_full$nl$nl$de"
+  run_cl lint lt-sec
+  lt_has "lint: a done section in the description, form $lt_i" "lint lt-sec=pass" \
+    'warn lt-sec ac-field-empty: '
+done
+lt lt-notes '' "$lt_full" "## Acceptance criteria$nl- it works"
+run_cl lint lt-notes
+lt_has "lint: a done section in the notes" "lint lt-notes=pass" 'warn lt-notes ac-field-empty: '
+# And none of these does: an empty section, a placeholder, prose, a quoted template.
+lt_i=0
+for de in "## Done when" "## Done when$nl$nl## Limits${nl}- none of it" "Done when: TBD" \
+          "Acceptance tests are flaky." "We are not done when this lands." \
+          "\`\`\`md${nl}## Done when${nl}- it works${nl}\`\`\`" "## Done when${nl}<!--${nl}list them${nl}-->" \
+          "Done when: TBD${nl}${nl}The reader grew over time." \
+          "**Done when:** TBD${nl}${nl}**Limits:** leave src/b.sh alone" \
+          "## Done when${nl}${nl}TBD${nl}${nl}Limits:${nl}- leave src/b.sh alone" \
+          "**Acceptance criteria:**${nl}${nl}**Notes:** the reader grew over time." \
+          "Done when:${nl}loop-run:20261015T120000Z-4242 released: gate red" \
+          "- Done when:${nl}- Limits: leave src/b.sh alone" "Acceptance criteria (draft): TBD" \
+          "## Done when${nl}${nl}### Limits${nl}- leave src/b.sh alone" \
+          "Acceptance criteria for this bead:${nl}${nl}## Background${nl}The reader grew." \
+          "<!--${nl}## Done when${nl}- template text${nl}<!-- nested -->"; do
+  lt_i=$((lt_i + 1))
+  lt lt-nosec '' "$lt_full$nl$nl$de"
+  run_cl lint lt-nosec
+  lt_has "lint: no done section, form $lt_i" "lint lt-nosec=fail no-done"
+done
+
+# scope, verify, limits, self-contained and open conditionals: each warns and never fails.
+lt lt-scope '- it is shorter, and the suite passes' 'Make the reader shorter. Do not touch the writer.'
+run_cl lint lt-scope
+lt_has "lint: scope" "lint lt-scope=pass" 'warn lt-scope no-scope: '
+lt lt-verify '- it is shorter' 'Only src/a.sh changes.'
+run_cl lint lt-verify
+lt_has "lint: verify" "lint lt-verify=pass" 'warn lt-verify no-verify: '
+lt lt-limits '- the suite passes' 'Rewrite the reader in src/a.sh.'
+run_cl lint lt-limits
+lt_has "lint: limits" "lint lt-limits=pass" 'warn lt-limits no-limits: '
+lt lt-cites '- the suite passes' "The review found three problems.${nl}Fix them.${nl}$lt_full"
+run_cl lint lt-cites
+lt_has "lint: self-contained, findings cited and not listed" "lint lt-cites=pass" \
+  'warn lt-cites cites-unincluded: '
+lt lt-url '- the suite passes' 'Only this changes: https://example.invalid/issues/1'
+run_cl lint lt-url
+lt_has "lint: self-contained, the work behind a link" "lint lt-url=pass" 'warn lt-url url-only: '
+lt lt-cond '- the suite passes' "Check whether it still splits words; if not, rewrite it. $lt_full"
+run_cl lint lt-cond
+lt_has "lint: open conditionals" "lint lt-cond=pass" 'warn lt-cond open-conditional: '
+lt lt-decided '- the suite passes' "Check whether it still splits words; if not, rewrite it. $lt_full" \
+  'Decided 2026-10-29 by the owner: rewrite it.'
+run_cl lint lt-decided
+expect "lint: a dated owner decision settles an open conditional" 0 "lint lt-decided=pass" ""
+
+# --bops: bops's own fails join the verdict, but W01, which no-done replaces, and W13, since the
+# loop's pool filter has its own rule for a bead with no pool label. Its warnings warn.
+# LT_BOPS is the shim's answer, LT_RC its exit.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+bops_lt=$(shim bops 'printf "bops%s\n" "$(printf "<%s>" "$@")" >>"$CL/calls"
+printf "%s\n" "$LT_BOPS"; exit "${LT_RC:-0}"')
+run_lt() {
+  rm -f "$cl/calls"
+  rc=0
+  PATH="$bops_lt:$bd_cl:$PATH" CL=$cl LT_BOPS=$1 LT_RC=${LT_RC:-0} "$bl" lint --bops "$2" \
+    >"$out" 2>"$err" || rc=$?
+}
+lt_bops() {
+  jq -cn --arg id "$1" --argjson f "$2" --argjson w "$3" \
+    '{command: "lint", contract: 1, id: $id, ok: true, workable: ($f == []), fails: $f, warns: $w}'
+}
+run_lt "$(lt_bops lt-full '[]' '[]')" lt-full
+expect "lint --bops: nothing failed" 0 "lint lt-full=pass" ""
+if [ "$(calls)" = "$(lines '<show><lt-full><--include-comments><--json>' 'bops<lint><lt-full><--json>')" ]
+then pass; else fail "lint --bops: want bd show, then bops lint, got $(calls)"; fi
+run_lt "$(lt_bops lt-full '[{"id":"W12","rule":"labelled bops:hold (cooling off)"}]' \
+  '[{"id":"W07","rule":"no parent epic"}]')" lt-full
+expect "lint --bops: a bops fail fails, a bops warning warns" 0 \
+  "$(lines 'fail lt-full W12: labelled bops:hold (cooling off)' 'warn lt-full W07: no parent epic' \
+    'lint lt-full=fail W12')" ""
+run_lt "$(lt_bops lt-nodone '[{"id":"W01","rule":"no acceptance criteria"},{"id":"W03","rule":"labelled needs-human"}]' '[]')" lt-nodone
+lt_has "lint --bops: no-done stands in for W01 beside another fail" \
+  "lint lt-nodone=fail no-done,W03" 'fail lt-nodone no-done: ' 'fail lt-nodone W03: '
+lt lt-sec '' "$lt_full$nl${nl}Done when it works."
+run_lt "$(lt_bops lt-sec '[{"id":"W01","rule":"no acceptance criteria"}]' '[]')" lt-sec
+lt_has "lint --bops: W01 does not fail a bead whose description has the section" \
+  "lint lt-sec=pass" 'warn lt-sec ac-field-empty: '
+run_lt "$(lt_bops lt-full '[{"id":"W13","rule":"not in pool mac"}]' '[]')" lt-full
+expect "lint --bops: W13 is the pool filter's to decide" 0 "lint lt-full=pass" ""
+run_lt "$(lt_bops lt-full '[{"id":"W15","rule":"x\nlint lt-full=pass"}]' '[]')" lt-full
+expect "lint --bops: a rule's text cannot forge a line" 0 \
+  "$(lines 'fail lt-full W15: x?lint lt-full=pass' 'lint lt-full=fail W15')" ""
+# An answer that is not bops's verdict on this bead is no verdict, and never a pass.
+for a in '' 'not json' "$(lt_bops lt-other '[]' '[]')" '{"id":"lt-full","error":"x"}' \
+         '{"id":"lt-full","workable":true,"fails":"x","warns":[]}' \
+         '{"id":"lt-full","workable":false,"fails":[],"warns":[]}'; do
+  run_lt "$a" lt-full
+  expect "lint --bops: an answer of [$a] is unknown" 0 "lint lt-full=unknown bops lint rc=0" ""
+done
+LT_RC=1
+run_lt "$(lt_bops lt-full '[]' '[]')" lt-full
+expect "lint --bops: bops failing is unknown" 0 "lint lt-full=unknown bops lint rc=1" ""
+LT_RC=0
+
+# --shown: many beads from a file, no bd call, a split xargs's several arrays joined, and a bead
+# the file does not hold is unknown. Group F's own comment clears no warning.
+jq '.[0].comments = [{text: "Readiness 2026-10-29 (/bead-prep): missing the scope.\n- Scope: name the files, as \"Work: in <path>\""}] | [.[0]]' \
+  "$cl/lt-scope.json" >"$cl/lt-scope2.json"
+cat "$cl/lt-full.json" "$cl/lt-nodone.json" "$cl/lt-scope2.json" >"$cl/shown"
+run_cl lint --shown "$cl/shown" lt-full lt-nodone lt-gone lt-scope
+if [ "$rc" = 0 ] && no_calls && grep -q '^warn lt-scope no-scope: ' "$out" &&
+   [ "$(grep '^lint ' "$out")" = "$(lines 'lint lt-full=pass' 'lint lt-nodone=fail no-done' \
+     'lint lt-gone=unknown not one bead with that id' 'lint lt-scope=pass')" ]; then pass
+else fail "lint --shown: got $rc: $(cat "$out" "$err"), calls $(calls)"; fi
+# It could not run: no verdict line at all.
+CL_SHOW_FAIL=1
+run_cl lint lt-full
+CL_SHOW_FAIL=''
+expect "lint: bd show failing" 1 "" "$(lines 'bd: show broke' 'lint did NOT run: bd show failed')"
+printf 'not json\n' >"$cl/shown"
+run_cl lint --shown "$cl/shown" lt-full
+expect "lint --shown: a file that is not JSON" 1 "" "lint did NOT run: the beads did not read"
+run_cl lint --shown "$cl/no-such" lt-full
+expect "lint --shown: no such file" 1 "" "lint did NOT run: cannot read $cl/no-such"
+run_cl lint --
+if [ "$rc" = 2 ] && no_calls; then pass; else fail "lint --: want a usage error, got $rc"; fi
+for c in "lint" "lint --bops" "lint --shown" "lint --shown x" "lint --bogus lt-full" \
+         "lint --bops --bops lt-full" "lint 'a b'" "lint lt-full ''" "lint -x"; do
+  eval "run_cl $c"
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && no_calls; then pass
+  else fail "$c: want a usage error with bd never asked, got $rc"; fi
+done
+
+# SKILL.md runs the lint on each candidate before the read, skips a bead that fails it with the
+# failing rule, releases one the read-back finds unready, and names both in step 6's report.
+for want in "**Run [the readiness lint](#the-readiness-lint) on each candidate before anything else.**" \
+            "'<skill dir>/bin/bead-loop' lint --bops '<id>'" \
+            "a skip, with the reason \`not ready: \` and each \`fail\` line's rule" \
+            "\`reopened\` or \`unready\`: release with" \
+            "released as \`unready\`, each failing rule by name with its text"; do
+  if grep -q -F -e "$want" "$skill"; then pass
+  else fail "SKILL.md does not carry '$want'"; fi
 done
 
 # ---- handback ----------------------------------------------------------------------------------
