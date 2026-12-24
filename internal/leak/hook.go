@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // Shell context around a command word, for the loose publish regex: the
@@ -451,6 +452,11 @@ func resolve(dir, p string) (string, bool) {
 // for the guard to see. A directory that does not exist (fs.ErrNotExist),
 // one with no beads ledger, and a machine without bd all report ledger=false
 // and no error; any other failure is an error, and the guard blocks.
+//
+// The two settings are read at once, since the hook reads them before every
+// bd command, but only where there is a ledger. Both reads are left to end,
+// and their answers are judged in a fixed order, so which one ends first
+// changes nothing.
 func AutoPush(ctx context.Context, dir string, bd BdRunner) (ledger, off bool, err error) {
 	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 		return false, false, nil // nothing there yet: no ledger to push
@@ -486,13 +492,21 @@ func AutoPush(ctx context.Context, dir string, bd BdRunner) (ledger, off bool, e
 		}
 		return strings.ToLower(strings.TrimSpace(str)), nil
 	}
+	var local string
+	var localErr error
+	var reading sync.WaitGroup
+	reading.Add(1)
+	go func() {
+		defer reading.Done()
+		local, localErr = get("dolt.local-only")
+	}()
 	push, err := get("dolt.auto-push")
+	reading.Wait()
 	if err != nil {
 		return true, false, err
 	}
-	local, err := get("dolt.local-only")
-	if err != nil {
-		return true, false, err
+	if localErr != nil {
+		return true, false, localErr
 	}
 	off = push == "false" || push == "0" || push == "no" || push == "off" ||
 		local == "true" || local == "1" || local == "yes" || local == "on"

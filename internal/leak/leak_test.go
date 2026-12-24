@@ -1206,6 +1206,15 @@ func TestAutoPush(t *testing.T) {
 	if _, _, err := AutoPush(context.Background(), "/", cfg("", "", true)); err == nil {
 		t.Error("config get failing: want an error")
 	}
+	localFails := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if args[0] == "config" && args[2] == "dolt.local-only" {
+			return nil, errors.New("bd broke")
+		}
+		return []byte(`{"value":"true"}`), nil
+	}
+	if ledger, _, err := AutoPush(context.Background(), "/", localFails); !ledger || err == nil {
+		t.Errorf("only local-only failing: ledger %v err %v; want an error", ledger, err)
+	}
 	bad := func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		if args[0] == "where" {
 			return []byte(`{}`), nil
@@ -1870,7 +1879,7 @@ func TestAutoPushWithoutBd(t *testing.T) {
 }
 
 // TestCommitsRootWithShowRootOff: log.showRoot=false hides a root commit's
-// diff from git show; the scan must not depend on it.
+// diff from git log; the scan must not depend on it.
 func TestCommitsRootWithShowRootOff(t *testing.T) {
 	isolate(t)
 	root, _ := filepath.EvalSymlinks(t.TempDir())
@@ -2203,7 +2212,10 @@ func TestCommitsReencodes(t *testing.T) {
 	who := "J M\xfcller <j@example.invalid> 1700000000 +0000" // ISO-8859-1
 	raw := "tree " + tree + "\nparent " + parent + "\nauthor " + who + "\ncommitter " + who + "\nencoding ISO-8859-1\n\nfix\n"
 	sha := hashObject(t, root, "commit", raw)
-	got, err := Commits(context.Background(), root, []string{parent + ".." + sha}, d)
+	// A plain commit after it, so it is not the first one read.
+	plain := "A <a@example.invalid> 1700000001 +0000"
+	next := hashObject(t, root, "commit", "tree "+tree+"\nparent "+sha+"\nauthor "+plain+"\ncommitter "+plain+"\n\nplain\n")
+	got, err := Commits(context.Background(), root, []string{"--topo-order", parent + ".." + next}, d)
 	if err != nil {
 		t.Fatal(err)
 	}
