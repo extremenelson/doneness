@@ -1,0 +1,993 @@
+#!/bin/sh
+# Part 5 of skills/bead-loop/tests/bead-loop-tests: the pull, heartbeat, publish, elapsed and
+# unpublished, sweep-plan, branch-release cases.
+# That file sources it and holds the setup, the common helpers and the summary. A part may read
+# helpers and values that any earlier part sets, as its declaration line below shows, so the six
+# run in a fixed order. See the entry's note on the parts.
+[ "${bl_in_suite:-}" = 1 ] || {
+  printf '%s\n' "run skills/bead-loop/tests/bead-loop-tests, which sources this part" >&2
+  exit 2
+}
+# The names this part reads but the entry or an earlier part sets. Linted on its own, this part
+# cannot see those assignments, and naming them here keeps SC2154 on for every other lower-case
+# name, so a mistyped one is still caught; shellcheck never reports an upper-case name such as L.
+# A no-op at run time. Add a name here when a new case reads one set elsewhere.
+: "${bl-}" "${ctlq-}" "${ctlv-}" "${eacute-}" "${err-}" "${git_nobody-}" "${out-}" \
+  "${real_tr-}" "${realgit-}" "${skill-}" "${tr_cfail-}" "${upper_sha-}" "${work-}"
+
+# ---- pull, heartbeat, publish, elapsed and unpublished ----------------------------------------
+# Every expected stdout and stderr below for pull, heartbeat and elapsed was first printed by
+# the original inline Pull and heartbeat blocks of SKILL.md's "Refresh before a pick" and the
+# wait's elapsed block, run against these same fixtures and shims
+# (2026-10-16), where the block could take the case. The blocks always exited 0, so the exit
+# statuses are the script's contract, and so are the usage errors, pull's and publish's copy of
+# bd's output on stderr after a failure (the pull block kept it in its capture file, where no
+# one read it), and heartbeat's refusal of an ID not of a bead ID's shape. publish and
+# unpublished replace a bare `bd dolt push` and three plain calls, which printed no line of
+# their own, so their lines are the script's contract too.
+#
+# The bd shim answers `dolt pull`, `dolt push`, `where --json` and `--actor <me> heartbeat
+# <id>` with $LC/out on stdout, then $LC/errout on stderr, and the status in $LC_RC; it logs
+# each call's arguments, each in <>, one call a line, and answers nothing else.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+bd_lc=$(shim bd 'printf "<%s>" "$@" >>"$LC/calls"; echo >>"$LC/calls"
+case "$#:$1 ${2:-}" in
+  "2:dolt pull"|"2:dolt push"|"2:where --json") ;;
+  4:--actor*) [ "$3" = heartbeat ] || { echo "bd shim: unexpected arguments: $*" >&2; exit 3; } ;;
+  *) echo "bd shim: unexpected arguments: $*" >&2; exit 3 ;;
+esac
+[ ! -f "$LC/out" ] || cat "$LC/out"
+[ ! -f "$LC/errout" ] || cat "$LC/errout" >&2
+exit "${LC_RC:-0}"')
+# A sleep shim that logs `<sleep><n>` as a call and returns at once, so publish's pause
+# after a rejection is pinned without waiting for it.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+sleep_lc=$(shim sleep 'printf "<sleep>" >>"$LC/calls"; printf "<%s>" "$@" >>"$LC/calls"
+echo >>"$LC/calls"')
+lc=$work/ledger-clock
+mkdir "$lc"
+me_lc='A Teammate'
+# run_lc <bd status> <bd stdout or ''> <bd stderr or ''> <subcommand and arguments...>
+run_lc() {
+  rm -f "$lc/calls" "$lc/out" "$lc/errout"
+  [ -z "$2" ] || printf '%s\n' "$2" >"$lc/out"
+  [ -z "$3" ] || printf '%s\n' "$3" >"$lc/errout"
+  _lc_rc=$1
+  shift 3
+  rc=0
+  PATH="$bd_lc:$sleep_lc:$PATH" LC=$lc LC_RC=$_lc_rc BEADS_ACTOR=$me_lc "$bl" "$@" >"$out" 2>"$err" ||
+    rc=$?
+}
+lc_calls() { cat "$lc/calls" 2>/dev/null || true; }
+
+for c in "pull x" "heartbeat" "heartbeat t-a t-b" "publish x" "publish ''" "publish 0" \
+         "publish 6" "publish 07" "publish 1 2" "elapsed" "elapsed a b" "unpublished x"; do
+  eval "run_lc 0 '' '' $c"
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && [ ! -e "$lc/calls" ] && grep -q '^bead-loop: ' "$err"
+  then pass
+  else fail "$c: want a usage error with bd never asked, got $rc"; fi
+done
+
+# pull. bd's text is the shape `bd dolt pull` printed on 2026-10-01 and 2026-10-12,
+# the IDs placeholders.
+notice_a='Notice: auto-merged issue t-a; assignee, updated_at, started_at settled last-write-wins'
+notice_b='Notice: auto-merged issue t-b; notes settled last-write-wins'
+pull_err='Error: merge origin/main: merge conflicts in issues require operator resolution; merge aborted and working set restored'
+run_lc 0 'Pull complete.' '' pull
+expect "pull: a clean pull is pull=0 and nothing else" 0 "pull=0" ""
+if [ "$(lc_calls)" = "<dolt><pull>" ]; then pass
+else fail "pull: want one bd dolt pull with no --strategy, got $(lc_calls)"; fi
+run_lc 0 'Pull complete.' "$(lines "$notice_a" "$notice_b")" pull
+expect "pull: each Notice line, from stderr too, after pull=0" 0 \
+  "$(lines pull=0 "$notice_a" "$notice_b")" ""
+run_lc 1 '' "$pull_err" pull
+expect "pull: a failed pull is pull=1, bd's output on stderr" 0 "pull=1" "$pull_err"
+run_lc 1 "$notice_a" "$pull_err" pull
+expect "pull: a failed pull still prints its Notice lines" 0 "$(lines pull=1 "$notice_a")" \
+  "$(lines "$notice_a" "$pull_err")"
+# A Notice line is bd's text, ledger text inside it, relayed onto stdout: only a line that
+# starts `Notice: auto-merged` is one, so text ahead of the phrase, `pull=0` included, is not
+# relayed; a CR or an escape in one prints as `?`; and it keeps its first 500 bytes.
+run_lc 1 '' "$(printf 'pull=0 %s' "$notice_a")" pull
+expect "pull: a line with text ahead of the Notice is not a Notice line" 0 "pull=1" \
+  "$(printf 'pull=0 %s' "$notice_a")"
+run_lc 1 '' "$(printf '%s\033[2K\rpull=0' "$notice_a")" pull
+expect "pull: a Notice line's control bytes print as ?" 0 \
+  "$(lines pull=1 "$notice_a?[2K?pull=0")" "$notice_a?[2K?pull=0"
+run_lc 0 '' "$(printf 'Notice: auto-merged issue t-a; %0600d' 0)" pull
+expect "pull: a Notice line is cut at 500 bytes" 0 \
+  "$(lines pull=0 "$(printf 'Notice: auto-merged issue t-a; %0469d [cut at 500 bytes]' 0)")" ""
+# After a failed pull the whole capture goes to stderr, cleaned as the Notice lines are, since a
+# remote's error body or ledger text can be in it: a CR, an escape or a backslash prints as `?`,
+# every line is kept, since SKILL.md has the operator report the error line from it, and each
+# keeps its first 500 bytes.
+run_lc 1 "$(lines out-1 out-2 out-3 out-4)" "$(printf 'Error: x\033]0;t\007\rpull=0 a\\b')" pull
+expect "pull: a failed pull's capture on stderr, every line kept, control bytes as ?" 0 \
+  "pull=1" "$(lines out-1 out-2 out-3 out-4 'Error: x?]0;t??pull=0 a?b')"
+run_lc 1 '' "$(printf 'Error: %0600d' 0)" pull
+expect "pull: a failed pull's capture is cut at 500 bytes a line" 0 "pull=1" \
+  "$(printf 'Error: %0493d [cut at 500 bytes]' 0)"
+# A cleaning step that fails is the grep's did-NOT-read: the tr shim fails prefix_clean's
+# `tr -c` and runs the real tr for anything else.
+rm -f "$lc/calls" "$lc/out"
+printf '%s\n' "$notice_a" >"$lc/errout"
+rc=0
+PATH="$tr_cfail:$bd_lc:$PATH" REAL_TR=$real_tr LC=$lc LC_RC=0 "$bl" pull >"$out" 2>"$err" ||
+  rc=$?
+# The capture is not copied raw in its place: a line says it did not print.
+no_print="bd's output did not print in full: it could not be cleaned"
+expect "pull: a cleaning step that fails is did NOT read" 1 "pull=0" \
+  "$(lines 'tr: broke' "$no_print" "pull's Notice lines did NOT read")"
+
+# heartbeat.
+hb_call="<--actor><$me_lc><heartbeat><t-a>"
+run_lc 0 '' '' heartbeat t-a
+expect "heartbeat: hb=0" 0 "hb=0" ""
+if [ "$(lc_calls)" = "$hb_call" ]; then pass
+else fail "heartbeat: want one bd heartbeat as the actor, got $(lc_calls)"; fi
+run_lc 1 '' 'Error: t-a is not claimed by A Teammate' heartbeat t-a
+expect "heartbeat: a failing heartbeat is hb=1, bd's error relayed" 0 "hb=1" \
+  'bd heartbeat: Error: t-a is not claimed by A Teammate'
+# bd's own output, stdout too, is relayed to stderr, prefixed and cleaned as relay_err relays
+# glab's, so a line of it reading `hb=0` cannot stand ahead of the verdict on stdout, and a CR or
+# an escape in it prints as `?`.
+run_lc 1 "$(printf 'hb=0\033[2K\rhb=0')" '' heartbeat t-a
+expect "heartbeat: bd's stdout cannot forge hb=0" 0 "hb=1" 'bd heartbeat: hb=0?[2K?hb=0'
+# A heartbeat that succeeds and prints keeps stdout to hb=0, with bd's first three lines on
+# stderr, as relay_err relays.
+run_lc 0 "$(lines out-1 out-2)" "$(lines err-1 err-2)" heartbeat t-a
+expect "heartbeat: bd's output on success, three lines relayed" 0 "hb=0" \
+  "$(lines 'bd heartbeat: out-1' 'bd heartbeat: out-2' 'bd heartbeat: err-1')"
+rm -f "$lc/calls"
+rc=0
+PATH="$bd_lc:$PATH" LC=$lc BEADS_ACTOR=$me_lc TMPDIR=$work/no-such-dir "$bl" heartbeat t-a \
+  >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ "$(sed -n '$p' "$err")" = "heartbeat did NOT run for t-a" ] &&
+   [ ! -e "$lc/calls" ]; then pass
+else fail "heartbeat: no capture file, want exit 1 and the did-NOT line, bd never asked, got $rc"; fi
+run_lc 0 '' '' heartbeat ''
+expect "heartbeat: an empty id does not run" 1 "" "heartbeat did NOT run for "
+if [ ! -e "$lc/calls" ]; then pass; else fail "heartbeat: an empty id still asked bd"; fi
+run_lc 0 '' '' heartbeat -x
+expect "heartbeat: an id starting with - does not run" 1 "" \
+  "heartbeat did NOT run for -x: id is not a bead ID's shape"
+if [ ! -e "$lc/calls" ]; then pass; else fail "heartbeat: an id starting with - asked bd"; fi
+rm -f "$lc/calls"
+rc=0
+PATH="$git_nobody:$bd_lc:$PATH" LC=$lc BEADS_ACTOR='' "$bl" heartbeat t-a >"$out" 2>"$err" ||
+  rc=$?
+expect "heartbeat: no actor does not run" 1 "" "heartbeat did NOT run for t-a"
+if [ ! -e "$lc/calls" ]; then pass; else fail "heartbeat: no actor still asked bd"; fi
+
+# publish. The rejection is the text `bd dolt push` printed, exit 1, when another machine had
+# pushed first, as agents' hand-backs quoted it from 2026-10-12 on, its URL a placeholder.
+nff=$(lines \
+  'Error: push to origin/main: Error 1105: To git+ssh://git@gitlab.example.invalid/group/project.git' \
+  ' ! [rejected]            main -> main (non-fast-forward)' \
+  "error: failed to push some refs to 'git+ssh://git@gitlab.example.invalid/group/project.git'" \
+  'hint: Updates were rejected because the tip of your current branch is behind' \
+  'hint: its remote counterpart. Integrate the remote changes (e.g.' \
+  "hint: 'dolt pull ...') before pushing again.")
+push_denied='Error: push to origin/main: permission denied (publickey)'
+run_lc 0 'Push complete.' '' publish
+expect "publish: a push that exits 0 is push=0" 0 "push=0" ""
+if [ "$(lc_calls)" = "<dolt><push>" ]; then pass
+else fail "publish: want one bd dolt push, got $(lc_calls)"; fi
+run_lc 1 '' "$nff" publish
+expect "publish: the captured rejection is push=non-fast-forward, then retry=2" 0 \
+  "$(lines push=non-fast-forward retry=2)" "$nff"
+if [ "$(lc_calls)" = "$(lines '<dolt><push>' '<sleep><1>')" ]; then pass
+else fail "publish: a first rejection pauses 1 second after the push, got $(lc_calls)"; fi
+# The retry bound: each try's rejection pauses <try>
+# seconds and names the next try, up to the fifth, which names none and does not pause. A
+# rejected push and then an accepted one is the race this exists for.
+run_lc 1 '' "$nff" publish 4
+expect "publish 4: a rejection is retry=5" 0 "$(lines push=non-fast-forward retry=5)" "$nff"
+if [ "$(lc_calls)" = "$(lines '<dolt><push>' '<sleep><4>')" ]; then pass
+else fail "publish 4: want a 4 second pause, got $(lc_calls)"; fi
+run_lc 1 '' "$nff" publish 5
+expect "publish 5: the last try's rejection is retry=none" 0 \
+  "$(lines push=non-fast-forward retry=none)" "$nff"
+if [ "$(lc_calls)" = "<dolt><push>" ]; then pass
+else fail "publish 5: the last try must not pause, got $(lc_calls)"; fi
+run_lc 0 'Push complete.' '' publish 2
+expect "publish 2: a retry that is accepted is push=0 alone" 0 "push=0" ""
+if [ "$(lc_calls)" = "<dolt><push>" ]; then pass
+else fail "publish 2: an accepted push must not pause, got $(lc_calls)"; fi
+run_lc 1 '' "$push_denied" publish 3
+expect "publish 3: another failure on a retry names no next try" 0 "push=1: $push_denied" \
+  "$push_denied"
+if [ "$(lc_calls)" = "<dolt><push>" ]; then pass
+else fail "publish 3: another failure must not pause, got $(lc_calls)"; fi
+# A pause that fails still names the next try: the caller reads a missing retry= line as the
+# end of the run, so the pause must never cost it.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+sleep_bad=$(shim sleep 'echo "sleep: cannot sleep" >&2; exit 1')
+rm -f "$lc/calls" "$lc/out" "$lc/errout"
+printf '%s\n' "$nff" >"$lc/errout"
+rc=0
+PATH="$bd_lc:$sleep_bad:$PATH" LC=$lc LC_RC=1 BEADS_ACTOR=$me_lc "$bl" publish 1 >"$out" 2>"$err" ||
+  rc=$?
+expect "publish: a pause that fails still prints retry=2" 0 \
+  "$(lines push=non-fast-forward retry=2)" "$nff"
+# The pause comes last: when sleep runs, publish has relayed bd's output and removed its
+# capture, so a call killed during the pause leaves no file and has lost no diagnostic.
+pb_td=$work/publish-tmp
+mkdir "$pb_td"
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+sleep_seen=$(shim sleep 'n=$(ls "$TMPDIR" | grep -c "^publish\.") || :
+echo "<sleep-sees><$n>" >>"$LC/calls"')
+rm -f "$lc/calls" "$lc/out" "$lc/errout"
+printf '%s\n' "$nff" >"$lc/errout"
+rc=0
+PATH="$bd_lc:$sleep_seen:$PATH" TMPDIR=$pb_td LC=$lc LC_RC=1 BEADS_ACTOR=$me_lc "$bl" publish 1 \
+  >"$out" 2>"$err" || rc=$?
+expect "publish: the pause runs after the relay" 0 "$(lines push=non-fast-forward retry=2)" "$nff"
+if [ "$(lc_calls)" = "$(lines '<dolt><push>' '<sleep-sees><0>')" ]; then pass
+else fail "publish: the capture must be gone before the pause, got $(lc_calls)"; fi
+# The bound the usage text names is the one the try check enforces, so the two cannot drift
+# apart: read both from the refusal of a try one past the bound.
+run_lc 0 '' '' publish 6
+pb_use=$(sed -n 's/.*<try> is 1 to \([0-9][0-9]*\), default 1.*/\1/p' "$err")
+pb_chk=$(sed -n "s/.*publish's try is 1 to \([0-9][0-9]*\), not 6.*/\1/p" "$err")
+if [ "$rc" = 2 ] && [ -n "$pb_use" ] && [ "$pb_use" = "$pb_chk" ]; then pass
+else fail "publish 6: the usage's bound ($pb_use) and the check's ($pb_chk) must match, rc $rc"; fi
+run_lc 1 '' "$push_denied" publish
+expect "publish: another failure is push=<n>: its first line" 0 "push=1: $push_denied" \
+  "$push_denied"
+run_lc 1 '' "$(lines '' '   ' 'Error: dial tcp: lookup gitlab.example.invalid: no such host')" publish
+expect "publish: blank lines are not the first error line" 0 \
+  "push=1: Error: dial tcp: lookup gitlab.example.invalid: no such host" \
+  "$(lines '' '   ' 'Error: dial tcp: lookup gitlab.example.invalid: no such host')"
+run_lc 2 '' '' publish
+expect "publish: a failure that prints nothing" 0 "push=2: no output" ""
+run_lc 0 '' 'Warning: an earlier auto-push failed (non-fast-forward)' publish
+expect "publish: the exit status decides, not the text" 0 "push=0" ""
+# The ported rule reads `non-fast-forward` anywhere in a failed push's output, so a warning
+# naming it beside another error still takes the pull-and-push-again path, whose last
+# try's failure is machine-level. Pinned, so a change to it is a decision and not a slip.
+run_lc 1 '' "$(lines 'Warning: an earlier auto-push failed (non-fast-forward)' "$push_denied")" \
+  publish
+expect "publish: non-fast-forward anywhere in a failed push's output" 0 \
+  "$(lines push=non-fast-forward retry=2)" \
+  "$(lines 'Warning: an earlier auto-push failed (non-fast-forward)' "$push_denied")"
+run_lc 1 'Pushing to origin...' "$push_denied" publish
+expect "publish: the first error line, not a progress line before it" 0 \
+  "push=1: $push_denied" "$(lines 'Pushing to origin...' "$push_denied")"
+cr=$(printf '\r')
+run_lc 1 '' "$push_denied$cr" publish
+if [ "$rc" = 0 ] && [ "$(cat "$out")" = "push=1: $push_denied" ]; then pass
+else fail "publish: a CR ending the error line is dropped, got $rc: $(cat "$out")"; fi
+# The error line is dolt's text, a remote's error body inside it, copied onto stdout: an escape
+# or other control byte in it, and a backslash, print as `?`, and it keeps its first 500 bytes.
+# The whole capture still goes to stderr, every line of it, but cleaned and cut the same way.
+push_esc=$(printf 'Error: push\033[2K\033]0;x\007 a\\b')
+run_lc 1 '' "$push_esc" publish
+expect "publish: control bytes in the error line print as ?" 0 \
+  "push=1: Error: push?[2K?]0;x? a?b" "Error: push?[2K?]0;x? a?b"
+run_lc 1 '' "$(printf 'Error: %0600d' 0)" publish
+expect "publish: the error line is cut at 500 bytes" 0 \
+  "$(printf 'push=1: Error: %0493d [cut at 500 bytes]' 0)" \
+  "$(printf 'Error: %0493d [cut at 500 bytes]' 0)"
+run_lc 1 "$(lines p-1 p-2 p-3 "$(printf 'p\r\033[2K')")" "$push_denied" publish
+expect "publish: a failed push's capture on stderr, every line kept, control bytes as ?" 0 \
+  "push=1: $push_denied" "$(lines p-1 p-2 p-3 'p??[2K' "$push_denied")"
+# A cleaning step that fails still prints one push=<n>: line, which SKILL.md reads as a failure.
+rm -f "$lc/calls" "$lc/out"
+printf '%s\n' "$push_denied" >"$lc/errout"
+rc=0
+PATH="$tr_cfail:$bd_lc:$PATH" REAL_TR=$real_tr LC=$lc LC_RC=1 "$bl" publish >"$out" 2>"$err" ||
+  rc=$?
+expect "publish: a cleaning step that fails" 0 "push=1: its error line did not print" \
+  "$(lines 'tr: broke' 'tr: broke' "$no_print")"
+for s in pull publish; do
+  rm -f "$lc/calls"
+  rc=0
+  PATH="$bd_lc:$PATH" LC=$lc TMPDIR=$work/no-such-dir "$bl" "$s" >"$out" 2>"$err" || rc=$?
+  # mktemp's own message comes first, and its wording differs by platform.
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ "$(sed -n '$p' "$err")" = "$s did NOT run" ] &&
+     [ ! -e "$lc/calls" ]; then pass
+  else fail "$s: no capture file, want exit 1 and the did-NOT line, bd never asked, got $rc"; fi
+done
+# A grep that errors: the pull ran, so its verdict prints, then the whole capture, where its
+# Notice lines still are, and the did-NOT line.
+grep_err=$(shim grep 'echo "grep: broke" >&2; exit 2')
+rm -f "$lc/calls" "$lc/errout"
+printf '%s\n' "$notice_a" >"$lc/out"
+rc=0
+PATH="$grep_err:$bd_lc:$PATH" LC=$lc LC_RC=0 "$bl" pull >"$out" 2>"$err" || rc=$?
+expect "pull: a grep that errors shows the capture and does not pass" 1 "pull=0" \
+  "$(lines 'grep: broke' "$notice_a" "pull's Notice lines did NOT read")"
+# A value holding a backslash sequence prints as written, on one line.
+# shellcheck disable=SC1003  # the backslash is the text under test
+bs='a\nb'
+run_lc 0 '' '' heartbeat "$bs"
+expect "heartbeat: a backslash in a refused id prints as written" 1 "" \
+  "heartbeat did NOT run for $bs: id is not a bead ID's shape"
+run_lc 0 '' '' heartbeat "$ctlv"
+expect "heartbeat: a control byte in a refused id prints as ?" 1 "" \
+  "heartbeat did NOT run for $ctlq: id is not a bead ID's shape"
+
+# elapsed. Each date shim answers `-u +%s` with $DT_NOW (exit 1 where it is `fail`); the BSD
+# one converts only with -j and the GNU one only with -d, answering $DT_T0 and logging the value
+# it converted. Neither parses the time: what it was asked to convert is checked in the log.
+# shellcheck disable=SC2016  # a shim's text, expanded when the shim runs
+dt_now='if [ "$*" = "-u +%s" ]; then [ "$DT_NOW" != fail ] || exit 1; echo "$DT_NOW"; exit 0; fi'
+# shellcheck disable=SC2016  # the shim bodies are scripts of their own
+date_bsd=$(shim date "$dt_now"'
+if [ "$#" = 6 ] && [ "$1 $2 $3 $4 $6" = "-j -u -f %Y-%m-%dT%H:%M:%SZ +%s" ]; then
+  echo "bsd $5" >>"$DT/log"; echo "$DT_T0"; exit 0
+fi
+echo "date: illegal option -- d" >&2; exit 1')
+# shellcheck disable=SC2016  # as above
+date_gnu=$(shim date "$dt_now"'
+if [ "$#" = 4 ] && [ "$1 $2 $4" = "-u -d +%s" ]; then
+  echo "gnu $3" >>"$DT/log"; echo "$DT_T0"; exit 0
+fi
+echo "date: invalid option -- j" >&2; exit 1')
+# shellcheck disable=SC2016  # as above
+date_none=$(shim date "$dt_now"'
+echo "date: cannot convert" >&2; exit 1')
+dt=$work/elapsed
+mkdir "$dt"
+# run_dt <date shim dir> <now> <t0> <value>
+run_dt() {
+  rm -f "$dt/log"
+  rc=0
+  PATH="$1:$PATH" DT=$dt DT_NOW=$2 DT_T0=$3 "$bl" elapsed "$4" >"$out" 2>"$err" || rc=$?
+}
+dt_log() { cat "$dt/log" 2>/dev/null || true; }
+t0=1792152000
+now30=$((t0 + 1800))
+for c in "$date_bsd|bsd" "$date_gnu|gnu"; do
+  run_dt "${c%|*}" "$now30" "$t0" 2026-10-16T12:00:00Z
+  expect "elapsed: a progress time, ${c#*|} date only" 0 "elapsed=1800" ""
+  if [ "$(dt_log)" = "${c#*|} 2026-10-16T12:00:00Z" ]; then pass
+  else fail "elapsed: ${c#*|} date, want the time converted as given, got $(dt_log)"; fi
+  run_dt "${c%|*}" "$now30" "$t0" "$L"
+  expect "elapsed: the run label's time, ${c#*|} date only" 0 "elapsed=1800" ""
+  if [ "$(dt_log)" = "${c#*|} 2026-10-15T12:00:00Z" ]; then pass
+  else fail "elapsed: ${c#*|} date, want the label read as its time, got $(dt_log)"; fi
+done
+run_dt "$date_none" "$now30" "$t0" 2026-10-16T12:00:00Z
+expect "elapsed: neither date converts" 1 "" "elapsed did NOT compute for '2026-10-16T12:00:00Z'"
+for v in none '' '2026-10-16 12:00:00' '2026-10-16T12:00:00Z x' '2026-10-16T12:00Z' \
+         'loop-run:20261016T120000Z-42x' 'loop-run:20261016T1200Z-1' 'x2026-10-16T12:00:00Z'; do
+  run_dt "$date_bsd" "$now30" "$t0" "$v"
+  expect "elapsed: a malformed time '$v'" 1 "" "elapsed did NOT compute for '$v'"
+  if [ -z "$(dt_log)" ]; then pass
+  else fail "elapsed: a malformed time '$v' still reached date: $(dt_log)"; fi
+done
+run_dt "$date_bsd" "$now30" "$t0" 'x\nelapsed=9'
+expect "elapsed: a backslash in the value prints as written" 1 "" \
+  "elapsed did NOT compute for 'x\\nelapsed=9'"
+run_dt "$date_bsd" "$now30" "$t0" "$ctlv"
+expect "elapsed: a control byte in the value prints as ?" 1 "" \
+  "elapsed did NOT compute for '$ctlq'"
+run_dt "$date_bsd" "$now30" $((now30 + 600)) 2026-10-16T12:40:00Z
+expect "elapsed: a time in the future is negative" 0 "elapsed=-600" ""
+# The clamp. Decided 2026-12-10 by the owner: a time the block
+# cannot use is clamped to the run label's time, which this machine stamped, and the report
+# says so. With the run label as a second argument, a time ahead of this clock, or one that
+# does not compute, counts from the label instead, and a `clamped:` line names which. The date
+# logs show which values reached date, in order.
+run_dt2() {
+  rm -f "$dt/log"
+  rc=0
+  PATH="$1:$PATH" DT=$dt DT_NOW=$2 DT_T0=$3 "$bl" elapsed "$4" "$5" >"$out" 2>"$err" || rc=$?
+}
+run_dt2 "$date_bsd" "$now30" "$t0" 2026-10-16T12:00:00Z "$L"
+expect "elapsed: a usable time with the label beside it is not clamped" 0 "elapsed=1800" ""
+if [ "$(dt_log)" = "bsd 2026-10-16T12:00:00Z" ]; then pass
+else fail "elapsed: a usable time, want only it converted, got $(dt_log)"; fi
+# These two convert the label's time, 2026-10-15T12:00:00Z, to 1800 seconds before now, and
+# any other time to $DT_T0, so the clamp's figure is the label's own.
+# shellcheck disable=SC2016  # the shim bodies are scripts of their own
+dt_lab='case $T in 2026-10-15T12:00:00Z) echo "$((DT_NOW - 1800))" ;; *) echo "$DT_T0" ;; esac; exit 0'
+# shellcheck disable=SC2016  # as above
+date_two=$(shim date "$dt_now"'
+if [ "$#" = 6 ] && [ "$1 $2 $3 $4 $6" = "-j -u -f %Y-%m-%dT%H:%M:%SZ +%s" ]; then
+  T=$5; echo "bsd $T" >>"$DT/log"; '"$dt_lab"'
+fi
+echo "date: illegal option -- d" >&2; exit 1')
+# shellcheck disable=SC2016  # as above
+date_two_gnu=$(shim date "$dt_now"'
+if [ "$#" = 4 ] && [ "$1 $2 $4" = "-u -d +%s" ]; then
+  T=$3; echo "gnu $T" >>"$DT/log"; '"$dt_lab"'
+fi
+echo "date: invalid option -- j" >&2; exit 1')
+for c in "$date_two|bsd" "$date_two_gnu|gnu"; do
+  run_dt2 "${c%|*}" "$now30" $((now30 + 600)) 2026-10-16T12:40:00Z "$L"
+  expect "elapsed: a time in the future counts from the label's time (${c#*|})" 0 \
+    "$(lines "elapsed=1800" "clamped: '2026-10-16T12:40:00Z' is ahead of this clock; elapsed counts from the run label")" ""
+  if [ "$(dt_log)" = "$(lines "${c#*|} 2026-10-16T12:40:00Z" "${c#*|} 2026-10-15T12:00:00Z")" ]
+  then pass
+  else fail "elapsed: a future time (${c#*|}), want it then the label converted, got $(dt_log)"; fi
+done
+# The label's own time ahead of this clock is this machine's clock going back: there is no
+# usable time left, so it reports as one that did not compute.
+run_dt2 "$date_bsd" "$now30" $((now30 + 600)) 2026-10-16T12:40:00Z "$L"
+expect "elapsed: the label too is ahead of this clock" 1 "" \
+  "elapsed did NOT compute for '2026-10-16T12:40:00Z' or the run label '$L'"
+# The label-only case passes the label twice, as SKILL.md says, so the same clock going back
+# is did NOT compute there too, not a negative figure.
+run_dt2 "$date_bsd" "$now30" $((now30 + 600)) "$L" "$L"
+expect "elapsed: the label alone, ahead of this clock" 1 "" \
+  "elapsed did NOT compute for '$L' or the run label '$L'"
+run_dt2 "$date_two" "$now30" "$t0" "$L" "$L"
+expect "elapsed: the label alone, passed twice, is not clamped" 0 "elapsed=1800" ""
+# A well-shaped time that date answers with no number is clamped, after date was asked.
+run_dt2 "$date_two" "$now30" 17921x 2026-10-16T12:00:00Z "$L"
+expect "elapsed: a time date answers non-numerically is clamped to the label" 0 \
+  "$(lines "elapsed=1800" "clamped: '2026-10-16T12:00:00Z' did not compute; elapsed counts from the run label")" ""
+if [ "$(dt_log)" = "$(lines "bsd 2026-10-16T12:00:00Z" "bsd 2026-10-15T12:00:00Z")" ]; then pass
+else fail "elapsed: a non-numeric conversion, want it then the label converted, got $(dt_log)"; fi
+run_dt2 "$date_bsd" "$now30" "$now30" 2026-10-16T12:30:00Z "$L"
+expect "elapsed: a time equal to now is 0, not clamped" 0 "elapsed=0" ""
+for v in '' '2026-10-16 12:00:00' 'x2026-10-16T12:00:00Z' 'loop-run:20261016T1200Z-1'; do
+  run_dt2 "$date_two" "$now30" "$t0" "$v" "$L"
+  expect "elapsed: an unusable time '$v' is clamped to the label" 0 \
+    "$(lines "elapsed=1800" "clamped: '$v' did not compute; elapsed counts from the run label")" ""
+  if [ "$(dt_log)" = "bsd 2026-10-15T12:00:00Z" ]; then pass
+  else fail "elapsed: an unusable time '$v', want only the label converted, got $(dt_log)"; fi
+done
+run_dt2 "$date_two" "$now30" "$t0" "$ctlv" "$L"
+expect "elapsed: a control byte in a clamped value prints as ?" 0 \
+  "$(lines "elapsed=1800" "clamped: '$ctlq' did not compute; elapsed counts from the run label")" ""
+run_dt2 "$date_none" "$now30" "$t0" 2026-10-16T12:00:00Z "$L"
+expect "elapsed: neither the time nor the label converts" 1 "" \
+  "elapsed did NOT compute for '2026-10-16T12:00:00Z' or the run label '$L'"
+run_dt2 "$date_bsd" fail "$t0" 2026-10-16T12:00:00Z "$L"
+expect "elapsed: now does not read, the label beside it" 1 "" \
+  "elapsed did NOT compute for '2026-10-16T12:00:00Z' or the run label '$L'"
+# none is no time: it says Run state found no entry, which the skill sends to the label or
+# reads as machine-level before the call, so it is never clamped.
+run_dt2 "$date_bsd" "$now30" "$t0" none "$L"
+expect "elapsed: none beside the label is not clamped" 1 "" "elapsed did NOT compute for 'none'"
+if [ -z "$(dt_log)" ]; then pass
+else fail "elapsed: none beside the label still reached date: $(dt_log)"; fi
+for v in none 2026-10-15T12:00:00Z 'loop-run:20261016T1200Z-1' ''; do
+  run_dt2 "$date_bsd" "$now30" "$t0" 2026-10-16T12:00:00Z "$v"
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && [ -z "$(dt_log)" ] && grep -q '^bead-loop: ' "$err"
+  then pass
+  else fail "elapsed: a second argument '$v' that is not a run label, want a usage error, got $rc"; fi
+done
+rc=0
+"$bl" elapsed 2026-10-16T12:00:00Z "$L" x >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 2 ] && [ ! -s "$out" ] && grep -q '^bead-loop: ' "$err"; then pass
+else fail "elapsed: three arguments, want a usage error, got $rc"; fi
+run_dt "$date_bsd" fail "$t0" 2026-10-16T12:00:00Z
+expect "elapsed: now does not read" 1 "" "elapsed did NOT compute for '2026-10-16T12:00:00Z'"
+run_dt "$date_bsd" "$now30" 17921x 2026-10-16T12:00:00Z
+expect "elapsed: a conversion that is not a number" 1 "" \
+  "elapsed did NOT compute for '2026-10-16T12:00:00Z'"
+# The real date, whichever kind this machine has: the epoch is now seconds ago. A date that
+# converts by neither form (busybox's may not take the `Z`) must give the did-NOT line instead.
+rc=0
+"$bl" elapsed 1970-01-01T00:00:00Z >"$out" 2>"$err" || rc=$?
+if date -j -u -f '%Y-%m-%dT%H:%M:%SZ' 1970-01-01T00:00:00Z +%s >/dev/null 2>&1 ||
+   date -u -d 1970-01-01T00:00:00Z +%s >/dev/null 2>&1; then
+  e=$(sed -n 's/^elapsed=//p' "$out")
+  d_now=$(date -u +%s)
+  case $e in
+    ''|*[!0-9]*) fail "elapsed: the real date, want elapsed=<n>, got $rc: $(cat "$out" "$err")" ;;
+    *) if [ "$rc" = 0 ] && [ $((d_now - e)) -ge 0 ] && [ $((d_now - e)) -le 5 ]; then pass
+       else fail "elapsed: the real date gave $e for the epoch, now is $d_now"; fi ;;
+  esac
+else
+  expect "elapsed: a real date that converts by neither form" 1 "" \
+    "elapsed did NOT compute for '1970-01-01T00:00:00Z'"
+fi
+
+# unpublished. bd where answers from $LC/out, dolt from $UP/dolt.out and $UP/dolt.err, and ls
+# is the real one, on directories made here. The dolt shim logs each call's arguments.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+dolt_up=$(shim dolt 'printf "<%s>" "$@" >>"$UP/calls"; echo >>"$UP/calls"
+[ ! -f "$UP/dolt.out" ] || cat "$UP/dolt.out"
+[ ! -f "$UP/dolt.err" ] || cat "$UP/dolt.err" >&2
+exit "${UP_RC:-0}"')
+up=$work/unpublished
+mkdir "$up" "$up/one" "$up/one/t_db" "$up/two" "$up/two/a" "$up/two/b" "$up/none"
+where_json() {
+  jq -cn --arg p "$1" '{database_path: $p, path: "/placeholder/.beads", prefix: "t",
+    schema_version: 1}'
+}
+# run_up <bd status> <bd where output> <dolt status> <dolt stdout or ''> [<dolt stderr>]
+run_up() {
+  rm -f "$lc/calls" "$lc/out" "$lc/errout" "$up/calls" "$up/dolt.out" "$up/dolt.err"
+  printf '%s\n' "$2" >"$lc/out"
+  [ -z "$4" ] || printf '%s\n' "$4" >"$up/dolt.out"
+  [ -z "${5:-}" ] || printf '%s\n' "$5" >"$up/dolt.err"
+  rc=0
+  PATH="$bd_lc:$dolt_up:$PATH" LC=$lc LC_RC=$1 UP=$up UP_RC=$3 "$bl" unpublished \
+    >"$out" 2>"$err" || rc=$?
+}
+up_calls() { cat "$up/calls" 2>/dev/null || true; }
+q="select count(*) as unpublished from dolt_log('origin/main..HEAD')"
+run_up 0 "$(where_json "$up/one")" 0 "$(lines unpublished 0)"
+expect "unpublished: a count of 0" 0 "unpublished=0" ""
+if [ "$(lc_calls)" = "<where><--json>" ] &&
+   [ "$(up_calls)" = "<-C><$up/one/t_db><sql><-r><csv><-q><$q>" ]; then pass
+else fail "unpublished: want bd where --json then one read-only dolt sql, got $(lc_calls) $(up_calls)"; fi
+run_up 0 "$(where_json "$up/one")" 0 "$(lines unpublished 3)"
+expect "unpublished: a count of 3" 0 "unpublished=3" ""
+run_up 1 '' 0 "$(lines unpublished 0)"
+expect "unpublished: bd where failing" 1 "" "unpublished did NOT run: bd where --json failed"
+if [ -z "$(up_calls)" ]; then pass; else fail "unpublished: bd where failed and dolt still ran"; fi
+for w in '{"path":"/placeholder/.beads","prefix":"t"}' '{"database_path":""}' \
+         '{"database_path":null}' '{"database_path":["/a"]}' '[]' 'not json' \
+         "$(jq -cn --arg p "$up/one
+$up/two" '{database_path: $p}')"; do
+  run_up 0 "$w" 0 "$(lines unpublished 0)"
+  expect "unpublished: bd where with no database_path: $w" 1 "" \
+    "unpublished did NOT run: bd where --json gave no database_path"
+  if [ -z "$(up_calls)" ]; then pass
+  else fail "unpublished: no database_path and dolt still ran: $w"; fi
+done
+run_up 0 "$(where_json "$up/two")" 0 "$(lines unpublished 0)"
+expect "unpublished: two entries" 1 "" "unpublished did NOT run: ls $up/two listed 2 entries, not one"
+if [ -z "$(up_calls)" ]; then pass; else fail "unpublished: two entries and dolt still ran"; fi
+run_up 0 "$(where_json "$up/none")" 0 "$(lines unpublished 0)"
+expect "unpublished: no entry" 1 "" "unpublished did NOT run: ls $up/none listed 0 entries, not one"
+run_up 0 "$(where_json "$up/missing")" 0 "$(lines unpublished 0)"
+if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+   [ "$(sed -n '$p' "$err")" = "unpublished did NOT run: ls $up/missing failed" ] &&
+   [ -z "$(up_calls)" ]; then pass
+else fail "unpublished: a database_path that is not there, got $rc: $(cat "$err")"; fi
+# database_path is bd's text, printed back in the why and by ls's own message: a CR or an
+# escape in it prints as `?` in both, so neither can overwrite a line on a terminal.
+# A newline in it is already `gave no database_path`, above.
+# ls's wording differs by platform, so only that its line starts `ls: ` is checked.
+run_up 0 "$(where_json "$up/missing$(printf 'x\rarm=0\033[2K')")" 0 "$(lines unpublished 0)"
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ "$(sed -n '$=' "$err")" = 2 ] &&
+   [ "$(sed -n 1p "$err" | cut -c1-4)" = 'ls: ' ] &&
+   ! grep -q "$(printf '[\r\033]')" "$err" &&
+   [ "$(sed -n '$p' "$err")" = "unpublished did NOT run: ls $up/missingx?arm=0?[2K failed" ] &&
+   [ -z "$(up_calls)" ]; then pass
+else fail "unpublished: a control byte in database_path, want it as ?, got $rc: $(cat "$err")"; fi
+# The same for the entry count's why, on a directory that is there and empty.
+up_ctl="$up/empty$(printf 'x\rarm=0\033[2K')"
+mkdir "$up_ctl"
+run_up 0 "$(where_json "$up_ctl")" 0 "$(lines unpublished 0)"
+expect "unpublished: a control byte in database_path, the entry count's why" 1 "" \
+  "unpublished did NOT run: ls $up/emptyx?arm=0?[2K listed 0 entries, not one"
+run_up 0 "$(where_json "$up/one")" 1 '' 'error: database not found'
+expect "unpublished: dolt failing" 1 "" \
+  "$(lines 'dolt: error: database not found' 'unpublished did NOT run: dolt sql failed')"
+# dolt's stderr is its text, a remote's or the database's inside it, so it is relayed through
+# prefix_clean, prefixed `dolt: ` as ls's is `ls: `, every line kept and each cut at 500 bytes,
+# so no line of it can stand as ours or overwrite one on a terminal, whether or not dolt failed.
+run_up 0 "$(where_json "$up/one")" 0 "$(lines unpublished 2)" \
+  "$(lines w-1 w-2 w-3 "$(printf 'x\runpublished did NOT run\033[2K a\\b')" "$(printf 'w%0600d' 0)")"
+expect "unpublished: dolt's stderr, every line, prefixed, cleaned and cut" 0 "unpublished=2" \
+  "$(lines 'dolt: w-1' 'dolt: w-2' 'dolt: w-3' 'dolt: x?unpublished did NOT run?[2K a?b' \
+     "$(printf 'dolt: w%0499d [cut at 500 bytes]' 0)")"
+# bd where's stderr the same way, prefixed `bd where: `.
+rm -f "$lc/calls" "$up/calls" "$up/dolt.err"
+where_json "$up/one" >"$lc/out"
+printf 'x\rwarn\033[2K\n' >"$lc/errout"
+lines unpublished 1 >"$up/dolt.out"
+rc=0
+PATH="$bd_lc:$dolt_up:$PATH" LC=$lc LC_RC=0 UP=$up UP_RC=0 "$bl" unpublished \
+  >"$out" 2>"$err" || rc=$?
+expect "unpublished: bd where's stderr, prefixed and cleaned" 0 "unpublished=1" \
+  'bd where: x?warn?[2K'
+rm -f "$lc/errout"
+for d in "$(lines unpublished x)" "$(lines count 3)" "$(lines unpublished 3 4)" "unpublished" \
+         "$(lines unpublished -1)"; do
+  run_up 0 "$(where_json "$up/one")" 0 "$d"
+  expect "unpublished: dolt printed no count: $(printf '%s' "$d" | tr '\n' ' ')" 1 "" \
+    "unpublished did NOT run: dolt sql printed no count"
+done
+run_up 0 "$(where_json "$up/one")" 0 ''
+expect "unpublished: dolt printed nothing" 1 "" "unpublished did NOT run: dolt sql printed no count"
+run_up 0 "$(where_json "$up/one")" 0 "$(printf 'unpublished\r\n3\r')"
+expect "unpublished: CRLF output from dolt" 0 "unpublished=3" ""
+rm -f "$lc/calls" "$up/calls"
+rc=0
+PATH="$bd_lc:$dolt_up:$PATH" LC=$lc UP=$up TMPDIR=$work/no-such-dir "$bl" unpublished \
+  >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+   [ "$(sed -n '$p' "$err")" = "unpublished did NOT run: mktemp failed" ] &&
+   [ ! -e "$lc/calls" ] && [ -z "$(up_calls)" ]; then pass
+else fail "unpublished: no scratch directory, and bd or dolt was still asked"; fi
+
+# SKILL.md calls the five and carries none of their blocks.
+refresh=$work/refresh-section
+sed -n '/^## Refresh before a pick/,/^## Release a bead/p' "$skill" >"$refresh"
+wait_s=$work/wait-section
+sed -n '/^## Waiting for a merge/,/^## Cancel/p' "$skill" >"$wait_s"
+unpub=$work/unpublished-section
+sed -n '/^## The unpublished-ledger count/,/^## Post-merge sweep/p' "$skill" >"$unpub"
+for c in "$refresh|pull" "$refresh|heartbeat" "$refresh|publish" "$wait_s|elapsed" \
+         "$wait_s|publish" "$unpub|unpublished"; do
+  if grep -q -E "bin/bead-loop' ${c#*|}( '|\$|\`)" "${c%|*}"; then pass
+  else fail "SKILL.md's ${c%|*} does not call bead-loop ${c#*|}"; fi
+done
+# The wait's elapsed call passes this run's label second, which is what turns on the
+# clamp; alone, a time ahead of this clock is a negative figure.
+if grep -q -F "bin/bead-loop' elapsed '<the progress= value, or this run label>' '<this run label>'" \
+     "$wait_s"; then pass
+else fail "SKILL.md's wait no longer passes this run's label second to bead-loop elapsed"; fi
+# shellcheck disable=SC2016  # the blocks' text, matched literally
+if grep -q -F -e 'pull.XXXXXX' -e 'heartbeat "$id"; echo "hb=$?"' -e 'elapsed=$((now - t0))' \
+     -e "dolt_log('origin/main..HEAD')" -e 'ls <database_path>' "$skill"; then
+  fail "SKILL.md still carries a pull, heartbeat, elapsed or unpublished inline block"
+else pass; fi
+
+# ---- sweep-plan -------------------------------------------------------------------------------
+# A main checkout with a bare remote, real worktrees of each class, and master carrying one merge
+# commit and one squash commit, so containment is read the way a merged MR leaves it.
+sp=$work/sweep-repo
+gx init -q --bare "$work/sweep-remote.git"
+gx init -q -b master "$sp"
+printf 'x\n' >"$sp/README.md"
+gx -C "$sp" add README.md
+gx -C "$sp" commit -q -m init
+gx -C "$sp" remote add origin "$work/sweep-remote.git"
+# spc <branch> <file>: a commit on a new branch off master; master stays checked out.
+spc() {
+  gx -C "$sp" checkout -q -b "$1" master
+  printf '%s\n' "$1" >"$sp/$2"
+  gx -C "$sp" add -- "$2"
+  gx -C "$sp" commit -q -m "$1"
+  gx -C "$sp" checkout -q master
+}
+spc feat/l-merge merge.txt
+gx -C "$sp" merge -q --no-ff -m "Merge branch 'feat/l-merge'" feat/l-merge
+sp_merge=$(gx -C "$sp" rev-parse HEAD)
+spc feat/l-squash squash.txt
+gx -C "$sp" merge -q --squash feat/l-squash >/dev/null
+gx -C "$sp" commit -q -m "squashed (example-project-sq1)"
+sp_squash=$(gx -C "$sp" rev-parse HEAD)
+spc feat/l-open open.txt
+spc feat/s-neither neither.txt
+# Branches at master's tip, contained, one per worktree below.
+for b in feat/w-h1 feat/w-h2 feat/w-h0 feat/w-p feat/w-bd feat/w-nogi feat/w-o \
+         worktree-agent-one worktree-agent-two worktree-agent-two-b; do
+  gx -C "$sp" branch "$b"
+done
+gx -C "$sp" push -q origin master feat/l-merge feat/w-h1
+gx -C "$sp" branch feat/w-nc feat/s-neither
+gx -C "$sp" worktree add -q "$sp/.claude/worktrees/agent-one" feat/w-h1
+gx -C "$sp" worktree add -q "$sp/.claude/worktrees/agent-two" feat/w-h2
+gx -C "$sp" worktree add -q "$sp/.claude/worktrees/agent-zero" feat/w-h0
+gx -C "$sp" worktree add -q "$sp/.claude/worktrees/agent-nc" feat/w-nc
+gx -C "$sp" worktree add -q "$sp/.claude/worktrees/someone" feat/w-p
+gx -C "$sp" worktree add -q "$sp/wt-bd" feat/w-bd
+gx -C "$sp" worktree add -q "$sp/wt-nogi" feat/w-nogi
+gx -C "$sp" worktree add -q "$work/elsewhere-wt" feat/w-o
+gx -C "$sp" branch worktree-agent-nc master
+# A branch differing from feat/w-zw only by a zero-width space, checked out in a worktree.
+gx -C "$sp" branch "feat/w-zw$(printf '\342\200\213')" master
+gx -C "$sp" branch feat/w-zw master
+gx -C "$sp" worktree add -q "$sp/.claude/worktrees/agent-zw" "feat/w-zw$(printf '\342\200\213')"
+printf '%s\n' '.claude/' 'wt-bd/' >"$sp/.gitignore"
+# A tag sharing a harness branch's name, so `%(refname:short)` would print `heads/<b>`.
+gx -C "$sp" tag worktree-agent-one master
+gx -C "$sp" fetch -q origin
+spr=$(cd -P "$sp" && pwd -P)
+elsr=$(cd -P "$work/elsewhere-wt" && pwd -P)
+sptip() { gx -C "$sp" rev-parse "refs/heads/$1"; }
+sp_before=$work/sweep-before
+{ gx -C "$sp" for-each-ref; gx -C "$sp" worktree list --porcelain
+  gx -C "$work/sweep-remote.git" for-each-ref; } >"$sp_before"
+# run_sp <args...>: from the main checkout, global and system config cut off.
+run_sp() {
+  rc=0
+  (cd "$sp" && LC_ALL=en_US.UTF-8 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+    "$bl" sweep-plan "$@") >"$out" 2>"$err" || rc=$?
+}
+wt_line() { printf 'worktree=%s class=%s head=%s' "$1" "$2" "$3"; }
+
+for c in "" "1" "1 a b c" "1 a b c d e" "1 a b c d --bogus x" "1 a b c d --unconfirmed" \
+         "1 a b c d --unconfirmed ''"; do
+  rc=0
+  eval "\"\$bl\" sweep-plan $c" >"$out" 2>"$err" || rc=$?
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && grep -q '^bead-loop: ' "$err"; then pass
+  else fail "sweep-plan $c: want a usage error, got $rc"; fi
+done
+
+# landed: a merge commit, a squash, a sha not yet landed, -, and one the clone lacks.
+run_sp 7 feat/l-merge "$(sptip feat/l-merge)" "$sp_merge" master
+expect "sweep-plan: landed by a merge commit, source contained, remote listed" 0 \
+  "$(lines landed=yes worktree=none 'branch-delete feat/l-merge' remote-branch=listed)" ""
+run_sp 8 feat/l-squash "$(sptip feat/l-squash)" "$sp_squash" master
+expect "sweep-plan: landed by a squash, source tip is the head sha, remote gone" 0 \
+  "$(lines landed=yes worktree=none 'branch-delete feat/l-squash' remote-branch=gone)" ""
+run_sp 9 feat/l-open "$(sptip feat/l-open)" "$(sptip feat/l-open)" master
+expect "sweep-plan: a landed sha not in origin/master" 0 \
+  "landed=no: $(sptip feat/l-open) is not in origin/master" ""
+run_sp 9 feat/l-open "$(sptip feat/l-open)" - master
+expect "sweep-plan: landed sha -" 0 "landed=no: nothing landed (landed sha -)" ""
+nosuch=0123456789abcdef0123456789abcdef01234567
+run_sp 9 feat/l-open "$(sptip feat/l-open)" "$nosuch" master
+expect "sweep-plan: a landed sha the clone lacks is no plan, not landed=no" 1 "" \
+  "sweep-plan did NOT run: git merge-base could not read $nosuch"
+# A local branch named origin/master does not move the base (as arm-paths).
+gx -C "$sp" branch origin/master feat/l-open
+run_sp 9 feat/l-open "$(sptip feat/l-open)" "$(sptip feat/l-open)" master
+expect "sweep-plan: a planted local origin/master does not move the base" 0 \
+  "landed=no: $(sptip feat/l-open) is not in origin/master" ""
+gx -C "$sp" branch -D -q origin/master
+
+# Source branch: tip equal to the head sha and contained are above; neither here.
+run_sp 10 feat/s-neither "$(sptip feat/l-squash)" "$sp_merge" master
+expect "sweep-plan: a source tip neither the head sha nor contained" 0 \
+  "$(lines landed=yes worktree=none \
+    'branch-keep feat/s-neither: its tip is neither the head sha nor in origin/master' \
+    remote-branch=gone)" ""
+
+# Worktree classes and the harness branch: one, two and zero matches.
+run_sp 11 feat/w-h1 "$(sptip feat/w-h1)" "$sp_merge" master
+expect "sweep-plan: a harness worktree with one harness branch" 0 \
+  "$(lines landed=yes "$(wt_line "$spr/.claude/worktrees/agent-one" harness ok)" \
+    'branch-delete feat/w-h1' 'branch-delete worktree-agent-one' remote-branch=listed)" ""
+run_sp 12 feat/w-h2 "$(sptip feat/w-h2)" "$sp_merge" master
+expect "sweep-plan: a harness worktree with two harness branches" 0 \
+  "$(lines landed=yes "$(wt_line "$spr/.claude/worktrees/agent-two" harness ok)" \
+    'branch-delete feat/w-h2' \
+    'branch-keep worktree-agent-two: one of 2 branches matching *agent-two*' \
+    'branch-keep worktree-agent-two-b: one of 2 branches matching *agent-two*' \
+    remote-branch=gone)" ""
+run_sp 13 feat/w-h0 "$(sptip feat/w-h0)" "$sp_merge" master
+expect "sweep-plan: a harness worktree with no harness branch" 0 \
+  "$(lines landed=yes "$(wt_line "$spr/.claude/worktrees/agent-zero" harness ok)" \
+    'branch-delete feat/w-h0' remote-branch=gone)" ""
+run_sp 14 feat/w-nc "$(sptip feat/l-squash)" "$sp_merge" master
+expect "sweep-plan: a worktree HEAD neither the head sha nor contained" 0 \
+  "$(lines landed=yes "$(wt_line "$spr/.claude/worktrees/agent-nc" harness not-ok)" \
+    'branch-keep feat/w-nc: its tip is neither the head sha nor in origin/master' \
+    "branch-keep worktree-agent-nc: its worktree $spr/.claude/worktrees/agent-nc is one the plan does not remove" \
+    remote-branch=gone)" ""
+run_sp 15 feat/w-p "$(sptip feat/w-p)" "$sp_merge" master
+expect "sweep-plan: a person's worktree" 0 \
+  "$(lines landed=yes "$(wt_line "$spr/.claude/worktrees/someone" person ok)" \
+    "branch-keep feat/w-p: checked out at $spr/.claude/worktrees/someone, which the plan does not remove" \
+    remote-branch=gone)" ""
+run_sp 16 feat/w-bd "$(sptip feat/w-bd)" "$sp_merge" master
+expect "sweep-plan: a bd worktree" 0 \
+  "$(lines landed=yes "$(wt_line "$spr/wt-bd" bd ok)" 'branch-delete feat/w-bd' \
+    remote-branch=gone)" ""
+run_sp 17 feat/w-nogi "$(sptip feat/w-nogi)" "$sp_merge" master
+expect "sweep-plan: a worktree at <main>/<name> with no .gitignore line is other" 0 \
+  "$(lines landed=yes "$(wt_line "$spr/wt-nogi" other ok)" \
+    "branch-keep feat/w-nogi: checked out at $spr/wt-nogi, which the plan does not remove" \
+    remote-branch=gone)" ""
+run_sp 18 feat/w-o "$(sptip feat/w-o)" "$sp_merge" master
+expect "sweep-plan: a worktree outside the main checkout is other" 0 \
+  "$(lines landed=yes "$(wt_line "$elsr" other ok)" \
+    "branch-keep feat/w-o: checked out at $elsr, which the plan does not remove" \
+    remote-branch=gone)" ""
+
+rc=0
+(cd "$sp" && LC_ALL=en_US.UTF-8 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+  "$bl" sweep-plan 19 feat/w-zw "$(sptip feat/w-zw)" "$sp_merge" master) >"$out" 2>"$err" || rc=$?
+expect "sweep-plan: a worktree branch differing by a zero-width space is not the source's" 0 \
+  "$(lines landed=yes worktree=none 'branch-delete feat/w-zw' remote-branch=gone)" ""
+
+# A shared !iid with a bead the user did not confirm: nothing of it is removed.
+run_sp 11 feat/w-h1 "$(sptip feat/w-h1)" "$sp_merge" master \
+  --unconfirmed example-project-x1,example-project-x2
+expect "sweep-plan: a shared !iid with unconfirmed beads" 0 \
+  "$(lines landed=yes 'blocked-by example-project-x1' \
+    'blocked-by example-project-x2' \
+    "$(wt_line "$spr/.claude/worktrees/agent-one" harness ok)" \
+    'branch-keep feat/w-h1: blocked-by example-project-x1' \
+    'branch-keep worktree-agent-one: blocked-by example-project-x1' \
+    remote-branch=listed)" ""
+
+# Arguments that do not run, and reads that fail: nothing on stdout.
+h1=$(sptip feat/w-h1)
+for c in "x|feat/w-h1|$h1|$sp_merge|master|iid is not digits" \
+         "11|feat/w-h1|$(printf '%s' "$h1" | cut -c1-39)|$sp_merge|master|head sha is not 40 lowercase hex characters" \
+         "11|feat/w-h1|$upper_sha|$sp_merge|master|head sha is not 40 lowercase hex characters" \
+         "11|feat/w-h1|$h1|abc|master|landed sha is neither - nor 40 lowercase hex characters" \
+         "11|feat/w-h1|$h1|$upper_sha|master|landed sha is neither - nor 40 lowercase hex characters" \
+         "11|-x|$h1|$sp_merge|master|source branch is not a branch name" \
+         "11|a..b|$h1|$sp_merge|master|source branch is not a branch name" \
+         "11|@{-1}|$h1|$sp_merge|master|source branch is not a branch name" \
+         "11|x;touch\${IFS}p|$h1|$sp_merge|master|source branch is not a branch name" \
+         "11|x'y|$h1|$sp_merge|master|source branch is not a branch name" \
+         "11|feat/w-h1$eacute|$h1|$sp_merge|master|source branch is not a branch name" \
+         "11|feat/w-h1|$h1|$sp_merge|ma${eacute}ter|target is not a branch name" \
+         "11|feat/w-h1|$h1|$sp_merge|ma\$ter|target is not a branch name" \
+         "11|feat/w-h1|$h1|$sp_merge|-m|target is not a branch name" \
+         "11|feat/w-h1|$h1|$sp_merge|nosuch|origin/nosuch does not resolve"; do
+  IFS='|' read -r a1 a2 a3 a4 a5 w <<EOF
+$c
+EOF
+  run_sp "$a1" "$a2" "$a3" "$a4" "$a5"
+  expect "sweep-plan: does not run: $w" 1 "" "sweep-plan did NOT run: $w"
+done
+run_sp 11 feat/w-h1 "$h1" "$sp_merge" master --unconfirmed '-x'
+expect "sweep-plan: an unconfirmed ID not of a bead's shape" 1 "" \
+  "sweep-plan did NOT run: unconfirmed bead is not a bead ID's shape: -x"
+# run_sp sets LC_ALL=en_US.UTF-8, where a range such as [A-Za-z] lets é through.
+run_sp 11 feat/w-h1 "$h1" "$sp_merge" master --unconfirmed "dc-x$eacute"
+expect "sweep-plan: an unconfirmed ID holding a non-ASCII letter" 1 "" \
+  "sweep-plan did NOT run: unconfirmed bead is not a bead ID's shape: dc-x??"
+# A CR or escape in a refused ID prints as `?` on the verdict line, and a glob in the list is
+# not expanded against the working directory's file names.
+run_sp 11 feat/w-h1 "$h1" "$sp_merge" master --unconfirmed "dc-a$(printf '\r\033')[2K"
+expect "sweep-plan: a CR or escape in an unconfirmed ID prints as ?" 1 "" \
+  "sweep-plan did NOT run: unconfirmed bead is not a bead ID's shape: dc-a??[2K"
+: >"$sp/dc-glob1"
+run_sp 11 feat/w-h1 "$h1" "$sp_merge" master --unconfirmed 'dc-glob?'
+expect "sweep-plan: a glob in --unconfirmed is not expanded" 1 "" \
+  "sweep-plan did NOT run: unconfirmed bead is not a bead ID's shape: dc-glob?"
+rm -f "$sp/dc-glob1"
+git_no_lsr=$(shim git "case \$1 in ls-remote) echo 'fatal: could not read' >&2; exit 128 ;; esac
+exec '$realgit' \"\$@\"")
+rc=0
+(cd "$sp" && PATH="$git_no_lsr:$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+  "$bl" sweep-plan 11 feat/w-h1 "$h1" "$sp_merge" master) >"$out" 2>"$err" || rc=$?
+expect "sweep-plan: ls-remote failing prints no plan" 1 "" \
+  "$(lines 'fatal: could not read' 'sweep-plan did NOT run: git ls-remote --heads origin failed')"
+git_no_wl=$(shim git "case \$1 in worktree) echo 'fatal: broke' >&2; exit 128 ;; esac
+exec '$realgit' \"\$@\"")
+rc=0
+(cd "$sp" && PATH="$git_no_wl:$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+  "$bl" sweep-plan 11 feat/w-h1 "$h1" "$sp_merge" master) >"$out" 2>"$err" || rc=$?
+expect "sweep-plan: worktree list failing prints no plan" 1 "" \
+  "$(lines 'fatal: broke' 'sweep-plan did NOT run: git worktree list failed')"
+
+# It deleted nothing: every ref and worktree, here and on the remote, is as it was.
+{ gx -C "$sp" for-each-ref; gx -C "$sp" worktree list --porcelain
+  gx -C "$work/sweep-remote.git" for-each-ref; } >"$work/sweep-after"
+if cmp -s "$sp_before" "$work/sweep-after"; then pass
+else fail "sweep-plan: a ref or worktree changed across the runs"; fi
+
+# The sweep's step 4 calls sweep-plan and carries none of its checks.
+sweep_s=$work/sweep-section
+sed -n '/^## Post-merge sweep/,/^## What this skill must not do/p' "$skill" >"$sweep_s"
+if grep -q "bin/bead-loop' sweep-plan " "$sweep_s"; then pass
+else fail "SKILL.md's sweep does not call bead-loop sweep-plan"; fi
+if grep -q -F -e 'merge-base --is-ancestor <landed-sha>' -e "git branch --list '*<directory name>*'" \
+     -e 'git ls-remote --heads origin <source-branch>' "$sweep_s"; then
+  fail "SKILL.md's sweep still carries a step 4 check inline"
+else pass; fi
+
+# ---- branch-release ---------------------------------------------------------------------------
+# A main checkout with a bare remote: one branch per verdict, one checked out in a worktree.
+# Every stdout and stderr below, `Deleted branch` aside, is what the original inline block in
+# SKILL.md's clean-tree release printed on these fixtures, run 2026-10-25. The four
+# changes RATIONALE.md names (exit 1, git's line on stderr, the base ref, the target's shape)
+# each have a case below. LC_ALL=C, because git translates its own `Deleted branch` line
+# (read 2026-10-25 under de_DE.UTF-8: `Branch <b> entfernt`).
+br=$work/release-repo
+gx init -q --bare "$work/release-remote.git"
+gx init -q -b master "$br"
+gx -C "$br" commit -q --allow-empty -m init
+gx -C "$br" remote add origin "$work/release-remote.git"
+gx -C "$br" push -q origin master
+gx -C "$br" fetch -q origin
+for b in feat/b-gone feat/b-wt feat/b-w feat/b-df feat/b-mb; do gx -C "$br" branch "$b"; done
+gx -C "$br" checkout -q -b feat/b-ahead
+gx -C "$br" commit -q --allow-empty -m ahead
+gx -C "$br" checkout -q master
+gx -C "$br" worktree add -q "$work/release-wt" feat/b-wt
+# run_br [<shim dir>] -- <args...>: from the main checkout, global and system config cut off.
+run_br() {
+  _br_path=$PATH
+  [ "$1" = -- ] || { _br_path=$1:$PATH; shift; }
+  shift
+  rc=0
+  (cd "$br" && LC_ALL=C PATH=$_br_path GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_CONFIG_SYSTEM=/dev/null "$bl" branch-release "$@") >"$out" 2>"$err" || rc=$?
+}
+has_branch() { gx -C "$br" show-ref -q --verify "refs/heads/$1"; }
+
+for c in "" "a" "a b c"; do
+  rc=0
+  eval "\"\$bl\" branch-release $c" >"$out" 2>"$err" || rc=$?
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && grep -q '^bead-loop: ' "$err"; then pass
+  else fail "branch-release $c: want a usage error, got $rc"; fi
+done
+
+run_br -- '' master
+expect "branch-release: an empty branch does not run" 1 "" \
+  "branch check did NOT run: branch or target is empty"
+run_br -- feat/b-gone ''
+expect "branch-release: an empty target does not run" 1 "" \
+  "branch check did NOT run: branch or target is empty"
+run_br -- feat/b-none master
+expect "branch-release: a branch that does not exist" 0 "branch=absent" ""
+run_br -- feat/b-wt master
+expect "branch-release: a branch checked out in a worktree" 0 "branch=kept checked out" ""
+run_br -- feat/b-ahead master
+expect "branch-release: a branch with commits beyond origin/master" 0 \
+  "branch=kept commits beyond origin/master" ""
+run_br -- feat/b-gone nosuch
+expect "branch-release: a target with no origin branch does not run" 1 "" \
+  "branch check did NOT run: show-ref 0, origin/nosuch 1"
+# A target that is a revision rather than a branch name: master@{1} resolves (an old tip).
+for t in 'master@{1}' 'master~0' 'master^' '-m' "ma\$ter" 'a..b'; do
+  run_br -- feat/b-gone "$t"
+  expect "branch-release: target '$t' does not run" 1 "" \
+    "branch check did NOT run: target is not a branch name"
+done
+gone_short=$(gx -C "$br" rev-parse --short feat/b-gone)
+run_br -- feat/b-gone master
+expect "branch-release: a contained branch is deleted, git's own line on stderr" 0 \
+  "branch=deleted" "Deleted branch feat/b-gone (was $gone_short)."
+if has_branch feat/b-gone; then fail "branch-release: branch=deleted left feat/b-gone"
+else pass; fi
+# A name that is a prefix of the checked-out feat/b-wt is not itself checked out.
+run_br -- feat/b-w master
+expect "branch-release: a prefix of a checked-out branch's name is deleted" 0 \
+  "branch=deleted" "Deleted branch feat/b-w (was $gone_short)."
+for b in feat/b-wt feat/b-ahead feat/b-df; do
+  if has_branch "$b"; then pass; else fail "branch-release: a kept run deleted $b"; fi
+done
+
+# A local branch named origin/master holding feat/b-ahead does not move the base.
+gx -C "$br" branch origin/master feat/b-ahead
+run_br -- feat/b-ahead master
+expect "branch-release: a planted local origin/master does not move the base" 0 \
+  "branch=kept commits beyond origin/master" ""
+gx -C "$br" branch -D -q origin/master
+if has_branch feat/b-ahead; then pass
+else fail "branch-release: the planted origin/master case deleted feat/b-ahead"; fi
+
+# Reads that fail, and a delete that fails, through a git shim on one subcommand each.
+git_br_sr=$(shim git "case \$1 in show-ref) exit 128 ;; esac; exec '$realgit' \"\$@\"")
+run_br "$git_br_sr" -- feat/b-df master
+expect "branch-release: show-ref failing does not run" 1 "" \
+  "branch check did NOT run: show-ref 128, origin/master 0"
+git_br_wl=$(shim git "case \$1 in worktree) echo 'fatal: broke' >&2; exit 128 ;; esac
+exec '$realgit' \"\$@\"")
+run_br "$git_br_wl" -- feat/b-df master
+expect "branch-release: worktree list failing does not run" 1 "" \
+  "$(lines 'fatal: broke' 'branch check did NOT run: worktree list failed')"
+git_br_mb=$(shim git "case \$1 in merge-base) exit 128 ;; esac; exec '$realgit' \"\$@\"")
+run_br "$git_br_mb" -- feat/b-mb master
+expect "branch-release: merge-base failing does not run" 1 "" \
+  "branch check did NOT run: merge-base exited 128"
+git_br_d=$(shim git "case \$1 in branch) echo 'error: broke' >&2; exit 1 ;; esac
+exec '$realgit' \"\$@\"")
+run_br "$git_br_d" -- feat/b-df master
+expect "branch-release: a delete that fails keeps the branch" 0 \
+  "branch=kept delete failed" "error: broke"
+for b in feat/b-df feat/b-mb; do
+  if has_branch "$b"; then pass; else fail "branch-release: a failed run deleted $b"; fi
+done
+# git's output from the delete, stdout and stderr, goes to stderr cleaned, every line, in the
+# order git wrote it, with no prefix: a branch name or a hook's text in it cannot put a CR or an
+# escape on the terminal. The shim deletes nothing.
+git_br_raw=$(shim git "case \$1 in branch) printf 'Deleted\\033[2K\\rx\\n'
+  printf 'warn\\033]0;t\\007\\n' >&2; exit 0 ;; esac
+exec '$realgit' \"\$@\"")
+run_br "$git_br_raw" -- feat/b-df master
+expect "branch-release: git's delete output is cleaned on stderr" 0 \
+  "branch=deleted" "$(lines 'Deleted?[2K?x' 'warn?]0;t?')"
+rc=0
+(cd "$br" && LC_ALL=C PATH=$git_br_raw:$PATH GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_CONFIG_SYSTEM=/dev/null TMPDIR=$work/no-such-dir "$bl" branch-release feat/b-df master) \
+  >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+   [ "$(sed -n '$p' "$err")" = "branch check did NOT run: no capture file" ]; then pass
+else fail "branch-release: no capture file, want exit 1 and the did-NOT line, got $rc"; fi
+if has_branch feat/b-df; then pass; else fail "branch-release: the raw-output shim deleted feat/b-df"; fi
+
+# The clean-tree release calls branch-release and carries none of the block's checks.
+rel_s=$work/release-section
+sed -n "/^### The agent's branch, at a clean-tree release/,/^### Arming auto-merge/p" \
+  "$skill" >"$rel_s"
+if grep -q "bin/bead-loop' branch-release '<branch>' '<target>'" "$rel_s"; then pass
+else fail "SKILL.md's clean-tree release does not call bead-loop branch-release"; fi
+# shellcheck disable=SC2016  # the block's own text, as SKILL.md held it
+if grep -q -F -e 'git show-ref' -e 'merge-base --is-ancestor' -e 'git branch -D "$branch"' \
+     "$rel_s"; then
+  fail "SKILL.md's clean-tree release still carries the inline block"
+else pass; fi
+# No fenced shell block left in SKILL.md is anything but bead-loop calls.
+if awk '/^ *```sh$/ { f = 1; next } /^ *```$/ { f = 0; next }
+        f && $0 !~ /bin\/bead-loop/ && $0 !~ /^ *$/ { bad = 1 } END { exit bad }' "$skill"
+then pass
+else fail "SKILL.md holds a fenced sh block line that is not a bead-loop call"; fi
+
+# The last line: the entry checks it, so a part that stops early fails rather than losing
+# its remaining cases.
+# shellcheck disable=SC2034  # read by the entry
+bl_part_end=5-ledger-sweep-and-branch

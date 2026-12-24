@@ -1,0 +1,1781 @@
+#!/bin/sh
+# Part 4 of skills/bead-loop/tests/bead-loop-tests: the bops-refresh, find-run, arm-labels,
+# arm-mr, arm-paths and arm cases.
+# That file sources it and holds the setup, the common helpers and the summary. A part may read
+# helpers and values that any earlier part sets, as its declaration line below shows, so the six
+# run in a fixed order. See the entry's note on the parts.
+[ "${bl_in_suite:-}" = 1 ] || {
+  printf '%s\n' "run skills/bead-loop/tests/bead-loop-tests, which sources this part" >&2
+  exit 2
+}
+# The names this part reads but the entry or an earlier part sets. Linted on its own, this part
+# cannot see those assignments, and naming them here keeps SC2154 on for every other lower-case
+# name, so a mistyped one is still caught; shellcheck never reports an upper-case name such as L.
+# A no-op at run time. Add a name here when a new case reads one set elsewhere.
+: "${bl-}" "${bsv-}" "${ctlq-}" "${ctlv-}" "${err-}" "${git_nobody-}" "${me_cl-}" "${nl-}" \
+  "${out-}" "${rawq-}" "${rawv-}" "${realgit-}" "${root-}" "${skill-}" "${work-}"
+
+# ---- bops-refresh -----------------------------------------------------------------------------
+# The heartbeat's bops lock refresh: one `bops stale` read, across every machine, for
+# claims idle longer than half of stale_minutes, then `bops note` only for the given beads
+# it lists as this machine's (decided 2026-11-17 by the owner). The shim answers stale
+# from RF_STALE_JSON and RF_STALE_RC, with RF_STALE_ERR, where set, on its stderr, and
+# note from RF_NOTE_JSON, with @ID@ replaced by the bead noted, and RF_NOTE_RC, logging
+# each call, and a note's --file text, to $RF/calls, then sleeping RF_NOTE_SLEEP seconds
+# where set. Each case runs in a scratch git
+# repo, so a .bops.json there is the repo layer, with HOME and XDG_CONFIG_HOME pointed
+# into it, so no real user config is read.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+bops_rf=$(shim bops 'printf "bops%s\n" "$(printf "<%s>" "$@")" >>"$RF/calls"
+case $1 in
+  stale)
+    j=$RF_STALE_JSON r=$RF_STALE_RC
+    [ -z "${RF_STALE_ERR:-}" ] || printf "%s\n" "$RF_STALE_ERR" >&2 ;;
+  note)
+    j=$(printf "%s" "$RF_NOTE_JSON" | sed "s/@ID@/$2/g") r=$RF_NOTE_RC
+    p=
+    for x in "$@"; do
+      [ "$p" != --file ] || printf "file:%s\n" "$(cat "$x")" >>"$RF/calls"
+      p=$x
+    done
+    [ -z "${RF_NOTE_SLEEP:-}" ] || sleep "$RF_NOTE_SLEEP" ;;
+  *) echo "bops shim: unexpected arguments: $*" >&2; exit 2 ;;
+esac
+[ -z "${RF_SLEEP:-}" ] || sleep "$RF_SLEEP"
+printf "%s\n" "$j"
+exit "$r"')
+rf=$work/refresh
+mkdir -p "$rf/repo" "$rf/home"
+"$realgit" -C "$rf/repo" init -q
+# rf_stale <id>...: a bops stale answer listing those IDs, this machine's.
+rf_stale() {
+  jq -cn --args '{contract: 1, command: "stale", ok: true, orphans: [], warnings: [],
+    stale: [$ARGS.positional[] | {id: ., run: "R", actor: "A Teammate", age_minutes: 70,
+      same_machine: true, source: "ref"}]}' "$@"
+}
+# rf_answer <JSON>: a bops stale answer from the object given, merged over an empty one.
+rf_answer() {
+  jq -cn --argjson x "$1" '{contract: 1, command: "stale", ok: true, orphans: [], warnings: [],
+    stale: []} + $x'
+}
+# run_rf <env assignments...> -- <arguments...>: bops-refresh in the scratch repo, or in
+# RF_DIR where the assignments set it, with XDG_CONFIG_HOME set to RF_XDG, empty unless
+# the assignments set it.
+run_rf() {
+  rm -f "$rf/calls"
+  rc=0
+  (
+    while [ "$1" != -- ]; do export "${1?}"; shift; done
+    shift
+    cd "${RF_DIR:-$rf/repo}" &&
+      PATH="$bops_rf:$PATH" RF=$rf HOME=$rf/home XDG_CONFIG_HOME=${RF_XDG:-} \
+        BEADS_ACTOR=$me_cl "$bl" bops-refresh "$@"
+  ) >"$out" 2>"$err" || rc=$?
+}
+rf_calls() { cat "$rf/calls" 2>/dev/null || true; }
+RF_STALE_JSON=$(rf_stale t-a) RF_STALE_RC=0
+RF_NOTE_JSON=$(jq -cn '{contract: 1, command: "note", ok: true, id: "t-a", outcome: "noted",
+  warnings: []}') RF_NOTE_RC=0
+export RF_STALE_JSON RF_STALE_RC RF_NOTE_JSON RF_NOTE_RC
+unset BOPS_STALE_MINUTES
+
+# The default: 120, so claims idle over 60 minutes. t-a is listed and noted, t-b is fresh.
+run_rf -- "$L" t-a t-b
+expect "bops-refresh: notes the listed bead and leaves the fresh one" 0 \
+  "$(lines stale-after=60m 'refresh t-a=noted' 'refresh t-b=fresh')" ""
+if [ "$(rf_calls)" = "$(lines 'bops<stale><--older-than><60m><--all-machines=true><--json>' \
+     "$(rf_calls | sed -n 2p)" "file:NEXT: still working; $L heartbeat")" ] &&
+   rf_calls | sed -n 2p | grep -q '^bops<note><t-a><--file><.*><--json>$'; then pass
+else fail "bops-refresh: want one stale read, then one note with its text, got $(rf_calls)"; fi
+# Nothing listed: no note at all.
+RF_STALE_JSON=$(rf_stale) run_rf -- "$L" t-a
+expect "bops-refresh: nothing stale writes no note" 0 \
+  "$(lines stale-after=60m 'refresh t-a=fresh')" ""
+if rf_calls | grep -q '^bops<note>'; then fail "bops-refresh: a fresh bead was noted"; else pass; fi
+# Another run's or machine's bead in the list, not given: left alone.
+RF_STALE_JSON=$(rf_stale t-z) run_rf -- "$L" t-a
+if [ "$(cat "$out")" = "$(lines stale-after=60m 'refresh t-a=fresh')" ] &&
+   ! rf_calls | grep -q '^bops<note>'; then pass
+else fail "bops-refresh: a bead not given was noted, got $(rf_calls)"; fi
+
+# stale_minutes by layer, highest first: the variable, the user file, the repo file. The repo
+# file is tested alone, then a higher one, since a lower committed value always wins.
+printf '%s\n' '{"stale_minutes": 30}' >"$rf/repo/.bops.json"
+run_rf -- "$L" t-a
+if [ "$(sed -n 1p "$out")" = stale-after=15m ]; then pass
+else fail "bops-refresh: .bops.json's 30 should give 15m, got $(sed -n 1p "$out")"; fi
+printf '%s\n' '{"stale_minutes": 300}' >"$rf/repo/.bops.json"
+mkdir -p "$rf/home/.config/bops"
+printf '%s\n' '{"stale_minutes": 90}' >"$rf/home/.config/bops/config.json"
+run_rf -- "$L" t-a
+if [ "$(sed -n 1p "$out")" = stale-after=45m ]; then pass
+else fail "bops-refresh: the user file's 90 should win, giving 45m, got $(sed -n 1p "$out")"; fi
+mkdir -p "$rf/xdg/bops"
+printf '%s\n' '{"stale_minutes": 50}' >"$rf/xdg/bops/config.json"
+rm -f "$rf/calls"; rc=0
+( cd "$rf/repo" && PATH="$bops_rf:$PATH" RF=$rf HOME=$rf/home XDG_CONFIG_HOME=$rf/xdg \
+    BEADS_ACTOR=$me_cl "$bl" bops-refresh "$L" t-a ) >"$out" 2>"$err" || rc=$?
+if [ "$(sed -n 1p "$out")" = stale-after=25m ]; then pass
+else fail "bops-refresh: XDG_CONFIG_HOME's file should win over HOME's, got $(sed -n 1p "$out")"; fi
+run_rf BOPS_STALE_MINUTES=10 -- "$L" t-a
+if [ "$(sed -n 1p "$out")" = stale-after=5m ]; then pass
+else fail "bops-refresh: BOPS_STALE_MINUTES=10 should win, giving 5m, got $(sed -n 1p "$out")"; fi
+# A value that is not a whole number from 1 up is passed over; the floor is 1 minute.
+run_rf BOPS_STALE_MINUTES=abc -- "$L" t-a
+if [ "$(sed -n 1p "$out")" = stale-after=45m ]; then pass
+else fail "bops-refresh: a bad variable should fall through to the user file, got $(sed -n 1p "$out")"; fi
+printf '%s\n' '{"stale_minutes": "90"}' >"$rf/home/.config/bops/config.json"
+run_rf -- "$L" t-a
+if [ "$(sed -n 1p "$out")" = stale-after=150m ]; then pass
+else fail "bops-refresh: a string in the user file should fall through to the repo file, got $(sed -n 1p "$out")"; fi
+run_rf BOPS_STALE_MINUTES=1 -- "$L" t-a
+if [ "$(sed -n 1p "$out")" = stale-after=1m ]; then pass
+else fail "bops-refresh: stale_minutes 1 should floor at 1m, got $(sed -n 1p "$out")"; fi
+rm -rf "$rf/repo/.bops.json" "$rf/home/.config" "$rf/xdg"
+
+# bops's verdict on the note: lost and refused, with the holder relayed; unknown. (A prefix
+# assignment on a function call persists in POSIX sh, so the stale list is set again here.)
+RF_STALE_JSON=$(rf_stale t-a) RF_STALE_RC=0
+RF_NOTE_JSON=$(jq -cn '{id: "t-a", outcome: "lost", holder: {actor: "other", run: "X",
+  age_minutes: 3}}') RF_NOTE_RC=3 run_rf -- "$L" t-a
+expect "bops-refresh: a lost note" 0 "$(lines stale-after=60m 'refresh t-a=lost')" \
+  "bops note: held by other run=X age=3m"
+RF_NOTE_JSON=$(jq -cn '{id: "t-a", outcome: "refused", reason: "not held by this run"}') \
+  RF_NOTE_RC=3 run_rf -- "$L" t-a
+expect "bops-refresh: a refused note" 0 "$(lines stale-after=60m 'refresh t-a=refused')" \
+  "bops note: not held by this run"
+RF_NOTE_JSON='not json' RF_NOTE_RC=1 run_rf -- "$L" t-a
+expect "bops-refresh: a note that did not answer is unknown" 0 \
+  "$(lines stale-after=60m 'refresh t-a=unknown rc=1')" ""
+
+# The stale read failing, or not answering as a stale list: did NOT run, no note. The
+# failed read answers a valid list, so only its exit stops the note.
+RF_STALE_JSON=$(rf_stale t-a) RF_STALE_RC=1 run_rf -- "$L" t-a
+expect "bops-refresh: a stale read that failed does not run" 1 "" \
+  "bops-refresh did NOT run: bops stale did not answer"
+if rf_calls | grep -q '^bops<note>'; then
+  fail "bops-refresh: a stale read that failed was followed by a note"
+else pass; fi
+RF_STALE_RC=0
+RF_STALE_JSON='not json' RF_STALE_RC=0 run_rf -- "$L" t-a
+expect "bops-refresh: a stale answer that is not JSON does not run" 1 "" \
+  "bops-refresh did NOT run: bops stale did not answer"
+for a in '{"stale":"x"}' '{"ok":true}' '[]' '{"stale":null}'; do
+  RF_STALE_JSON=$a RF_STALE_RC=0 run_rf -- "$L" t-a
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] && ! rf_calls | grep -q '^bops<note>'; then pass
+  else fail "bops-refresh: a stale answer $a should not run, got $rc and $(cat "$out")"; fi
+done
+
+# Arguments: a malformed label or an ID not of a bead ID's shape never asks bops; too few
+# arguments is a usage error.
+run_rf -- loop-run:bad t-a
+expect "bops-refresh: a malformed label does not run" 1 "" \
+  "$(lines 'run label is empty or malformed' 'bops-refresh did NOT run: run is empty')"
+if [ -z "$(rf_calls)" ]; then pass; else fail "bops-refresh: a bad label asked bops, got $(rf_calls)"; fi
+run_rf -- "$L" t-a -t-b
+expect "bops-refresh: an ID not of a bead ID's shape does not run" 1 "" \
+  "bops-refresh did NOT run for -t-b: id is not a bead ID's shape"
+if [ -z "$(rf_calls)" ]; then pass; else fail "bops-refresh: bad arguments asked bops, got $(rf_calls)"; fi
+for c in "" "$L"; do
+  # shellcheck disable=SC2086  # the case's words are split on purpose
+  run_rf -- $c
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && [ -z "$(rf_calls)" ]; then pass
+  else fail "bops-refresh with '$c': want a usage error, got $rc"; fi
+done
+# A claim bops lists under another machine is taken, and is not noted; an orphan ref of this
+# machine's is noted; a note whose warnings say the ref was not refreshed is unrefreshed. (A
+# prefix assignment on a function call persists in POSIX sh, so each value is set here.)
+RF_STALE_RC=0 RF_NOTE_RC=0 RF_NOTE_JSON=$(jq -cn '{id: "t-a", outcome: "noted", warnings: []}')
+RF_STALE_JSON=$(rf_answer '{"stale":[{"id":"t-a","same_machine":false,"run":"X"}]}')
+run_rf -- "$L" t-a
+expect "bops-refresh: a claim another machine holds is taken" 0 \
+  "$(lines stale-after=60m 'refresh t-a=taken')" ""
+if rf_calls | grep -q '^bops<note>'; then fail "bops-refresh: a taken bead was noted"; else pass; fi
+RF_STALE_JSON=$(rf_answer '{"orphans":[{"id":"t-a","run":"R","same_machine":true}]}')
+run_rf -- "$L" t-a
+expect "bops-refresh: an orphan ref of this machine's is noted" 0 \
+  "$(lines stale-after=60m 'refresh t-a=noted')" ""
+# Another machine's orphan ref is taken, and so is a bead listed both as another machine's
+# claim and as this machine's orphan; neither is noted.
+for a in '{"orphans":[{"id":"t-a","run":"X","same_machine":false}]}' \
+         '{"stale":[{"id":"t-a","same_machine":false}],"orphans":[{"id":"t-a","same_machine":true}]}' \
+         '{"stale":[{"id":"t-a","same_machine":true}],"orphans":[{"id":"t-a","same_machine":false}]}'
+do
+  RF_STALE_JSON=$(rf_answer "$a")
+  run_rf -- "$L" t-a
+  if [ "$rc" = 0 ] && [ "$(cat "$out")" = "$(lines stale-after=60m 'refresh t-a=taken')" ] &&
+     ! rf_calls | grep -q '^bops<note>'; then pass
+  else fail "bops-refresh: $a should be taken with no note, got $rc $(cat "$out") $(rf_calls)"; fi
+done
+# An ID in the answer that is not a bead ID's shape is dropped, so its newline forges no line;
+# the dropped entry may be the given bead's, so it is unknown, not fresh.
+RF_STALE_JSON=$(rf_answer '{"stale":[{"id":"t-a mine\nzz","same_machine":false}]}')
+run_rf -- "$L" t-a
+if [ "$(cat "$out")" = "$(lines stale-after=60m 'refresh t-a=unknown dropped=1')" ] &&
+   ! rf_calls | grep -q '^bops<note>'; then pass
+else fail "bops-refresh: a forged ID line was read, got $(cat "$out") $(rf_calls)"; fi
+# Several beads in one call, in order: two of this machine's noted, one taken, one fresh, and a
+# bead given twice gets one line and one note.
+RF_STALE_JSON=$(rf_answer '{"stale":[{"id":"t-a","same_machine":true},{"id":"t-b","same_machine":true},
+  {"id":"t-c","same_machine":false}]}')
+RF_NOTE_JSON=$(jq -cn '{id: "@ID@", outcome: "noted", warnings: []}')
+run_rf -- "$L" t-a t-b t-c t-d t-a
+RF_NOTE_JSON=$(jq -cn '{id: "t-a", outcome: "noted", warnings: []}')
+expect "bops-refresh: several beads in one call" 0 \
+  "$(lines stale-after=60m 'refresh t-a=noted' 'refresh t-b=noted' 'refresh t-c=taken' \
+    'refresh t-d=fresh')" ""
+if [ "$(rf_calls | grep -c '^bops<note>')" = 2 ] &&
+   rf_calls | grep '^bops<note>' | sed -n 1p | grep -q '^bops<note><t-a>' &&
+   rf_calls | grep '^bops<note>' | sed -n 2p | grep -q '^bops<note><t-b>'; then pass
+else fail "bops-refresh: want notes on t-a then t-b only, got $(rf_calls)"; fi
+RF_STALE_JSON=$(rf_stale t-a)
+RF_NOTE_JSON=$(jq -cn '{id: "t-a", outcome: "noted",
+  warnings: ["claim not refreshed: push failed"]}')
+run_rf -- "$L" t-a
+expect "bops-refresh: a noted bead whose ref was not refreshed is unrefreshed" 0 \
+  "$(lines stale-after=60m 'refresh t-a=unrefreshed')" "bops note: claim not refreshed: push failed"
+RF_NOTE_JSON=$(jq -cn '{id: "t-a", outcome: "noted", warnings: []}')
+# The stale read's warnings are relayed, and bops's degraded read, refs as of the last sync,
+# is marked on stdout too; another warning is not.
+RF_STALE_JSON=$(rf_answer '{"warnings":["claim refs are as of the last sync: fetch failed"]}')
+run_rf -- "$L" t-a
+expect "bops-refresh: a degraded stale read is marked and relayed" 0 \
+  "$(lines stale-after=60m stale-read=cached 'refresh t-a=fresh')" \
+  "bops stale: claim refs are as of the last sync: fetch failed"
+RF_STALE_JSON=$(rf_answer '{"warnings":["some other warning"]}')
+run_rf -- "$L" t-a
+expect "bops-refresh: the stale read's other warnings are relayed, not marked" 0 \
+  "$(lines stale-after=60m 'refresh t-a=fresh')" "bops stale: some other warning"
+RF_STALE_JSON=$(rf_stale t-a)
+# BOPS_STALE_MINUTES as bops parses it: surrounding white space, a + and leading zeros
+# dropped, never read as octal; interior white space, zero and over six digits passed over to
+# the default.
+for c in "' 30 ' 15m" "+30 15m" "030 15m" "08 4m" "'3 0' 60m" "000 60m" "1234567 60m"; do
+  v=${c% *} want=${c##* }
+  eval "v=$v"
+  run_rf BOPS_STALE_MINUTES="$v" -- "$L" t-a
+  if [ "$rc" = 0 ] && [ "$(sed -n 1p "$out")" = "stale-after=$want" ]; then pass
+  else fail "bops-refresh: BOPS_STALE_MINUTES='$v' should give $want, got $rc $(sed -n 1p "$out")"; fi
+done
+# The committed .bops.json's lower value wins over a higher one on this machine, since bops
+# judges a force-take with the taker's own value; a higher repo value does not.
+printf '%s\n' '{"stale_minutes": 40}' >"$rf/repo/.bops.json"
+run_rf BOPS_STALE_MINUTES=100 -- "$L" t-a
+if [ "$(sed -n 1p "$out")" = stale-after=20m ]; then pass
+else fail "bops-refresh: the repo's 40 under a local 100 should give 20m, got $(sed -n 1p "$out")"; fi
+run_rf BOPS_STALE_MINUTES=20 -- "$L" t-a
+if [ "$(sed -n 1p "$out")" = stale-after=10m ]; then pass
+else fail "bops-refresh: a local 20 under the repo's 40 should give 10m, got $(sed -n 1p "$out")"; fi
+# A whole number written as 60.0 or 6e1, which bops takes, is read as 60, in the repo file and
+# in the user file, and the repo's 60.0 still lowers a user 300.
+mkdir -p "$rf/home/.config/bops"
+for c in '60.0 x' '6e1 x' '60.0 300' 'x 6e1'; do
+  r=${c% *} u=${c#* }
+  rm -f "$rf/repo/.bops.json" "$rf/home/.config/bops/config.json"
+  [ "$r" = x ] || printf '{"stale_minutes": %s}\n' "$r" >"$rf/repo/.bops.json"
+  [ "$u" = x ] || printf '{"stale_minutes": %s}\n' "$u" >"$rf/home/.config/bops/config.json"
+  run_rf -- "$L" t-a
+  if [ "$rc" = 0 ] && [ "$(sed -n 1p "$out")" = stale-after=30m ] && [ ! -s "$err" ]; then pass
+  else fail "bops-refresh: repo $r, user $u should give 30m, got $rc $(cat "$out" "$err")"; fi
+done
+rm -rf "$rf/repo/.bops.json" "$rf/home/.config"
+# A .bops.json holding two JSON values, which bops rejects, is passed over, not a crash.
+printf '%s\n' '{"stale_minutes": 500}' '{"stale_minutes": 5}' >"$rf/repo/.bops.json"
+run_rf BOPS_STALE_MINUTES=100 -- "$L" t-a
+expect "bops-refresh: a .bops.json with two values is passed over" 0 \
+  "$(lines stale-after=50m 'refresh t-a=noted')" ""
+rm -f "$rf/repo/.bops.json"
+# Below 4 minutes it warns that there is no margin.
+run_rf BOPS_STALE_MINUTES=3 -- "$L" t-a
+if grep -q -F 'bops-refresh: stale_minutes is 3, which leaves no margin for a refresh' "$err"
+then pass
+else fail "bops-refresh: stale_minutes 3 should warn, got $(cat "$err")"; fi
+
+# The stale read is capped too: one past the cap is did NOT run, no note written.
+if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
+  # Stderr holds the cap's own line and the did-NOT-run line, and under BusyBox
+  # a `Terminated` line too: its timeout dies of the signal, and bead-loop's own
+  # shell reports the killed job. Nothing else may be there.
+  run_rf RF_SLEEP=5 BEAD_LOOP_BOPS_CAP=1 -- "$L" t-a
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+     [ "$(grep -c -x -F 'bops-refresh did NOT run: bops stale did not answer' "$err")" = 1 ] &&
+     [ "$(grep -c -x -F 'bead-loop: bops stale capped: no answer within 1s' "$err")" = 1 ] &&
+     ! grep -v -x -F -e 'bops-refresh did NOT run: bops stale did not answer' \
+         -e 'bead-loop: bops stale capped: no answer within 1s' -e Terminated "$err" \
+         >/dev/null &&
+     ! rf_calls | grep -q '^bops<note>'; then pass
+  else fail "bops-refresh: a stale read past the cap should not run, got $rc $(cat "$out" "$err")"; fi
+else
+  skipped=$((skipped + 1))
+  printf '%s\n' "  SKIPPED: neither timeout nor gtimeout is on PATH — bops-refresh's cap is untested"
+fi
+
+# More of its behaviours, each pinned. An answer
+# whose orphans is missing or null is a stale list; one whose orphans is an object is not.
+RF_STALE_RC=0 RF_NOTE_RC=0
+RF_NOTE_JSON=$(jq -cn '{id: "t-a", outcome: "noted", warnings: []}')
+rf_mine='{"stale":[{"id":"t-a","same_machine":true}]'
+for a in "$rf_mine}" "$rf_mine,\"orphans\":null}"; do
+  run_rf RF_STALE_JSON="$a" -- "$L" t-a
+  if [ "$rc" = 0 ] && [ ! -s "$err" ] &&
+     [ "$(cat "$out")" = "$(lines stale-after=60m 'refresh t-a=noted')" ]; then pass
+  else fail "bops-refresh: stale answer $a should be noted, got $rc $(cat "$out" "$err")"
+  fi
+done
+run_rf RF_STALE_JSON="$rf_mine,\"orphans\":{}}" -- "$L" t-a
+expect "bops-refresh: a stale answer whose orphans is an object does not run" 1 "" \
+  "bops-refresh did NOT run: bops stale did not answer"
+if rf_calls | grep -q '^bops<note>'; then
+  fail "bops-refresh: an answer whose orphans is an object was followed by a note"
+else pass; fi
+# A stale entry whose same_machine is missing, or the string "true", is another machine's.
+for a in '{"stale":[{"id":"t-a"}]}' '{"stale":[{"id":"t-a","same_machine":"true"}]}'; do
+  run_rf RF_STALE_JSON="$(rf_answer "$a")" -- "$L" t-a
+  if [ "$rc" = 0 ] && ! rf_calls | grep -q '^bops<note>' &&
+     [ "$(cat "$out")" = "$(lines stale-after=60m 'refresh t-a=taken')" ]; then pass
+  else fail "bops-refresh: $a should be taken, no note, got $rc $(cat "$out") $(rf_calls)"
+  fi
+done
+RF_STALE_JSON=$(rf_stale t-a)
+# A noted answer whose warning is not that the claim was not refreshed stays noted, and
+# the warning is relayed.
+run_rf RF_NOTE_JSON="$(jq -cn '{id: "t-a", outcome: "noted",
+  warnings: ["heartbeat failed: x"]}')" -- "$L" t-a
+expect "bops-refresh: a noted bead with another warning stays noted" 0 \
+  "$(lines stale-after=60m 'refresh t-a=noted')" "bops note: heartbeat failed: x"
+# Six digits is the bound: 999999 is taken from the variable and from the repo file, and a
+# file's 1000000, 0, 30.5 or [] is passed over to the default.
+run_rf BOPS_STALE_MINUTES=999999 -- "$L" t-a
+expect "bops-refresh: BOPS_STALE_MINUTES=999999 is taken" 0 \
+  "$(lines stale-after=499999m 'refresh t-a=noted')" ""
+for c in '999999 499999m' '1000000 60m' '0 60m' '30.5 60m' '[] 60m'; do
+  v=${c% *} want=${c##* }
+  printf '{"stale_minutes": %s}\n' "$v" >"$rf/repo/.bops.json"
+  run_rf -- "$L" t-a
+  if [ "$rc" = 0 ] && [ ! -s "$err" ] &&
+     [ "$(cat "$out")" = "$(lines "stale-after=$want" 'refresh t-a=noted')" ]; then pass
+  else fail "bops-refresh: .bops.json $v should give $want, got $rc $(cat "$out" "$err")"
+  fi
+done
+rm -f "$rf/repo/.bops.json"
+# Layers: an XDG_CONFIG_HOME with no bops/config.json hides HOME's file, as bops reads it,
+# so the default answers; a run from a subdirectory reads the root's .bops.json; a run
+# outside any git work tree reads no repo file and still runs.
+mkdir -p "$rf/home/.config/bops" "$rf/xdg-none" "$rf/repo/sub" "$rf/nogit"
+printf '%s\n' '{"stale_minutes": 90}' >"$rf/home/.config/bops/config.json"
+run_rf RF_XDG="$rf/xdg-none" -- "$L" t-a
+expect "bops-refresh: an XDG_CONFIG_HOME with no bops file gives the default" 0 \
+  "$(lines stale-after=60m 'refresh t-a=noted')" ""
+rm -rf "$rf/home/.config" "$rf/xdg-none"
+printf '%s\n' '{"stale_minutes": 30}' >"$rf/repo/.bops.json"
+run_rf RF_DIR="$rf/repo/sub" -- "$L" t-a
+expect "bops-refresh: a run from a subdirectory reads the root's .bops.json" 0 \
+  "$(lines stale-after=15m 'refresh t-a=noted')" ""
+rm -f "$rf/repo/.bops.json"
+# The ceiling keeps git from finding a checkout that holds TMPDIR, and the directory's own
+# .bops.json shows that none is read from the current directory either.
+printf '%s\n' '{"stale_minutes": 30}' >"$rf/nogit/.bops.json"
+run_rf GIT_CEILING_DIRECTORIES="$rf" RF_DIR="$rf/nogit" -- "$L" t-a
+expect "bops-refresh: a run outside any git work tree gives the default" 0 \
+  "$(lines stale-after=60m 'refresh t-a=noted')" ""
+rm -f "$rf/nogit/.bops.json"
+# 4 is the lowest stale_minutes with no margin warning.
+run_rf BOPS_STALE_MINUTES=4 -- "$L" t-a
+expect "bops-refresh: stale_minutes 4 gives 2m and no warning" 0 \
+  "$(lines stale-after=2m 'refresh t-a=noted')" ""
+# The stale read's stderr is relayed.
+run_rf RF_STALE_ERR='bops: a line on stderr' -- "$L" t-a
+expect "bops-refresh: the stale read's stderr is relayed" 0 \
+  "$(lines stale-after=60m 'refresh t-a=noted')" "bops: a line on stderr"
+# The capture directory is removed after a refresh and after a stale read that failed.
+mkdir -p "$rf/tmp"
+run_rf TMPDIR="$rf/tmp" -- "$L" t-a
+if [ "$rc" = 0 ] && [ -z "$(ls -A "$rf/tmp")" ]; then pass
+else fail "bops-refresh: a refresh left its capture directory: $rc $(ls -A "$rf/tmp")"; fi
+run_rf TMPDIR="$rf/tmp" RF_STALE_RC=1 -- "$L" t-a
+if [ "$rc" = 1 ] && [ -z "$(ls -A "$rf/tmp")" ]; then pass
+else fail "bops-refresh: a failed stale read left its capture dir: $rc $(ls -A "$rf/tmp")"
+fi
+
+# Inputs read as strictly as bops reads them.
+# A config file is read as Go's decoder reads it, the first value only: a stray closing
+# bracket after the object, which bops accepts, gives the object's value, in the repo file
+# and in the user file; a second value after it, which bops rejects, is still passed over.
+for c in '{"stale_minutes":30}} x 15m' '{"stale_minutes":30}] x 15m' \
+         '{"stale_minutes":30}}]} x 15m' '{"stale_minutes":300} {"stale_minutes":90}} 45m' \
+         '{"stale_minutes":300} {"stale_minutes":90}]] 45m'; do
+  want=${c##* }
+  c=${c% *}
+  r=${c% *} u=${c##* }
+  rm -rf "$rf/repo/.bops.json" "$rf/home/.config"
+  mkdir -p "$rf/home/.config/bops"
+  printf '%s\n' "$r" >"$rf/repo/.bops.json"
+  [ "$u" = x ] || printf '%s\n' "$u" >"$rf/home/.config/bops/config.json"
+  run_rf -- "$L" t-a
+  if [ "$rc" = 0 ] && [ "$(sed -n 1p "$out")" = "stale-after=$want" ] && [ ! -s "$err" ]; then pass
+  else fail "bops-refresh: repo $r, user $u should give $want, got $rc $(cat "$out" "$err")"; fi
+done
+rm -rf "$rf/home/.config"
+# A literal is rounded to a double before its bounds are read, as Go's decoder rounds it:
+# 0.99999999999999999 is 1, so 1m with the no-margin warning, and 999999.99999999999 is
+# 1000000, seven digits, so passed over to the default.
+printf '%s\n' '{"stale_minutes": 0.99999999999999999}' >"$rf/repo/.bops.json"
+run_rf -- "$L" t-a
+if [ "$rc" = 0 ] && [ "$(sed -n 1p "$out")" = stale-after=1m ]; then pass
+else fail "bops-refresh: a .bops.json 0.99999999999999999 should read as 1, got $(cat "$out")"; fi
+printf '%s\n' '{"stale_minutes": 999999.99999999999}' >"$rf/repo/.bops.json"
+run_rf -- "$L" t-a
+if [ "$rc" = 0 ] && [ "$(sed -n 1p "$out")" = stale-after=60m ]; then pass
+else fail "bops-refresh: a .bops.json 999999.99999999999 should be passed over, got $(cat "$out")"; fi
+printf '%s\n' '{"stale_minutes":30} {"x":1}' >"$rf/repo/.bops.json"
+run_rf -- "$L" t-a
+if [ "$rc" = 0 ] && [ "$(sed -n 1p "$out")" = stale-after=60m ]; then pass
+else fail "bops-refresh: a .bops.json with a second value should be passed over, got $(cat "$out")"; fi
+rm -rf "$rf/repo/.bops.json" "$rf/home/.config"
+# An entry the stale filter drops (not an object, a non-string id, an id not of a bead ID's
+# shape), in stale or in orphans, may be a given bead's, so a given bead not listed is
+# `unknown dropped=<n>`, never fresh, and a warning says so; a bead that is listed still gets
+# its verdict.
+for c in '{"stale":["t-b"]} 1' '{"stale":[{"id":5}]} 1' '{"orphans":[null,{"id":"t b"}]} 2' \
+         '{"stale":[{"id":"t-b","same_machine":true},7],"orphans":[[]]} 2'; do
+  a=${c% *} n=${c##* }
+  RF_STALE_JSON=$(rf_answer "$a")
+  RF_STALE_JSON=$(printf '%s' "$RF_STALE_JSON" | jq -c '.stale += [{id: "t-a", same_machine: true}]')
+  case $a in *'"t-b","same_machine":true'*) want_b='refresh t-b=noted' ;;
+    *) want_b="refresh t-b=unknown dropped=$n" ;; esac
+  RF_NOTE_JSON=$(jq -cn '{id: "@ID@", outcome: "noted", warnings: []}')
+  run_rf -- "$L" t-a t-b
+  if [ "$rc" = 0 ] &&
+     [ "$(cat "$out")" = "$(lines stale-after=60m 'refresh t-a=noted' "$want_b")" ] &&
+     [ "$(cat "$err")" = "bops-refresh: bops stale listed $n entries this could not read, so a bead not listed is unknown" ]
+  then pass
+  else fail "bops-refresh: answer $a should drop $n, got $rc $(cat "$out" "$err")"; fi
+done
+RF_NOTE_JSON=$(jq -cn '{id: "t-a", outcome: "noted", warnings: []}')
+RF_STALE_JSON=$(rf_stale t-a)
+# BOPS_STALE_MINUTES padded with the Unicode white space Go's TrimSpace strips (U+00A0,
+# U+0085, U+3000, U+2028, U+1680, U+205F) is read as bops reads it; one inside the digits is
+# still passed over to the default.
+for c in '\302\24030\302\205 15m' '\343\200\20030\342\200\250 15m' \
+         '\341\232\200 \302\24030\t\342\201\237 15m' '3\302\2400 60m'; do
+  want=${c##* }
+  # shellcheck disable=SC2059  # the octal escapes are the case's own bytes
+  v=$(printf "${c% *}")
+  run_rf BOPS_STALE_MINUTES="$v" -- "$L" t-a
+  if [ "$rc" = 0 ] && [ "$(sed -n 1p "$out")" = "stale-after=$want" ]; then pass
+  else fail "bops-refresh: BOPS_STALE_MINUTES '${c% *}' should give $want, got $rc $(sed -n 1p "$out")"; fi
+done
+# A note bops did not post (lost or refused) leaves its text in a bops-note-* file in TMPDIR,
+# named by saved_to; it is removed. A saved_to that is not a bops-note-* file directly in
+# TMPDIR is left alone.
+rm -rf "$rf/tmp" "$rf/keep"
+mkdir -p "$rf/tmp" "$rf/keep"
+for o in lost refused; do
+  : >"$rf/tmp/bops-note-123"
+  run_rf TMPDIR="$rf/tmp" RF_NOTE_RC=3 RF_NOTE_JSON="$(jq -cn --arg o "$o" --arg s "$rf/tmp/bops-note-123" \
+    '{id: "t-a", outcome: $o, saved_to: $s}')" -- "$L" t-a
+  if [ "$rc" = 0 ] && [ "$(sed -n 2p "$out")" = "refresh t-a=$o" ] && [ -z "$(ls -A "$rf/tmp")" ]
+  then pass
+  else fail "bops-refresh: a $o note left $(ls -A "$rf/tmp"), got $rc $(cat "$out")"; fi
+done
+: >"$rf/keep/bops-note-123"
+: >"$rf/tmp/other-file"
+for s in "$rf/keep/bops-note-123" "$rf/tmp/other-file" "$rf/tmp/../keep/bops-note-123"; do
+  run_rf TMPDIR="$rf/tmp" RF_NOTE_RC=3 RF_NOTE_JSON="$(jq -cn --arg s "$s" \
+    '{id: "t-a", outcome: "lost", saved_to: $s}')" -- "$L" t-a
+  if [ "$rc" = 0 ] && [ -f "$rf/keep/bops-note-123" ] && [ -f "$rf/tmp/other-file" ]; then pass
+  else fail "bops-refresh: a saved_to of $s removed a file it should not have"; fi
+done
+# A saved_to holding a newline is left alone: the command substitution would drop the
+# trailing one and name the bops-note-* file beside it.
+: >"$rf/tmp/bops-note-123"
+run_rf TMPDIR="$rf/tmp" RF_NOTE_RC=3 RF_NOTE_JSON="$(jq -cn --arg s "$rf/tmp/bops-note-123" \
+  '{id: "t-a", outcome: "lost", saved_to: ($s + "\n")}')" -- "$L" t-a
+if [ "$rc" = 0 ] && [ -f "$rf/tmp/bops-note-123" ]; then pass
+else fail "bops-refresh: a saved_to ending in a newline removed the file beside it"; fi
+# A saved_to holding a NUL is left alone: jq -r prints it as a raw byte, and the command
+# substitution drops it, so bops-note-12<NUL>3 would name the bops-note-123 file beside it.
+run_rf TMPDIR="$rf/tmp" RF_NOTE_RC=3 RF_NOTE_JSON="$(jq -cn --arg s "$rf/tmp/bops-note-12" \
+  '{id: "t-a", outcome: "lost", saved_to: ($s + "\u0000" + "3")}')" -- "$L" t-a
+if [ "$rc" = 0 ] && [ -f "$rf/tmp/bops-note-123" ]; then pass
+else fail "bops-refresh: a saved_to holding a NUL removed the file beside it"; fi
+# A TMPDIR ending in / (macOS's default) or in //: Go's os.CreateTemp adds no separator
+# after one, so saved_to is TMPDIR then the name, and that file is still removed.
+rm -f "$rf/tmp/other-file"
+for t in "$rf/tmp/" "$rf/tmp//"; do
+  : >"$rf/tmp/bops-note-123"
+  run_rf TMPDIR="$t" RF_NOTE_RC=3 RF_NOTE_JSON="$(jq -cn --arg s "${t}bops-note-123" \
+    '{id: "t-a", outcome: "lost", saved_to: $s}')" -- "$L" t-a
+  if [ "$rc" = 0 ] && [ "$(sed -n 2p "$out")" = "refresh t-a=lost" ] && [ -z "$(ls -A "$rf/tmp")" ]
+  then pass
+  else fail "bops-refresh: a TMPDIR of $t left $(ls -A "$rf/tmp"), got $rc $(cat "$out")"; fi
+done
+rm -rf "$rf/tmp" "$rf/keep"
+# Killed while a note runs, by TERM, HUP or PIPE: the capture directory and the note's
+# saved_to file are removed on the way out, the exit is the signal's own status, and the
+# bead after it prints no refresh line, which SKILL.md reads as not refreshed. PIPE is
+# trapped because dash and BusyBox ash run no EXIT trap on an untrapped fatal signal. A
+# background job's INT and QUIT are ignored on entry, so neither can be sent this way; HUP
+# can be ignored on entry too (under nohup), so a shell that cannot trap a signal skips
+# that row rather than fail it.
+rf_kn=$(jq -cn --arg s "$rf/tmp/bops-note-456" '{id: "t-a", outcome: "lost", saved_to: $s}')
+rf_ks=$(rf_stale t-a t-b)
+for c in TERM:143 HUP:129 PIPE:141; do
+  s=${c%:*} want=${c#*:}
+  rc=0
+  sh -c "trap 'exit 7' $s; kill -$s \$\$; exit 0" || rc=$?
+  if [ "$rc" != 7 ]; then
+    skipped=$((skipped + 1))
+    printf '%s\n' "  SKIPPED: $s is ignored on entry here — bops-refresh's $s trap is untested"
+    continue
+  fi
+  rm -rf "$rf/tmp"
+  mkdir -p "$rf/tmp"
+  : >"$rf/tmp/bops-note-456"
+  rm -f "$rf/calls"
+  # exec, so the job's pid is bead-loop's own and the signal reaches it.
+  (
+    cd "$rf/repo" || exit 2
+    exec env PATH="$bops_rf:$PATH" RF="$rf" HOME="$rf/home" XDG_CONFIG_HOME='' \
+      BEADS_ACTOR="$me_cl" TMPDIR="$rf/tmp" RF_NOTE_SLEEP=2 RF_NOTE_RC=3 \
+      RF_NOTE_JSON="$rf_kn" RF_STALE_JSON="$rf_ks" "$bl" bops-refresh "$L" t-a t-b
+  ) >"$out" 2>"$err" &
+  rf_pid=$!
+  i=0
+  while [ "$i" -lt 100 ] && ! rf_calls | grep -q '^bops<note>'; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  kill -"$s" "$rf_pid" 2>/dev/null || :
+  rc=0
+  wait "$rf_pid" || rc=$?
+  if [ "$rc" = "$want" ] && [ -z "$(ls -A "$rf/tmp")" ] && ! grep -q '^refresh t-b=' "$out"
+  then pass
+  else fail "bops-refresh: a $s during a note left $(ls -A "$rf/tmp"), got $rc $(cat "$out" "$err")"
+  fi
+done
+rm -rf "$rf/tmp"
+
+# SKILL.md reads a bead given to bops-refresh with no refresh line as machine-level, and runs
+# the bops-* calls with the Bash tool's timeout at 600000.
+# shellcheck disable=SC2016  # the backticks are SKILL.md's own markdown, matched literally
+if tr '\n' ' ' <"$skill" | tr -s ' ' |
+     grep -q 'with no `refresh` line was not refreshed: machine-level'; then pass
+else fail "SKILL.md no longer reads a missing bops-refresh line as machine-level"; fi
+if tr '\n' ' ' <"$skill" | tr -s ' ' |
+     grep -q "Run every \`bead-loop bops-\*\` call with the Bash tool's timeout at 600000,"
+then pass
+else fail "SKILL.md no longer runs the bops-* calls with the Bash timeout at 600000"; fi
+# SKILL.md passes over a bead bops reports lost, held or refused for the rest of the run.
+if grep -q 'and screen the next one. Pass over that' "$skill"; then pass
+else fail "SKILL.md no longer passes over a bops-lost bead for the rest of the run"; fi
+# SKILL.md sorts bops-refresh's verdicts: taken, lost and refused are machine-level and
+# never released, did NOT run is machine-level, and unrefreshed and unknown are bead-level.
+# Each sentence is matched whole, with the file's line breaks read as spaces.
+# shellcheck disable=SC2016  # SKILL.md's own markdown backticks, matched literally
+rf_taken='`refresh <id>=taken`, a claim or ref bops lists under another machine, or'
+rf_taken="$rf_taken \`lost\`, is cross-machine contention, as above: machine-level,"
+rf_taken="$rf_taken report it and never release it."
+# shellcheck disable=SC2016  # as above
+rf_refused='`refused`, which bops gives only for a bead it does not count as held by this'
+rf_refused="$rf_refused run, is contention too: machine-level, report it and never"
+rf_refused="$rf_refused release it."
+# shellcheck disable=SC2016  # as above
+rf_bead='`unrefreshed` (bops noted the bead but warned the ref was not refreshed),'
+rf_bead="$rf_bead \`unknown rc=<n>\` or \`unknown dropped=<n>\` (bops listed entries the"
+rf_bead="$rf_bead script could not read, any of which may be this bead's) is bead-level"
+# shellcheck disable=SC2016  # as above
+rf_cached='`stale-read=cached` line the read is degraded: every `fresh` and `taken` below it'
+rf_cached="$rf_cached is as of that sync, not now, so report the line with the verdicts; it"
+rf_cached="$rf_cached changes no verdict's level"
+# shellcheck disable=SC2016  # as above
+rf_notrun='A `bops-refresh did NOT run` line, or a refused call, is machine-level'
+tr '\n' ' ' <"$skill" | tr -s ' ' >"$work/skill-flat"
+for s in "$rf_taken" "$rf_refused" "$rf_bead" "$rf_cached" "$rf_notrun"; do
+  if grep -q -F -e "$s" "$work/skill-flat"; then pass
+  else fail "SKILL.md no longer sorts a bops-refresh verdict as it did: $s"; fi
+done
+
+# SKILL.md calls it from the heartbeat.
+if grep -q "bin/bead-loop' bops-refresh '<run label>' '<id>'" "$skill"; then pass
+else fail "SKILL.md's heartbeat does not call bead-loop bops-refresh"; fi
+
+# ---- find-run ---------------------------------------------------------------------------------
+# The lost-label recovery read. The bd shim answers the recovery list (this actor's in_progress
+# beads with a loop-run:* label, exact arguments checked) and runstate's two calls, all three
+# from one beads.json per case, and exits 3 on anything else. The block this replaces was prose
+# with one bd list command in it, so there is no inline output to reproduce: the expected lines
+# are the subcommand's own contract. TMPDIR is the case's own directory, so the scratch
+# directories each case makes are the only ones find-run sees.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+bd_fr=$(shim bd 'case "$1 ${2:-}" in
+  "list --label-pattern")
+    [ "$*" = "list --label-pattern loop-run:* --status in_progress --assignee $FR_ME --limit 0 --json" ] ||
+      { echo "bd shim: unexpected arguments: $*" >&2; exit 3; }
+    [ -z "$FR_LIST_FAIL" ] || { echo "bd: list broke${FR_ERR_TAIL:-}" >&2; exit 1; }
+    jq -c --arg me "$FR_ME" "[.[] | select(.status == \"in_progress\" and .assignee == \$me
+      and any(.labels[]; startswith(\"loop-run:\"))) | {id, status, assignee, labels}]" \
+      "$FR/beads.json" ;;
+  "list --label")
+    [ "$#" = 7 ] && [ "$4 $5 $6 $7" = "--all --limit 0 --json" ] ||
+      { echo "bd shim: unexpected arguments: $*" >&2; exit 3; }
+    jq -c --arg l "$3" "[.[] | select(.labels | index(\$l)) | {id, status}]" "$FR/beads.json" ;;
+  "show --include-comments")
+    [ "${3:-}" = --json ] || { echo "bd shim: unexpected arguments: $*" >&2; exit 3; }
+    shift 3
+    for i in "$@"; do
+      [ "$i" != "$FR_SHOW_FAIL" ] || { echo "bd: show broke on $i${FR_ERR_TAIL:-}" >&2; exit 1; }
+    done
+    jq -c --args "[.[] | select(.id as \$i | \$ARGS.positional | index(\$i))]" \
+      "$@" <"$FR/beads.json" ;;
+  *) echo "bd shim: unexpected arguments: $*" >&2; exit 3 ;;
+esac')
+me_fr='A Teammate'
+FA=loop-run:20261016T100000Z-11
+FB=loop-run:20261016T120000Z-22
+FC=loop-run:20261016T120000Z-3
+frfix=$work/find-run
+mkdir "$frfix"
+# frcase <case> <label whose scratch directory exists>...: a fresh case with an empty ledger.
+frcase() {
+  _fc_d=$frfix/$1
+  shift
+  mkdir -p "$_fc_d/tmp"
+  printf '[]\n' >"$_fc_d/beads.json"
+  for _fc_l in "$@"; do mkdir "$_fc_d/tmp/bead-loop-${_fc_l#loop-run:}"; done
+}
+# frbead <case> <id> <status> <assignee> <labels, comma-separated> [<created_at> <text>]...
+frbead() {
+  _fb_d=$frfix/$1
+  _fb_id=$2
+  _fb_st=$3
+  _fb_as=$4
+  _fb_ls=$5
+  shift 5
+  printf '[]' >"$_fb_d/c"
+  while [ "$#" -ge 2 ]; do
+    jq -c --arg at "$1" --arg t "$2" '. + [{text: $t, created_at: $at}]' "$_fb_d/c" \
+      >"$_fb_d/c.new"
+    mv "$_fb_d/c.new" "$_fb_d/c"
+    shift 2
+  done
+  jq --arg id "$_fb_id" --arg st "$_fb_st" --arg as "$_fb_as" --arg ls "$_fb_ls" \
+    --slurpfile c "$_fb_d/c" \
+    '. + [{id: $id, status: $st, assignee: $as, labels: ($ls | split(",")), comments: $c[0]}]' \
+    "$_fb_d/beads.json" >"$_fb_d/beads.new"
+  mv "$_fb_d/beads.new" "$_fb_d/beads.json"
+  rm "$_fb_d/c"
+}
+# run_fr <case> [<list fails: y or ''> [<ID bd show fails on>]]
+run_fr() {
+  rc=0
+  PATH="$bd_fr:$PATH" FR=$frfix/$1 FR_ME=$me_fr BEADS_ACTOR=$me_fr FR_LIST_FAIL=${2:-} \
+    FR_SHOW_FAIL=${3:-} TMPDIR=$frfix/$1/tmp "$bl" find-run >"$out" 2>"$err" || rc=$?
+}
+
+run_bl find-run extra
+if [ "$rc" = 2 ]; then pass; else fail "find-run with an argument: want exit 2, got $rc"; fi
+
+# No candidates, none at all.
+frcase none
+run_fr none
+expect "find-run: no claimed bead with a run label is candidates=0" 0 "candidates=0" ""
+
+# No candidates, every label at zero: one run handed back, another released. Both are listed,
+# and neither shows running or waiting.
+frcase zero "$FA" "$FB"
+frbead zero z-a in_progress "$me_fr" "bead-loop,$FA" \
+  2026-10-16T10:01:00Z "$FA claimed: feat/x-za" \
+  2026-10-16T10:02:00Z "$FA dispatched: feat/x-za model=inherited" \
+  2026-10-16T10:30:00Z "$FA handed back: z-a | review not converged"
+frbead zero z-b in_progress "$me_fr" "$FB" \
+  2026-10-16T12:01:00Z "$FB claimed: feat/x-zb" \
+  2026-10-16T12:02:00Z "$FB released: stale check did not run"
+run_fr zero
+expect "find-run: every label at zero is still listed, newest first" 0 \
+  "$(lines "candidate $FB running=0 waiting=0 mr=0 progress=2026-10-16T12:01:00Z" \
+    "candidate $FA running=0 waiting=0 mr=0 progress=2026-10-16T10:30:00Z" 'candidates=2')" ""
+
+# One live run: one label, one bead dispatched and not handed back. A second bead with the
+# same label is one candidate, not two; another actor's bead and a closed one are not listed,
+# so their labels are not candidates.
+frcase one "$FA" "$FB"
+frbead one o-a in_progress "$me_fr" "$FA" \
+  2026-10-16T10:01:00Z "$FA claimed: feat/x-oa" \
+  2026-10-16T10:02:00Z "$FA dispatched: feat/x-oa model=inherited"
+frbead one o-b in_progress "$me_fr" "bead-loop,$FA" 2026-10-16T10:03:00Z "$FA claimed: feat/x-ob"
+frbead one o-c in_progress 'B Teammate' "$FB" \
+  2026-10-16T12:01:00Z "$FB claimed: feat/x-oc" \
+  2026-10-16T12:02:00Z "$FB dispatched: feat/x-oc model=inherited"
+frbead one o-d closed "$me_fr" "$FB" 2026-10-16T12:03:00Z "$FB claimed: feat/x-od"
+run_fr one
+expect "find-run: one live run, one line for its label" 0 \
+  "$(lines "candidate $FA running=1 waiting=0 mr=0 progress=2026-10-16T10:03:00Z" \
+    'candidates=1')" ""
+
+# Two live labels: a dead run's bead was dispatched and never handed back, next to a
+# live run. Both show running=1; the rule, not the script, decides what that means.
+frcase twolive "$FA" "$FB"
+frbead twolive e-dead in_progress "$me_fr" "$FA" \
+  2026-10-16T10:01:00Z "$FA claimed: feat/x-edead" \
+  2026-10-16T10:02:00Z "$FA dispatched: feat/x-edead model=inherited"
+frbead twolive e-live in_progress "$me_fr" "$FB" \
+  2026-10-16T12:01:00Z "$FB claimed: feat/x-elive" \
+  2026-10-16T12:02:00Z "$FB dispatched: feat/x-elive model=inherited"
+run_fr twolive
+expect "find-run: a dead run's dispatched bead next to a live run" 0 \
+  "$(lines "candidate $FB running=1 waiting=0 mr=0 progress=2026-10-16T12:02:00Z" \
+    "candidate $FA running=1 waiting=0 mr=0 progress=2026-10-16T10:02:00Z" 'candidates=2')" ""
+
+# A run waiting only on MRs: handed back with an MR, nothing running or waiting.
+frcase mronly "$FB"
+frbead mronly b-a in_progress "$me_fr" "$FB" \
+  2026-10-16T12:01:00Z "$FB claimed: feat/x-ba" \
+  2026-10-16T12:02:00Z "$FB dispatched: feat/x-ba model=inherited" \
+  2026-10-16T12:40:00Z "$FB handed back: b-a | MR opened | carve-out n | auto-merge armed n | /review | 1 | none" \
+  2026-10-16T12:41:00Z "$FB mr: !7"
+run_fr mronly
+expect "find-run: a run waiting only on its MRs shows mr above 0 with running=0" 0 \
+  "$(lines "candidate $FB running=0 waiting=0 mr=1 progress=2026-10-16T12:40:00Z" \
+    'candidates=1')" ""
+
+# A run whose beads bops has all landed (in_progress, unassigned, bops:landing) is not listed:
+# it is never one to adopt (decided 2026-11-17 by the owner).
+frcase landed "$FA"
+frbead landed l-a in_progress '' "$FA,bops:landing" \
+  2026-10-16T10:01:00Z "$FA claimed: feat/x-la" \
+  2026-10-16T10:02:00Z "$FA dispatched: feat/x-la model=inherited"
+run_fr landed
+expect "find-run: a run whose beads bops all landed is not listed" 0 "candidates=0" ""
+
+# Newest first by stamp, then by pid as a number (22 before 3), whatever the ledger's order;
+# a held bead shows as waiting.
+frcase order "$FA" "$FB" "$FC"
+frbead order r-c in_progress "$me_fr" "$FC" 2026-10-16T12:05:00Z "$FC claimed: feat/x-rc"
+frbead order r-a in_progress "$me_fr" "$FA" 2026-10-16T10:05:00Z "$FA claimed: feat/x-ra"
+frbead order r-b in_progress "$me_fr" "$FB" \
+  2026-10-16T12:06:00Z "$FB claimed: feat/x-rb" \
+  2026-10-16T12:07:00Z "$FB held: shares a file with !5"
+run_fr order
+expect "find-run: newest stamp first, then the larger pid; held is waiting" 0 \
+  "$(lines "candidate $FB running=0 waiting=1 mr=0 progress=2026-10-16T12:06:00Z" \
+    "candidate $FC running=0 waiting=0 mr=0 progress=2026-10-16T12:05:00Z" \
+    "candidate $FA running=0 waiting=0 mr=0 progress=2026-10-16T10:05:00Z" 'candidates=3')" ""
+
+# A label with no scratch directory on this machine is another machine's run: dropped, and
+# named on stderr.
+frcase elsewhere "$FA"
+frbead elsewhere w-a in_progress "$me_fr" "$FA,$FB" \
+  2026-10-16T10:01:00Z "$FA claimed: feat/x-wa" \
+  2026-10-16T12:01:00Z "$FB claimed: feat/x-wa" \
+  2026-10-16T12:02:00Z "$FB dispatched: feat/x-wa model=inherited"
+run_fr elsewhere
+expect "find-run: a label with no scratch directory here is dropped and named" 0 \
+  "$(lines "candidate $FA running=0 waiting=0 mr=0 progress=2026-10-16T10:01:00Z" \
+    'candidates=1')" \
+  "find-run: $FB has no scratch directory on this machine, dropped"
+
+# A malformed loop-run: label on a bead is skipped and reported, the rest still read. Its
+# text is ledger text, so a control character in it prints as `?`.
+frcase malformed "$FA"
+frbead malformed x-a in_progress "$me_fr" "loop-run:20261016T1000Z-1,$FA" \
+  2026-10-16T10:01:00Z "$FA claimed: feat/x-xa"
+frbead malformed x-b in_progress "$me_fr" "$(printf 'loop-run:bad\033[2J')"
+# A well-formed label with a newline after it: jq's `$` would match before that newline, so
+# the label would pass as well-formed and then fail the whole read.
+frbead malformed x-c in_progress "$me_fr" "$(printf 'loop-run:20261016T100000Z-1\n,bead-loop')"
+run_fr malformed
+expect "find-run: a malformed run label is skipped and reported" 0 \
+  "$(lines "candidate $FA running=0 waiting=0 mr=0 progress=2026-10-16T10:01:00Z" \
+    'candidates=1')" \
+  "$(lines 'find-run: x-a carries a malformed run label, skipped: loop-run:20261016T1000Z-1' \
+    'find-run: x-b carries a malformed run label, skipped: loop-run:bad?[2J' \
+    'find-run: x-c carries a malformed run label, skipped: loop-run:20261016T100000Z-1?')"
+
+# A pid with leading zeros sorts by its value: 007 between 22 and 3.
+FD=loop-run:20261016T120000Z-007
+frcase zeros "$FB" "$FC" "$FD"
+frbead zeros q-c in_progress "$me_fr" "$FC" 2026-10-16T12:05:00Z "$FC claimed: feat/x-qc"
+frbead zeros q-d in_progress "$me_fr" "$FD" 2026-10-16T12:04:00Z "$FD claimed: feat/x-qd"
+frbead zeros q-b in_progress "$me_fr" "$FB" 2026-10-16T12:03:00Z "$FB claimed: feat/x-qb"
+run_fr zeros
+expect "find-run: a pid with leading zeros sorts by its value" 0 \
+  "$(lines "candidate $FB running=0 waiting=0 mr=0 progress=2026-10-16T12:03:00Z" \
+    "candidate $FD running=0 waiting=0 mr=0 progress=2026-10-16T12:04:00Z" \
+    "candidate $FC running=0 waiting=0 mr=0 progress=2026-10-16T12:05:00Z" 'candidates=3')" ""
+
+# A progress entry is ledger text cut at its first space: a tab in it must not forge a
+# running= word. runstate now drops a progress value that is not a time at the source, so the
+# forged entry is ignored and the real running count and dispatch time stand. find-run's
+# own two checks, the space-only split and the not-a-time refusal, stay as a second line, and
+# this suite can no longer reach either through runstate.
+frcase forged "$FB"
+frbead forged f-a in_progress "$me_fr" "$FB" \
+  2026-10-16T12:01:00Z "$FB claimed: feat/x-fa" \
+  2026-10-16T12:02:00Z "$FB dispatched: feat/x-fa model=inherited" \
+  2026-10-16T12:03:00Z "$(printf '%s progress: 9999\trunning=0 forged' "$FB")"
+run_fr forged
+expect "find-run: a progress entry with a tab cannot forge the running count" 0 \
+  "$(lines "candidate $FB running=1 waiting=0 mr=0 progress=2026-10-16T12:02:00Z" \
+    'candidates=1')" ""
+
+# bd failing: the recovery list, then runstate's bd show on one label. Either is did NOT run,
+# with nothing on stdout, not a partial list.
+run_fr twolive y
+expect "find-run: bd list failing is did NOT run" 1 "" \
+  "$(lines 'bd: list broke' 'find-run did NOT run')"
+run_fr twolive '' e-dead
+expect "find-run: runstate failing on one label is did NOT run, not a partial list" 1 "" \
+  "$(lines 'bd: show broke on e-dead' "run state did NOT read for $FA" 'find-run did NOT run')"
+# bd's stderr, from the recovery list and from runstate's reads, is relayed cleaned.
+# The second case fails on bd_fetch's raw relay; find-run's
+# own relay_all of runstate's capture, where it was copied with cat, is a second line of
+# defence that no case reaches on its own, since runstate prints no raw byte of its own.
+FR_ERR_TAIL=" $rawv"
+export FR_ERR_TAIL
+run_fr twolive y
+expect "find-run: bd list's stderr is cleaned" 1 "" \
+  "$(lines "bd: list broke $rawq" 'find-run did NOT run')"
+run_fr twolive '' e-dead
+expect "find-run: runstate's captured stderr is cleaned" 1 "" \
+  "$(lines "bd: show broke on e-dead $rawq" "run state did NOT read for $FA" \
+    'find-run did NOT run')"
+unset FR_ERR_TAIL
+# No actor: BEADS_ACTOR empty and git naming nobody. bd is not asked.
+rc=0
+PATH="$git_nobody:$bd_fr:$PATH" FR=$frfix/none FR_ME=nobody BEADS_ACTOR='' FR_LIST_FAIL=y \
+  TMPDIR=$frfix/none/tmp "$bl" find-run >"$out" 2>"$err" || rc=$?
+expect "find-run: no actor is did NOT run, bd not asked" 1 "" \
+  "$(lines 'find-run: no actor (BEADS_ACTOR or git user.name)' 'find-run did NOT run')"
+
+# SKILL.md's recovery rule calls find-run and carries no bd list of its own.
+if sed -n '/If the run label is lost/,/^## /p' "$skill" | grep -q "bin/bead-loop' find-run" &&
+   ! sed -n '/If the run label is lost/,/^## /p' "$skill" | grep -q 'bd list'
+then pass
+else fail "SKILL.md's lost-label recovery does not call bead-loop find-run"; fi
+
+# ---- arm-labels, arm-mr, arm-paths and arm ----------------------------------------------------
+# Every expected stdout below for the three checks was first printed by the original inline
+# blocks of SKILL.md's "Arming auto-merge, where the protocol opts in", run against these same
+# fixtures and shims (2026-10-16), where the block could take
+# the case. The blocks always exited 0, so the exit statuses are the script's contract, and so
+# are the usage errors, --blocking (the block had the labels typed into its `x`), an answer that
+# is not one verdict line (two JSON documents), an ID not of a bead ID's shape, and the arm's
+# refusal of a shell word, where the block pasted the protocol's command into itself. The
+# fixtures have the shape `bd show --json` and `glab mr view -F json` print, cut down,
+# with IDs, names and URLs as placeholders.
+
+# arm-labels. The bd shim answers `show <id> --json` from $AL/<id>.json and nothing else.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+bd_al=$(shim bd '[ "$#" = 3 ] && [ "$1 $3" = "show --json" ] ||
+  { echo "bd shim: unexpected arguments: $*" >&2; exit 3; }
+printf "%s\n" "$2" >>"$AL/calls"
+[ -z "${AL_FAIL:-}" ] || { echo "${AL_ERR:-bd: show broke}" >&2; exit 1; }
+cat "$AL/$2.json"')
+al=$work/arm-labels
+mkdir "$al"
+run_al() {
+  rm -f "$al/calls"
+  rc=0
+  PATH="$bd_al:$PATH" AL=$al "$bl" arm-labels "$@" >"$out" 2>"$err" || rc=$?
+}
+albead() { # albead <id> <labels JSON or ''>
+  jq -n --arg id "$1" --arg lb "$2" '[{id: $id, status: "in_progress", issue_type: "task"}
+    + (if $lb == "" then {} else {labels: ($lb | fromjson)} end)]' >"$al/$1.json"
+}
+albead al-ok '["bead-loop","loop-run:20261016T141246Z-1"]'
+albead al-none ''
+albead al-carve '["bead-loop","carve-out"]'
+albead al-two '["needs-spec","bead-loop","frozen"]'
+albead al-frozen '["frozen"]'
+printf '%s\n' '<html>not json</html>' >"$al/al-bad.json"
+printf '[{"id":"al-dup","labels":[]}] [{"id":"al-dup","labels":["carve-out"]}]\n' \
+  >"$al/al-dup.json"
+
+for c in "" "a b" "al-ok --bogus x" "al-ok --blocking" "al-ok --blocking ''" \
+         "al-ok --blocking 'a,,b'" "al-ok --blocking -x" "al-ok --blocking a --blocking b"; do
+  eval "run_al $c"
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && [ ! -e "$al/calls" ] && grep -q '^bead-loop: ' "$err"
+  then pass
+  else fail "arm-labels $c: want a usage error with bd never asked, got $rc"; fi
+done
+run_al al-ok
+expect "arm-labels: no blocking label is labels=ok" 0 "labels=ok" ""
+run_al al-none
+expect "arm-labels: a bead with no labels key is labels=ok" 0 "labels=ok" ""
+run_al al-carve
+expect "arm-labels: carve-out is a blocking label" 0 "labels=carve-out" ""
+run_al al-two --blocking frozen
+expect "arm-labels: two found, in the bead's order" 0 "labels=needs-spec,frozen" ""
+run_al al-frozen
+expect "arm-labels: a protocol label without --blocking passes" 0 "labels=ok" ""
+run_al al-frozen --blocking held,frozen
+expect "arm-labels: a protocol label from --blocking is found" 0 "labels=frozen" ""
+run_al al-bad
+if [ "$rc" = 1 ] && [ "$(cat "$out")" = "labels=did not parse" ]; then pass
+else fail "arm-labels: an answer that is not JSON, got $rc: $(cat "$out")"; fi
+run_al al-dup
+if [ "$rc" = 1 ] && [ "$(cat "$out")" = "labels=did not parse" ]; then pass
+else fail "arm-labels: two JSON documents are not one verdict, got $rc: $(cat "$out")"; fi
+rc=0
+PATH="$bd_al:$PATH" AL=$al AL_FAIL=y "$bl" arm-labels al-ok >"$out" 2>"$err" || rc=$?
+expect "arm-labels: bd show failing" 1 "labels=bd show did NOT run for al-ok" "bd: show broke"
+rc=0
+PATH="$bd_al:$PATH" AL=$al AL_FAIL=y AL_ERR="Error: $rawv" "$bl" arm-labels al-ok >"$out" \
+  2>"$err" || rc=$?
+expect "arm-labels: bd show's stderr is cleaned" 1 \
+  "labels=bd show did NOT run for al-ok" "Error: $rawq"
+run_al ''
+expect "arm-labels: an empty ID, bd never asked" 1 "labels=bd show did NOT run for " ""
+if [ ! -e "$al/calls" ]; then pass; else fail "arm-labels: an empty ID still asked bd"; fi
+run_al -x
+expect "arm-labels: an ID starting with -, bd never asked" 1 \
+  "labels=bd show did NOT run for -x: id is not a bead ID's shape" ""
+if [ ! -e "$al/calls" ]; then pass; else fail "arm-labels: an ID starting with - asked bd"; fi
+run_al "$bsv"
+expect "arm-labels: a backslash in a refused id prints as written" 1 \
+  "labels=bd show did NOT run for $bsv: id is not a bead ID's shape" ""
+# On stdout, so a newline in the id would print a line beginning `labels=ok`.
+run_al "$ctlv"
+expect "arm-labels: a control byte in a refused id prints as ?, one line" 1 \
+  "labels=bd show did NOT run for $ctlq: id is not a bead ID's shape" ""
+# A --blocking entry is the one way a label reaches labels=<a,b> as written, so one holding an
+# escape is refused like one holding white space, bd never asked.
+albead al-esc "$(jq -cn --arg l "$(printf 'x\033[2K')" '[$l]')"
+run_al al-esc --blocking "$(printf 'x\033[2K')"
+if [ "$rc" = 2 ] && [ ! -s "$out" ] && [ ! -e "$al/calls" ] &&
+   [ "$(head -1 "$err")" = "bead-loop: arm-labels: --blocking is not comma-separated label names: 'x?[2K'" ]
+then pass
+else fail "arm-labels: an escape in --blocking, want a usage error with bd never asked, got $rc: $(cat "$out" "$err")"; fi
+# A C1 control, U+009B, which a case class under dash let through, in a UTF-8
+# locale and out of one.
+for lcv in C en_US.UTF-8; do
+  rm -f "$al/calls"
+  rc=0
+  PATH="$bd_al:$PATH" AL=$al LC_ALL=$lcv "$bl" arm-labels al-esc --blocking "$(printf 'x\302\233')" \
+    >"$out" 2>"$err" || rc=$?
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && [ ! -e "$al/calls" ] &&
+     [ "$(head -1 "$err")" = "bead-loop: arm-labels: --blocking is not comma-separated label names: 'x??'" ]
+  then pass
+  else fail "arm-labels: a C1 control in --blocking under $lcv, want a usage error, got $rc: $(cat "$out" "$err")"; fi
+done
+
+# arm-mr. The glab shim answers `mr view <iid> -F json` from $AM/<iid>.json, or fails where
+# $AM/<iid>.err exists, and logs each iid it was asked about.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+glab_am=$(shim glab '[ "$#" = 5 ] && [ "$1 $2 $4 $5" = "mr view -F json" ] ||
+  { echo "glab shim: unexpected arguments: $*" >&2; exit 3; }
+printf "%s\n" "$3" >>"$AM/calls"
+if [ -f "$AM/$3.err" ]; then cat "$AM/$3.err" >&2; exit 1; fi
+cat "$AM/$3.json"')
+am=$work/arm-mr
+mkdir "$am"
+run_am() {
+  rm -f "$am/calls"
+  rc=0
+  PATH="$glab_am:$PATH" AM=$am "$bl" arm-mr "$@" >"$out" 2>"$err" || rc=$?
+}
+sha_ok=0123456789abcdef0123456789abcdef01234567
+# ammr <iid> <jq expression applied to an armable MR>. The project IDs are the shape
+# `glab mr view -F json` gave on 2026-10-23 (glab 1.124.0): numbers, equal for a same-project MR.
+ammr() {
+  jq -n --arg sha "$sha_ok" --argjson iid "$1" \
+    "{iid: \$iid, state: \"opened\", draft: false, has_conflicts: false,
+      merge_when_pipeline_succeeds: false, sha: \$sha, target_branch: \"master\",
+      source_branch: \"feat/x\", project_id: 7, source_project_id: 7, target_project_id: 7,
+      web_url: \"https://gitlab.example.invalid/g/p/-/merge_requests/\(\$iid)\"}
+     | $2" >"$am/$1.json"
+}
+ammr 31 '.'
+ammr 32 '.state = "merged"'
+ammr 33 '.draft = true'
+ammr 34 '.has_conflicts = true'
+ammr 35 '.merge_when_pipeline_succeeds = true'
+ammr 36 'del(.sha)'
+ammr 37 '.sha = (.sha | .[0:39])'
+ammr 38 '.target_branch = ""'
+ammr 40 'del(.draft)'
+ammr 42 '.sha = (.sha | ascii_upcase)'
+# A retargeted MR, and a fork's or an unreadable source project.
+ammr 44 '.target_branch = "release"'
+ammr 45 '.source_project_id = 8'
+ammr 46 'del(.source_project_id)'
+ammr 47 '.target_project_id = "7"'
+ammr 48 'del(.target_project_id)'
+ammr 49 '.target_branch = "release" | .source_project_id = 8'
+# GitLab's text in a reason prints through JQ_CLEAN: a line separator and a backslash become `?`.
+ammr 50 '.target_branch = "rel ea\\se"'
+ammr 51 '.state = "clo\u202esed"'
+ammr 52 '.target_branch = 5'
+ammr 53 'del(.target_branch)'
+ammr 54 '.source_project_id = "7" | .target_project_id = "7"'
+# jq's `$` matches before a final newline, so the sha's length is checked too.
+ammr 55 '.sha = (.sha + "\n")'
+printf '%s\n' '<html>not json</html>' >"$am/39.json"
+printf '%s\n' 'glab: 404 Not Found' >"$am/41.err"
+printf '%s %s\n' "$(jq -c . "$am/35.json")" "$(jq -c . "$am/31.json")" >"$am/43.json"
+
+# --target is required, and must read as a branch name, as arm-paths' target must.
+for c in "" "31 32" "31" "31 --target" "31 --target ''" "31 --target -x" \
+         "31 --target a..b" "31 --tgt master" "31 --target master extra" \
+         "--target master 31" "31 --target 'a b'" "31 --target 'ma	ster'" "31 --target 'ma:ster'" \
+         "31 --target 'rel~1'"; do
+  eval "run_am $c"
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && [ ! -e "$am/calls" ] && grep -q '^bead-loop: ' "$err"
+  then pass
+  else fail "arm-mr $c: want a usage error with glab never asked, got $rc"; fi
+done
+for c in "31|0|mr=ok $sha_ok master" "32|0|mr=not opened: merged" "33|0|mr=draft" \
+         "34|0|mr=has conflicts" "35|0|mr=already armed" "36|0|mr=no head sha" \
+         "37|0|mr=no head sha" "38|0|mr=no target branch" "40|0|mr=draft" \
+         "42|0|mr=no head sha" "39|1|mr=did not parse" "43|1|mr=did not parse" \
+         "44|0|mr=target branch is release, not master" "45|0|mr=source is a fork" \
+         "46|0|mr=no source or target project" "47|0|mr=no source or target project" \
+         "48|0|mr=no source or target project" \
+         "49|0|mr=target branch is release, not master" \
+         "50|0|mr=target branch is rel?ea?se, not master" "51|0|mr=not opened: clo?sed" \
+         "52|0|mr=no target branch" "53|0|mr=no target branch" \
+         "54|0|mr=no source or target project" "55|0|mr=no head sha"; do
+  i=${c%%|*}
+  rest=${c#*|}
+  run_am "$i" --target master
+  if [ "$rc" = "${rest%%|*}" ] && [ "$(cat "$out")" = "${rest#*|}" ]; then pass
+  else fail "arm-mr !$i: want ${rest#*|} at exit ${rest%%|*}, got $rc: $(cat "$out")"; fi
+done
+run_am 31 --target main
+expect "arm-mr: an MR on master when the protocol targets main" 0 \
+  "mr=target branch is master, not main" ""
+run_am 44 --target release
+expect "arm-mr: the target is compared, not assumed to be master" 0 \
+  "mr=ok $sha_ok release" ""
+run_am 41 --target master
+# glab's stderr is relayed as relay_err relays the merge read's, prefixed `glab mr view: `, at
+# most three lines, each cleaned, so a CR or an escape in a GitLab error body prints as `?`.
+expect "arm-mr: glab failing" 1 "mr=glab mr view did NOT run for !41" \
+  "glab mr view: glab: 404 Not Found"
+printf '%s\n' "Error: $rawv" l2 l3 l4 >"$am/56.err"
+run_am 56 --target master
+expect "arm-mr: glab's stderr is cleaned and prefixed, three lines" 1 \
+  "mr=glab mr view did NOT run for !56" \
+  "$(lines "glab mr view: Error: $rawq" 'glab mr view: l2' 'glab mr view: l3')"
+for i in 4a '' -1; do
+  run_am "$i" --target master
+  expect "arm-mr: a non-numeric iid '$i', glab never asked" 1 \
+    "mr=glab mr view did NOT run for !" ""
+  if [ ! -e "$am/calls" ]; then pass; else fail "arm-mr: iid '$i' still asked glab"; fi
+done
+
+# arm-paths. A clone with a bare remote; each case is a branch off master, its tip the sha.
+ap=$work/arm-paths-repo
+gx init -q --bare "$work/arm-paths-remote.git"
+gx init -q -b master "$ap"
+printf 'x\n' >"$ap/README.md"
+gx -C "$ap" add README.md
+gx -C "$ap" commit -q -m init
+gx -C "$ap" remote add origin "$work/arm-paths-remote.git"
+gx -C "$ap" push -q origin master
+base=$(gx -C "$ap" rev-parse HEAD)
+# apcase <name> <file>...: a branch off master adding (or changing) each file.
+apcase() {
+  _ac=$1
+  shift
+  gx -C "$ap" checkout -q -b "ap-$_ac" master
+  for _af in "$@"; do
+    case $_af in */*) mkdir -p "$ap/${_af%/*}" ;; esac
+    printf '%s\n' "$_ac" >>"$ap/$_af"
+    gx -C "$ap" add -- "$_af"
+  done
+  gx -C "$ap" commit -q -m "$_ac"
+  gx -C "$ap" checkout -q master
+}
+apcase routine docs/a.md docs/sub/deep/b.md README.md
+apcase carve scripts/arm-auto-merge.sh
+apcase both docs/agent-protocol.md docs/a.md
+apcase outside package.json docs/a.md
+apcase quoted "docs/$(printf '\303\251').md"
+apcase backslash 'docs/a\b.md'
+apcase name src/x/coverage-gate.test.ts
+apcase underscore docs/my_file-1.md
+apcase casevariant docs/Agent-Protocol.md src/x/Coverage-GATE.ts
+routine_g='docs/* README.md src/*'
+carve_g='docs/agent-protocol.md scripts/arm-auto-merge.sh **/*gate*'
+# A fixed upper-case sha with no F. In a UTF-8 locale macOS
+# /bin/sh collates a case range, so [a-f] matched A to E but not F, and a fresh sha upper-cased
+# passed as lowercase hex whenever it held no F. arm-paths, arm and sweep-plan each refuse this
+# one under LC_ALL=en_US.UTF-8, which their runners set; where that locale is missing the
+# script sees the C locale, where the refusal must hold too.
+upper_sha=D8039E661A58259890D4C1D88CBB12A87DDB3DE9
+# run_ap <dir> <sha> <target> [<routine> <carve>]: from <dir>, global and system config cut off.
+run_ap() {
+  rc=0
+  (cd "$1" && LC_ALL=en_US.UTF-8 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+    "$bl" arm-paths "$2" "$3" --routine "${4-$routine_g}" --carve "${5-$carve_g}") \
+    >"$out" 2>"$err" || rc=$?
+}
+aptip() { gx -C "$ap" rev-parse "ap-$1"; }
+
+for c in "" "a" "a b" "a b --routine x" "a b --routine x --carve" "a b --carve x --routine" \
+         "a b --routine x --carve y --bogus z" "a b --routine x --routine y"; do
+  rc=0
+  eval "\"\$bl\" arm-paths $c" >"$out" 2>"$err" || rc=$?
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && grep -q '^bead-loop: ' "$err"; then pass
+  else fail "arm-paths $c: want a usage error, got $rc"; fi
+done
+# A glob holding a backtick, a comma, a quote or a $ cannot be one: it is a code span or a
+# comma list copied whole, and it would match nothing, so the carve-out it was
+# meant to name would read as routine. A usage error, on either list. Each case is the
+# routine tip, whose verdict with a well-formed list is paths=routine.
+# shellcheck disable=SC2016  # the backtick and the $ are the characters under test
+for g in '`docs/agent-protocol.md`' 'docs/agent-protocol.md,' "it's" 'say"' 'docs/$x'; do
+  for side in carve routine; do
+    if [ "$side" = carve ]; then run_ap "$ap" "$(aptip routine)" master "$routine_g" "x $g"
+    else run_ap "$ap" "$(aptip routine)" master "README.md $g" "$carve_g"; fi
+    if [ "$rc" = 2 ] && [ ! -s "$out" ] &&
+       grep -q "^bead-loop: arm-paths: a --$side glob holds" "$err"; then pass
+    else fail "arm-paths: a --$side glob '$g', got $rc: $(cat "$out") $(cat "$err")"; fi
+  done
+done
+# The refusal comes before the fetch: from a clone whose remote is gone, as apgone's below, a
+# malformed glob is still a usage error, never `git fetch failed`.
+apbad=$work/arm-paths-bad
+gx clone -q "$work/arm-paths-remote.git" "$apbad"
+gx -C "$apbad" remote set-url origin "$work/no-such-remote.git"
+# shellcheck disable=SC2016  # as above
+run_ap "$apbad" "$base" master "$routine_g" '`scripts/arm-auto-merge.sh`'
+if [ "$rc" = 2 ] && [ ! -s "$out" ] &&
+   grep -q '^bead-loop: arm-paths: a --carve glob holds' "$err"; then pass
+else fail "arm-paths: a malformed glob is refused before the fetch, got $rc: $(cat "$out")"; fi
+run_ap "$ap" "$(aptip routine)" master
+expect "arm-paths: routine files only, * crossing /" 0 "paths=routine" ""
+# A well-formed glob holding *, /, ., - and _ still matches.
+run_ap "$ap" "$(aptip underscore)" master "$routine_g" 'docs/my_*-1.md'
+expect "arm-paths: a glob holding * / . - and _ matches as before" 0 \
+  "$(lines 'path-carve-out docs/my_file-1.md' 'paths=not routine')" ""
+run_ap "$ap" "$(aptip carve)" master
+expect "arm-paths: a carve-out file only" 0 \
+  "$(lines 'path-carve-out scripts/arm-auto-merge.sh' 'paths=not routine')" ""
+run_ap "$ap" "$(aptip both)" master
+expect "arm-paths: a file on both lists is a carve-out" 0 \
+  "$(lines 'path-carve-out docs/agent-protocol.md' 'paths=not routine')" ""
+run_ap "$ap" "$(aptip outside)" master
+expect "arm-paths: a file outside both lists" 0 \
+  "$(lines 'path-not-routine package.json' 'paths=not routine')" ""
+run_ap "$ap" "$(aptip quoted)" master
+expect "arm-paths: a path git quotes is outside both lists" 0 \
+  "$(lines 'path-not-routine "docs/\303\251.md"' 'paths=not routine')" ""
+# The path is printed as git quoted it: an echo there read
+# git's escapes, `\303` under dash and `\\` under macOS /bin/sh as well.
+run_ap "$ap" "$(aptip backslash)" master
+expect "arm-paths: a quoted path's backslashes are printed as git wrote them" 0 \
+  "$(lines 'path-not-routine "docs/a\\b.md"' 'paths=not routine')" ""
+run_ap "$ap" "$(aptip name)" master
+expect "arm-paths: a name pattern carves a routine file out" 0 \
+  "$(lines 'path-carve-out src/x/coverage-gate.test.ts' 'paths=not routine')" ""
+# A carve match ignores ASCII letter case on both sides: a
+# path that differs from a carved one only in case matches a routine glob and no carve glob as
+# written, so it armed, and a case-insensitive filesystem (macOS) writes it over the carved
+# file. An upper-case letter in a carve glob, as in SKILL.md, matches a lower-case path too.
+# The routine match stays exact, so a case variant there fails closed, as not routine.
+run_ap "$ap" "$(aptip casevariant)" master
+expect "arm-paths: a case variant of a carved path is a carve-out" 0 \
+  "$(lines 'path-carve-out docs/Agent-Protocol.md' 'path-carve-out src/x/Coverage-GATE.ts' \
+     'paths=not routine')" ""
+run_ap "$ap" "$(aptip both)" master "$routine_g" 'docs/AGENT-protocol.MD'
+expect "arm-paths: an upper-case carve glob carves a lower-case path" 0 \
+  "$(lines 'path-carve-out docs/agent-protocol.md' 'paths=not routine')" ""
+run_ap "$ap" "$(aptip routine)" master 'DOCS/* README.md' "$carve_g"
+expect "arm-paths: a routine glob still matches case-sensitively" 0 \
+  "$(lines 'path-not-routine docs/a.md' 'path-not-routine docs/sub/deep/b.md' \
+     'paths=not routine')" ""
+# The folded match only adds carve-outs: a negated class, which folding
+# inverts, still carves what it carved as written. The class is spelled out, not a range: in a
+# UTF-8 locale macOS /bin/sh collates a case range.
+run_ap "$ap" "$(aptip routine)" master "$routine_g" 'docs/[!ABCDS]*'
+expect "arm-paths: a negated class still carves what it matched as written" 0 \
+  "$(lines 'path-carve-out docs/a.md' 'path-carve-out docs/sub/deep/b.md' \
+     'paths=not routine')" ""
+# A glob ending /* carves its directory's own path, folded: a file named as a case variant of
+# a carved directory cannot take the directory's place.
+apcase dirvar docs/SUB
+run_ap "$ap" "$(aptip dirvar)" master "$routine_g" 'docs/sub/*'
+expect "arm-paths: a file named as a carved directory's case variant is a carve-out" 0 \
+  "$(lines 'path-carve-out docs/SUB' 'paths=not routine')" ""
+# The directory part is a pattern too: a glob with a wildcard before its /* still carves it.
+run_ap "$ap" "$(aptip dirvar)" master "$routine_g" '*/sub/*'
+expect "arm-paths: a patterned directory glob carves its directory's case variant" 0 \
+  "$(lines 'path-carve-out docs/SUB' 'paths=not routine')" ""
+# An ancestor directory of a file a carve glob matches in either tree is carved under its
+# case variants too, though no glob ends in that directory: `docs/sub/deep/b.md` is carved
+# exactly, so a file `docs/SUB` or `docs/Sub/DEEP` would sit where that directory is on a
+# case-insensitive checkout. `docs/sub/deep` itself is not a file there.
+apcase ancvar docs/Sub/DEEP docs/other.md
+run_ap "$ap" "$(aptip ancvar)" master "$routine_g" 'README.md'
+expect "arm-paths: no carved file under docs, so the ancestor variants stay routine" 0 \
+  "paths=routine" ""
+gx -C "$ap" checkout -q -b ap-ancbase master
+mkdir -p "$ap/docs/sub/deep"
+printf 'x\n' >"$ap/docs/sub/deep/b.md"
+gx -C "$ap" add docs/sub/deep/b.md
+gx -C "$ap" commit -q -m ancbase
+gx -C "$ap" push -q origin ap-ancbase
+gx -C "$ap" checkout -q master
+gx -C "$ap" checkout -q -b ap-ancvar2 master
+mkdir -p "$ap/docs/Sub"
+printf 'x\n' >"$ap/docs/SUB2"
+printf 'x\n' >"$ap/docs/Sub/DEEP"
+printf 'x\n' >"$ap/docs/other.md"
+gx -C "$ap" add docs/SUB2 docs/Sub/DEEP docs/other.md
+gx -C "$ap" commit -q -m ancvar2
+gx -C "$ap" checkout -q master
+run_ap "$ap" "$(aptip ancvar2)" ap-ancbase "$routine_g" 'docs/sub/deep/b.md'
+expect "arm-paths: a case variant of a carved file's ancestor, in the target tree, is a carve-out" 0 \
+  "$(lines 'path-carve-out docs/Sub/DEEP' 'paths=not routine')" ""
+# The reverse: a directory named as a case variant of a carved file, `docs/sub/deep/B.MD/x`
+# where the target holds `docs/sub/deep/b.md`, would put a directory where that file is.
+apcase dirfile docs/sub/deep/B.MD/x docs/sub/deep/other.md
+run_ap "$ap" "$(aptip dirfile)" ap-ancbase "$routine_g" 'docs/sub/deep/b.md'
+expect "arm-paths: a directory named as a carved file's case variant is a carve-out" 0 \
+  "$(lines 'path-carve-out docs/sub/deep/B.MD/x' 'paths=not routine')" ""
+# A case variant of a carved file is carved through the tree's `f` line, whatever its glob's
+# shape: `docs/[!ABCDS]*` carves `docs/sub/deep/b.md` as written, and neither that glob nor its
+# fold matches `docs/SUB/deep/b.md`.
+apcase ancneg docs/SUB/deep/b.md
+run_ap "$ap" "$(aptip ancneg)" ap-ancbase "$routine_g" 'docs/[!ABCDS]*'
+expect "arm-paths: a case variant of a carved file under a negated-class glob is a carve-out" 0 \
+  "$(lines 'path-carve-out docs/SUB/deep/b.md' 'paths=not routine')" ""
+# The same from a subdirectory: carve_dirs reads the whole tree whatever the working
+# directory, since paths_diff's names are always from the top.
+mkdir -p "$ap/docs"
+run_ap "$ap/docs" "$(aptip ancvar2)" ap-ancbase "$routine_g" 'docs/sub/deep/b.md'
+expect "arm-paths: from a subdirectory, an ancestor's case variant is still a carve-out" 0 \
+  "$(lines 'path-carve-out docs/Sub/DEEP' 'paths=not routine')" ""
+# The MR's own tree counts too: a carved file the MR adds carves its ancestors' variants.
+# Built in the index, not the working tree: a file docs/SUB beside a directory docs/sub cannot
+# both exist on a case-insensitive checkout, which macOS's is.
+gx -C "$ap" checkout -q -b ap-ancself master
+ancblob=$(printf 'x\n' | gx -C "$ap" hash-object -w --stdin)
+gx -C "$ap" update-index --add --cacheinfo "100644,$ancblob,docs/sub/deep/b.md"
+gx -C "$ap" update-index --add --cacheinfo "100644,$ancblob,docs/SUB"
+gx -C "$ap" commit -q -m ancself
+gx -C "$ap" checkout -q -f master
+run_ap "$ap" "$(aptip ancself)" master "$routine_g" 'docs/sub/deep/b.md'
+expect "arm-paths: a case variant of an ancestor of a carved file the MR adds is a carve-out" 0 \
+  "$(lines 'path-carve-out docs/SUB' 'path-carve-out docs/sub/deep/b.md' 'paths=not routine')" ""
+# A fold that fails reads as a carve-out, so a broken tr refuses rather than arms.
+mkdir -p "$work/trfail"
+printf '#!/bin/sh\nexit 1\n' >"$work/trfail/tr"
+chmod +x "$work/trfail/tr"
+rc=0
+(cd "$ap" && PATH="$work/trfail:$PATH" LC_ALL=en_US.UTF-8 GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_CONFIG_SYSTEM=/dev/null "$bl" arm-paths "$(aptip routine)" master \
+  --routine "$routine_g" --carve 'nothing/*') >"$out" 2>"$err" || rc=$?
+expect "arm-paths: a tr that fails stops the check at carve_dirs' fold" 1 \
+  "paths=not checked: the directory fold failed" ""
+# A tr that works for carve_dirs' six calls (the globs, the four tree paths, the directory
+# fold), then fails on each diff path: the path's own fold fails closed too.
+# A count off by one either way fails this case rather than passing it.
+mkdir -p "$work/trlate"
+trreal=$(command -v tr)
+# shellcheck disable=SC2016  # the stub's text is written as is; its own shell expands it
+printf '#!/bin/sh\nc=$(cat "%s" 2>/dev/null || echo 0)\necho $((c + 1)) >"%s"\n[ "$c" -lt 6 ] && exec "%s" "$@"\nexit 1\n' \
+  "$work/trlate/n" "$work/trlate/n" "$trreal" >"$work/trlate/tr"
+chmod +x "$work/trlate/tr"
+rm -f "$work/trlate/n"
+rc=0
+(cd "$ap" && PATH="$work/trlate:$PATH" LC_ALL=en_US.UTF-8 GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_CONFIG_SYSTEM=/dev/null "$bl" arm-paths "$(aptip routine)" master \
+  --routine "$routine_g" --carve 'nothing/*') >"$out" 2>"$err" || rc=$?
+expect "arm-paths: a tr that fails on the path's fold reads it as a carve-out" 0 \
+  "$(lines 'path-carve-out README.md' 'path-carve-out docs/a.md' \
+     'path-carve-out docs/sub/deep/b.md' 'paths=not routine')" ""
+if [ "$(cat "$work/trlate/n")" -ge 7 ]; then pass
+else fail "arm-paths: the late-failing tr was not reached on a path, count $(cat "$work/trlate/n")"; fi
+# A grep that errors only on the `f` checks: the path's own `f` check and its ancestors' fail
+# closed too, past a `d` check that answers cleanly.
+mkdir -p "$work/grepffail"
+printf '#!/bin/sh\ncase "$*" in *"-qxF -- f "*) exit 2 ;; esac\nexec "%s" "$@"\n' \
+  "$(command -v grep)" >"$work/grepffail/grep"
+chmod +x "$work/grepffail/grep"
+rc=0
+(cd "$ap" && PATH="$work/grepffail:$PATH" LC_ALL=en_US.UTF-8 GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_CONFIG_SYSTEM=/dev/null "$bl" arm-paths "$(aptip routine)" master \
+  --routine "$routine_g" --carve 'nothing/*') >"$out" 2>"$err" || rc=$?
+expect "arm-paths: a grep that errors on the carved-file checks reads as a carve-out" 0 \
+  "$(lines 'path-carve-out README.md' 'path-carve-out docs/a.md' \
+     'path-carve-out docs/sub/deep/b.md' 'paths=not routine')" ""
+# A tr that folds every path but prints nothing for carve_dirs' list, whose lines start `f `
+# or `d `: an empty fold of a list that held lines stops the check.
+mkdir -p "$work/trlistempty"
+# shellcheck disable=SC2016  # the stub's text is written as is; its own shell expands it
+printf '#!/bin/sh\nt=$(mktemp) || exit 1\ncat >"$t"\ncase $(head -c 2 "$t") in "f "|"d ") rm -f "$t"; exit 0 ;; esac\n"%s" "$@" <"$t"\nr=$?\nrm -f "$t"\nexit "$r"\n' \
+  "$(command -v tr)" >"$work/trlistempty/tr"
+chmod +x "$work/trlistempty/tr"
+rc=0
+(cd "$ap" && PATH="$work/trlistempty:$PATH" LC_ALL=en_US.UTF-8 GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_CONFIG_SYSTEM=/dev/null "$bl" arm-paths "$(aptip ancvar2)" ap-ancbase \
+  --routine "$routine_g" --carve 'docs/sub/deep/b.md') >"$out" 2>"$err" || rc=$?
+expect "arm-paths: an empty fold of the carved-file list stops the check" 1 \
+  "paths=not checked: the directory fold failed" ""
+# A tr that exits 0 and prints nothing is a failed fold too: every tree file reads as carved,
+# so the list holds lines, and its empty fold stops the check.
+mkdir -p "$work/trempty"
+printf '#!/bin/sh\ncat >/dev/null\nexit 0\n' >"$work/trempty/tr"
+chmod +x "$work/trempty/tr"
+rc=0
+(cd "$ap" && PATH="$work/trempty:$PATH" LC_ALL=en_US.UTF-8 GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_CONFIG_SYSTEM=/dev/null "$bl" arm-paths "$(aptip routine)" master \
+  --routine "$routine_g" --carve 'nothing/*') >"$out" 2>"$err" || rc=$?
+expect "arm-paths: a tr that prints nothing stops the check at carve_dirs' fold" 1 \
+  "paths=not checked: the directory fold failed" ""
+# A git ls-tree that fails stops the check, with its reason.
+mkdir -p "$work/lsfail"
+printf '#!/bin/sh\ncase " $* " in *" ls-tree "*) exit 1 ;; esac\nexec "%s" "$@"\n' \
+  "$(command -v git)" >"$work/lsfail/git"
+chmod +x "$work/lsfail/git"
+rc=0
+(cd "$ap" && PATH="$work/lsfail:$PATH" LC_ALL=en_US.UTF-8 GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_CONFIG_SYSTEM=/dev/null "$bl" arm-paths "$(aptip routine)" master \
+  --routine "$routine_g" --carve 'nothing/*') >"$out" 2>"$err" || rc=$?
+expect "arm-paths: a failing git ls-tree stops the check at carve_dirs" 1 \
+  "paths=not checked: git ls-tree failed" ""
+# A grep that errors on the carved-directory list reads as a carve-out, never as routine.
+mkdir -p "$work/grepfail"
+printf '#!/bin/sh\ncase "$*" in *-qxF*) exit 2 ;; esac\nexec "%s" "$@"\n' "$(command -v grep)" \
+  >"$work/grepfail/grep"
+chmod +x "$work/grepfail/grep"
+rc=0
+(cd "$ap" && PATH="$work/grepfail:$PATH" LC_ALL=en_US.UTF-8 GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_CONFIG_SYSTEM=/dev/null "$bl" arm-paths "$(aptip routine)" master \
+  --routine "$routine_g" --carve 'nothing/*') >"$out" 2>"$err" || rc=$?
+expect "arm-paths: a grep that errors on the carved-directory list reads as a carve-out" 0 \
+  "$(lines 'path-carve-out README.md' 'path-carve-out docs/a.md' \
+     'path-carve-out docs/sub/deep/b.md' 'paths=not routine')" ""
+# Folding is ASCII only, so a path holding any byte outside printable ASCII must stay outside
+# both lists: a long s or a Kelvin sign in place of a carved name's s or k would match docs/*
+# and no carve glob, and macOS's APFS resolves such a name to the carved file (measured
+# 2026-12-03). paths_diff pins core.quotePath, so with it false in the
+# checkout git still quotes the name, and it reads as a quoted path.
+apcase fold "docs/$(printf '\305\277')kill.md"
+gx -C "$ap" config core.quotePath false
+run_ap "$ap" "$(aptip fold)" master "$routine_g" 'docs/skill.md'
+gx -C "$ap" config --unset core.quotePath
+expect "arm-paths: a non-ASCII path is quoted and outside both lists" 0 \
+  "$(lines 'path-not-routine "docs/\305\277kill.md"' 'paths=not routine')" ""
+run_ap "$ap" "$base" master
+expect "arm-paths: an empty diff is not checked" 1 \
+  "paths=not checked: the diff lists no files" ""
+run_ap "$ap" 89abcdef0123456789abcdef0123456789abcdef master
+if [ "$rc" = 1 ] && [ "$(cat "$out")" = "paths=not checked: git diff failed" ]; then pass
+else fail "arm-paths: a sha the clone lacks, got $rc: $(cat "$out")"; fi
+for c in "|master" "$base|" ; do
+  run_ap "$ap" "${c%|*}" "${c#*|}"
+  expect "arm-paths: an empty sha or target '$c'" 1 \
+    "paths=not checked: sha, target, routine or carve is empty" ""
+done
+run_ap "$ap" "$base" master '' "$carve_g"
+expect "arm-paths: empty routine globs" 1 \
+  "paths=not checked: sha, target, routine or carve is empty" ""
+for s in HEAD "$(printf '%s' "$base" | cut -c1-39)" "$(printf '%s' "$base" | tr a-f A-F)" \
+         "$upper_sha"; do
+  run_ap "$ap" "$s" master
+  expect "arm-paths: a sha that is not 40 lowercase hex: $s" 1 \
+    "paths=not checked: sha is not 40 lowercase hex characters" ""
+done
+for t in -x 'master..ap-carve'; do
+  run_ap "$ap" "$base" "$t"
+  expect "arm-paths: a target that is not a branch name: $t" 1 \
+    "paths=not checked: target is not a branch name" ""
+done
+# A local branch named origin/master, as an agent's worktree could make: a bare origin/master
+# would resolve to it, and the diff would list only what came after it. Two commits, the
+# carve-out first; the planted ref sits on the first.
+gx -C "$ap" checkout -q -b ap-planted master
+mkdir -p "$ap/scripts" "$ap/docs"
+printf 'p\n' >"$ap/scripts/arm-auto-merge.sh"
+gx -C "$ap" add scripts/arm-auto-merge.sh
+gx -C "$ap" commit -q -m planted-1
+gx -C "$ap" branch origin/master
+printf 'p\n' >"$ap/docs/p.md"
+gx -C "$ap" add docs/p.md
+gx -C "$ap" commit -q -m planted-2
+gx -C "$ap" checkout -q master
+run_ap "$ap" "$(aptip planted)" master
+expect "arm-paths: a planted local origin/master does not move the base" 0 \
+  "$(lines 'path-carve-out scripts/arm-auto-merge.sh' 'paths=not routine')" ""
+gx -C "$ap" branch -q -D origin/master
+# A clone whose remote is gone: the fetch fails, and the diff is never read.
+apgone=$work/arm-paths-gone
+gx clone -q "$work/arm-paths-remote.git" "$apgone"
+gx -C "$apgone" remote set-url origin "$work/no-such-remote.git"
+run_ap "$apgone" "$base" master
+if [ "$rc" = 1 ] && [ "$(cat "$out")" = "paths=not checked: git fetch failed" ]; then pass
+else fail "arm-paths: fetch failing, got $rc: $(cat "$out")"; fi
+# The globs are not expanded against the current directory: from the clone, whose README.md
+# and docs/ would otherwise turn `docs/*` and `README.md` into file names, the same verdict.
+mkdir -p "$ap/docs"
+: >"$ap/docs/zz"
+run_ap "$ap" "$(aptip routine)" master 'docs/* README.md'
+expect "arm-paths: globs are not expanded against the working tree" 0 "paths=routine" ""
+rm -rf "$ap/docs"
+
+# arm. A stand-in for another repo's scripts/arm-auto-merge.sh, run from a directory of its
+# own, logs each argument in <> and exits $AR_RC after writing $AR_ERR to stderr.
+ar=$work/arm-dir
+mkdir -p "$ar/scripts"
+# shellcheck disable=SC2016  # the stand-in's body is a script of its own, expanded when it runs
+printf '%s\n' '#!/bin/sh' 'printf "<%s>" "$@" >"$AR_LOG"; printf "\n" >>"$AR_LOG"' \
+  '[ -z "${AR_OUT:-}" ] || printf "%s\n" "$AR_OUT"' \
+  '[ -z "${AR_ERR:-}" ] || printf "%s\n" "$AR_ERR" >&2' 'exit "${AR_RC:-0}"' \
+  >"$ar/scripts/arm-auto-merge.sh"
+chmod +x "$ar/scripts/arm-auto-merge.sh"
+# Another repo's arm command, verbatim from its docs/agent-protocol.md's Loop auto-merge
+# line (read 2026-10-16), split into words as SKILL.md passes them.
+other_arm='scripts/arm-auto-merge.sh <n> <head-sha>'
+run_ar() {
+  rm -f "$ar/log"
+  rc=0
+  (cd "$ar" && LC_ALL=en_US.UTF-8 AR_LOG=$ar/log "$bl" arm "$@") >"$out" 2>"$err" || rc=$?
+}
+ar_log() { cat "$ar/log" 2>/dev/null || true; }
+
+for c in "" "42" "42 $sha_ok" "42 $sha_ok scripts/arm-auto-merge.sh"; do
+  # shellcheck disable=SC2086  # the case's words are split on purpose
+  run_ar $c
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && [ ! -e "$ar/log" ] && grep -q '^bead-loop: ' "$err"
+  then pass
+  else fail "arm $c: want a usage error with nothing run, got $rc"; fi
+done
+# shellcheck disable=SC2086  # the protocol's command is split into words on purpose
+run_ar 42 "$sha_ok" -- $other_arm
+expect "arm: another repo's arm command, verbatim" 0 "arm=0" ""
+if [ "$(ar_log)" = "<42><$sha_ok>" ]; then pass
+else fail "arm: want <n> and <head-sha> replaced, got $(ar_log)"; fi
+rm -f "$ar/log"
+rc=0
+# shellcheck disable=SC2086  # as above
+(cd "$ar" && AR_LOG=$ar/log AR_RC=1 AR_OUT='arming !42' \
+  AR_ERR="$(lines 'glab: 422 cannot set auto-merge' 'a second line')" \
+  "$bl" arm 42 "$sha_ok" -- $other_arm) >"$out" 2>"$err" || rc=$?
+# The command's own stdout goes to stderr, so it cannot print a line that passes for arm=.
+expect "arm: the command exiting 1 with stderr" 0 \
+  "$(lines 'arm=1' 'glab: 422 cannot set auto-merge')" 'arming !42'
+rm -f "$ar/log"
+rc=0
+# shellcheck disable=SC2086  # as above
+(cd "$ar" && AR_LOG=$ar/log AR_OUT='arm=0' "$bl" arm 42 "$sha_ok" -- $other_arm) \
+  >"$out" 2>"$err" || rc=$?
+expect "arm: a command printing arm=0 cannot forge the verdict" 0 "arm=0" "arm=0"
+# That stdout is the command's text, a remote's error body inside it, so it reaches stderr through
+# prefix_clean: a CR or an escape in it prints as `?`, every line is kept, and each keeps its
+# first 500 bytes, as the stderr line's cut.
+rm -f "$ar/log"
+rc=0
+# shellcheck disable=SC2086  # as above
+(cd "$ar" && AR_LOG=$ar/log \
+  AR_OUT="$(lines o-1 o-2 o-3 "$(printf 'x\rarm=0\033[2K a\\b')" "$(printf 'o-%0600d' 0)")" \
+  "$bl" arm 42 "$sha_ok" -- $other_arm) >"$out" 2>"$err" || rc=$?
+expect "arm: the command's stdout on stderr, every line kept, cleaned and cut" 0 "arm=0" \
+  "$(lines o-1 o-2 o-3 'x?arm=0?[2K a?b' "$(printf 'o-%0498d [cut at 500 bytes]' 0)")"
+# A cleaning step that fails does not copy the stdout raw: a line says it did not print. The tr
+# shim fails prefix_clean's `tr -c` and runs the real tr for anything else.
+real_tr=$(command -v tr)
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+tr_cfail=$(shim tr 'if [ "$1" = -c ]; then echo "tr: broke" >&2; exit 1; fi
+exec "$REAL_TR" "$@"')
+rm -f "$ar/log"
+rc=0
+# shellcheck disable=SC2086  # as above
+(cd "$ar" && PATH="$tr_cfail:$PATH" REAL_TR=$real_tr AR_LOG=$ar/log \
+  AR_OUT="$(printf 'x\rarm=0')" "$bl" arm 42 "$sha_ok" -- $other_arm) >"$out" 2>"$err" || rc=$?
+expect "arm: a cleaning step that fails, the stdout not copied raw" 0 "arm=0" \
+  "$(lines 'tr: broke' "the arm command's output did not print in full: it could not be cleaned" \
+     'tr: broke')"
+# Each placeholder exactly once, so the arm names the head arm-paths vetted.
+for c in "scripts/arm-auto-merge.sh <n>|1|0" "scripts/arm-auto-merge.sh <head-sha>|0|1" \
+         "scripts/arm-auto-merge.sh <n> <n> <head-sha>|2|1"; do
+  words=${c%%|*}
+  counts=${c#*|}
+  # shellcheck disable=SC2086  # the case's words are split on purpose
+  run_ar 42 "$sha_ok" -- $words
+  expect "arm: placeholders not once each: $words" 1 \
+    "arm did NOT run: the words hold <n> ${counts%|*} times and <head-sha> ${counts#*|} times, not once each" ""
+  if [ ! -e "$ar/log" ]; then pass; else fail "arm: $words still ran the command"; fi
+done
+# The first word is a program: not a NAME=value prefix, and not one of the shell's builtins.
+run_ar 42 "$sha_ok" -- X=1 scripts/arm-auto-merge.sh '<n>' '<head-sha>'
+expect "arm: a NAME=value first word" 1 \
+  "arm did NOT run: the first word is not a program: X=1" ""
+# The protocol's words print as written, backslashes included.
+run_ar 42 "$sha_ok" -- "X=$bsv" scripts/arm-auto-merge.sh '<n>' '<head-sha>'
+expect "arm: a backslash in a refused first word prints as written" 1 \
+  "arm did NOT run: the first word is not a program: X=$bsv" ""
+run_ar 42 "$sha_ok" -- scripts/arm-auto-merge.sh "$bsv;" '<n>' '<head-sha>'
+expect "arm: a backslash in a refused command word prints as written" 1 \
+  "arm did NOT run: a command word holds a quote or shell metacharacter: $bsv;" ""
+# A newline, CR or escape in a refused word prints as `?`, so no stdout line reads `arm=0`.
+run_ar 42 "$sha_ok" -- "X=$ctlv" scripts/arm-auto-merge.sh '<n>' '<head-sha>'
+expect "arm: a control byte in a refused first word prints as ?, one line" 1 \
+  "arm did NOT run: the first word is not a program: X=$ctlq" ""
+run_ar 42 "$sha_ok" -- scripts/arm-auto-merge.sh "$ctlv;" '<n>' '<head-sha>'
+expect "arm: a control byte in a refused command word prints as ?, one line" 1 \
+  "arm did NOT run: a command word holds a quote or shell metacharacter: $ctlq;" ""
+# A newline or a CR alone is refused, so neither reaches env -- inside one word.
+for c in "a${nl}b|a?b" "a$(printf '\r')b|a?b"; do
+  run_ar 42 "$sha_ok" -- scripts/arm-auto-merge.sh "${c%|*}" '<n>' '<head-sha>'
+  expect "arm: a word holding a newline or CR: ${c#*|}" 1 \
+    "arm did NOT run: a command word holds a quote or shell metacharacter: ${c#*|}" ""
+  if [ ! -e "$ar/log" ]; then pass; else fail "arm: a word holding ${c#*|} still ran"; fi
+done
+# The command's first stderr line is copied to stdout, so its CR and escape print as `?`.
+rc=0
+# shellcheck disable=SC2086  # as above
+(cd "$ar" && AR_LOG=$ar/log AR_RC=1 AR_ERR="$(printf 'x\rarm=0\033[2K')" \
+  "$bl" arm 42 "$sha_ok" -- $other_arm) >"$out" 2>"$err" || rc=$?
+expect "arm: a CR or escape in the command's stderr line prints as ?" 0 \
+  "$(lines 'arm=1' 'x?arm=0?[2K')" ""
+# The copied line keeps its first 500 bytes, as relay_err's do, so a one-line HTML error body
+# is not copied to stdout whole.
+rc=0
+# shellcheck disable=SC2086  # as above
+(cd "$ar" && AR_LOG=$ar/log AR_RC=1 AR_ERR="$(printf 'glab: %0600d' 0)" \
+  "$bl" arm 42 "$sha_ok" -- $other_arm) >"$out" 2>"$err" || rc=$?
+expect "arm: the command's stderr line is cut at 500 bytes" 0 \
+  "$(lines 'arm=1' "$(printf 'glab: %0494d [cut at 500 bytes]' 0)")" ""
+run_ar 42 "$sha_ok" -- eval scripts/arm-auto-merge.sh '<n>' '<head-sha>'
+if [ "$rc" = 0 ] && [ "$(head -1 "$out")" = "arm=127" ] && [ ! -e "$ar/log" ]; then pass
+else fail "arm: eval as the first word must not reach the shell's eval, got $rc: $(cat "$out")"; fi
+# No shell reads the words: a glob, a variable and a space reach the command as written.
+# shellcheck disable=SC2016  # the $HOME is meant literally
+run_ar 42 "$sha_ok" -- scripts/arm-auto-merge.sh '<n>' '*' '$HOME' 'a b' '<head-sha>' 'x<n>'
+if [ "$rc" = 1 ] && [ ! -e "$ar/log" ]; then pass
+else fail "arm: a word holding < that is not a placeholder still ran, got $rc: $(ar_log)"; fi
+# shellcheck disable=SC2016  # as above
+run_ar 42 "$sha_ok" -- scripts/arm-auto-merge.sh '<n>' '*' '$HOME' 'a b' '<head-sha>'
+expect "arm: words are an argument list, never read by a shell" 0 "arm=0" ""
+# shellcheck disable=SC2016  # as above
+if [ "$(ar_log)" = "<42><*><\$HOME><a b><$sha_ok>" ]; then pass
+else fail "arm: want each word as written, got $(ar_log)"; fi
+# shellcheck disable=SC2016  # the backtick and $( are the words refused, meant literally
+for w in 'scripts/arm-auto-merge.sh;' "'<n>'" '"<n>"' 'a|b' 'a&b' 'a>b' 'a<b' '`id`' '$(id)'; do
+  run_ar 42 "$sha_ok" -- scripts/arm-auto-merge.sh "$w" '<head-sha>'
+  expect "arm: a word holding a quote or shell metacharacter: $w" 1 \
+    "arm did NOT run: a command word holds a quote or shell metacharacter: $w" ""
+  if [ ! -e "$ar/log" ]; then pass; else fail "arm: the word $w still ran the command"; fi
+done
+# shellcheck disable=SC2086  # as above
+for c in "4a|$sha_ok" "|$sha_ok" "42|$(printf '%s' "$sha_ok" | cut -c1-39)" \
+         "42|$(printf '%s' "$sha_ok" | tr a-f A-F)" "42|$upper_sha" "42|"; do
+  run_ar "${c%%|*}" "${c#*|}" -- $other_arm
+  expect "arm: iid or sha malformed: $c" 1 "arm did NOT run: iid or sha is malformed" ""
+  if [ ! -e "$ar/log" ]; then pass; else fail "arm: a malformed iid or sha still ran: $c"; fi
+done
+run_ar 42 "$sha_ok" --
+expect "arm: no command words" 1 "arm did NOT run: no arm command" ""
+if sed -n '/^cmd_arm()/,/^}/p' "$bl" | grep -q -e 'eval' -e 'sh -c'; then
+  fail "arm: cmd_arm holds eval or sh -c"
+else pass; fi
+
+# The arming section calls the four, carries none of their blocks, keeps its order and
+# never-retry rule, and names both reference files in step 6's always-carve set.
+arming=$work/arming-section
+sed -n '/^### Arming auto-merge/,/^## /p' "$skill" >"$arming"
+for s in arm-labels arm-mr arm-paths arm; do
+  if grep -q "bin/bead-loop' $s '" "$arming"; then pass
+  else fail "SKILL.md's arming section does not call bead-loop $s"; fi
+done
+if grep -q -F "bin/bead-loop' arm-mr '<iid>' --target '<target>'" "$arming"; then pass
+else fail "SKILL.md's arming section does not pass arm-mr the protocol's target"; fi
+if grep -q -F -e 'armlabels.XXXXXX' -e 'armmr.XXXXXX' -e 'armpaths.XXXXXX' -e 'arm.XXXXXX' \
+     -e "<the protocol's arm command> 2>" "$skill"; then
+  fail "SKILL.md still carries an arming inline block"
+else pass; fi
+if grep -q 'checked in order, stopping at the first' "$arming" &&
+   grep -q 'Never retry an arm' "$arming"
+then pass
+else fail "SKILL.md's arming section lost its order or its never-retry rule"; fi
+# Step 6 adds both reference files to --carve itself, whatever the protocol's Carve-out paths
+# line holds, so one dropped line in it cannot let a routine MR rewrite the rules that arm the
+# next one. The suite is the only check that reads this prose,
+# so each path is pinned inside the always-carve sentence, between its `Add to --carve, always,`
+# and the `One call on its own` that closes it. The bare path would pass from any sentence, so a
+# reflow that moved it into one that does not reach --carve would drop the guard with the suite
+# still green. The section is folded to one line first, because that sentence wraps.
+armfold=$work/arming-section-folded
+tr '\n' ' ' <"$arming" >"$armfold"
+for refp in docs/reference-agent-dispatch.md \
+            docs/reference-protocol-file.md; do
+  if grep -q -E "Add to .--carve., always,.*$refp.*One call on its own" "$armfold"; then pass
+  else fail "SKILL.md's arming section does not always carve $refp"; fi
+done
+# The arming code is in the always-carve set too: the skill's own SKILL.md and bin/, and the arm
+# script's suite, through the script path cut at its extension with `*` after it. A protocol may
+# carve them itself, but the set is what still holds where a routine MR has dropped them from
+# its Carve-out paths line.
+for refp in 'skills/bead-loop/SKILL[.]md' 'skills/bead-loop/bin/[*]' \
+            'with .[*]. after it, +which +takes +in +its +suite'; do
+  if grep -q -E "Add to .--carve., always,.*$refp.*One call on its own" "$armfold"; then pass
+  else fail "SKILL.md's arming section does not always carve $refp"; fi
+done
+
+# SKILL.md reads two reference files: the shared reference, and reference-protocol-file.md
+# with the protocol-file format and the default protocol.
+# Three rules route that read, and only this suite reads their prose: the opening names both
+# files and the default protocol's home, step 0 reads both under the skill's own repo and
+# stops on either one missing, and the dispatch prompt's <protocol reference path> is
+# defined as the second file's path. Dropped or misrouted, step 0 would look for the
+# default protocol in reference-agent-dispatch.md, which no longer holds it. Each pin reads
+# its own section, folded to one line with every run of spaces squeezed to one, because the
+# prose wraps and the wrapped lines are indented.
+# refpin <file> <start ERE> <end ERE> <phrase>...: the lines of <file> from the first <start>
+# line up to the next <end> line, folded, hold every phrase as fixed text. Both markers must
+# match: a renamed end heading fails the pin rather than widening it to the end of the file.
+# awk reads each ERE through -v, which expands backslash escapes, so write a literal dot as
+# [.], not with a backslash.
+refpin() {
+  rp_file=$1 rp_from=$2 rp_to=$3
+  shift 3
+  awk -v f="$rp_from" -v t="$rp_to" '
+    !on && $0 ~ f { on = 1; print; next }
+    on && $0 ~ t { e = 1; exit }
+    on { print }
+    END { exit !e }' "$rp_file" >"$work/refpin-section" 2>/dev/null || return 1
+  tr '\n' ' ' <"$work/refpin-section" | tr -s ' ' >"$work/refpin-fold"
+  for rp_phrase in "$@"; do
+    grep -q -F -e "$rp_phrase" "$work/refpin-fold" || return 1
+  done
+}
+refpin_open() {
+  refpin "$1" '^# Run the bead loop' '^## Arguments' \
+    "the reference is \`<repo>/docs/reference-agent-dispatch.md\`" \
+    "the default protocol in \`<repo>/docs/reference-protocol-file.md\` beside it" \
+    "a repo with none runs on \`reference-protocol-file.md\`'s \"The default protocol, for a repo with none\""
+}
+refpin_step0() {
+  refpin "$1" '^## 0[.] Preconditions' '^## 1[.] ' \
+    "both reference files the opening of this file names, under the skill's own \`<repo>\` (\`<skill dir>/../../docs/\`, never the current repo's); either one missing: stop." \
+    "the **default protocol**, the block in \`reference-protocol-file.md\` read as the file"
+}
+refpin_prompt() {
+  refpin "$1" '^## 4[.] Dispatch' '^## 5[.] ' \
+    "\`<protocol reference path>\`: the path of \`reference-protocol-file.md\` beside it."
+}
+for rp in open step0 prompt; do
+  if "refpin_$rp" "$skill"; then pass
+  else fail "SKILL.md lost its reference-protocol-file.md rule: refpin_$rp"; fi
+done
+# Each pin fails on a copy of SKILL.md with its rule deleted or pointed at the other file, with
+# its end heading renamed, and on a missing file. A mutation counts only when sed exits 0 and
+# the copy differs from SKILL.md, so a sed that errors or has gone stale fails its case instead
+# of passing on an empty or unchanged copy.
+rp_copy=$work/refpin-SKILL.md
+for c in 'open|s/^\(.<repo>\/docs\/\)reference-agent-dispatch\.md/\1reference-protocol-file.md/' \
+         'open|/its template and the default protocol in/d' \
+         'open|s/\(runs on .\)reference-protocol-file\.md/\1reference-agent-dispatch.md/' \
+         'open|s/^## Arguments/## Options/' \
+         'step0|/never the current repo.s); either one missing:/d' \
+         'step0|s/\(the block in .\)reference-protocol-file\.md/\1reference-agent-dispatch.md/' \
+         'step0|s/^## 1\. Budget check/## One. Budget check/' \
+         'prompt|/path of .reference-protocol-file\.md. beside it/d' \
+         'prompt|s/\(path of .\)reference-protocol-file\.md/\1reference-agent-dispatch.md/' \
+         'prompt|s/^## 5\. Refill/## Five. Refill/'; do
+  if ! sed -e "${c#*|}" "$skill" >"$rp_copy"; then
+    fail "refpin mutation did not run: ${c#*|}"
+  elif cmp -s "$skill" "$rp_copy"; then
+    fail "refpin mutation changed nothing: ${c#*|}"
+  elif "refpin_${c%%|*}" "$rp_copy"; then
+    fail "refpin_${c%%|*} passed on a mutated copy: ${c#*|}"
+  else pass; fi
+done
+for rp in open step0 prompt; do
+  if "refpin_$rp" "$work/no-such-SKILL.md"; then fail "refpin_$rp passed on a missing file"
+  else pass; fi
+done
+# A path line is read from its label's own line only, and one that wraps turns loop auto-merge
+# off, so a dropped carve-out continuation cannot fail open.
+if refpin "$skill" '^## 0[.] Preconditions' '^## 1[.] ' \
+     "A path line is its label's own line only" \
+     "print \`loop auto-merge: off\` and say which path line wraps"; then pass
+else fail "SKILL.md's step 0 does not say how a wrapped path line is read"; fi
+if refpin "$skill" '^### Arming auto-merge' '^## ' \
+     "each line's globs from its label's own line only"; then pass
+else fail "SKILL.md's step 6 does not say how a wrapped path line is read"; fi
+
+# The dispatch prompt tells each agent to count every finding in its gstack-review-log row,
+# because the classifier refuses gstack's template row, `clean` with 0 beside CRITICAL
+# auto-fixed findings, and that refusal ends the run.
+# It passes the findings by file, outside the worktree, with no finding text and none of
+# the fields the logger derives inline, because inline findings were read as command text
+# and refused, and a claimed derived value that disagrees is rejected. The same rule is
+# pinned in the reference's "Inside each agent" bullet, so the two copies cannot drift apart.
+refpin_rowrule() {
+  refpin "$1" "${2:-^## 4[.] Dispatch}" "${3:-^## 5[.] }" \
+    "In the \`gstack-review-log\` row, count every finding, and pass the findings with \`--findings <file>\`, a file you write with the Write tool under \`/tmp\`, outside the worktree," \
+    "Pass it even when there are no findings, as an empty file of zero bytes, not \`{}\` or a blank line." \
+    "and on a gate finding its \`gate\` and \`gate_id\`, which the logger reads to keep a spawned session's gate finding open; no summary, path or other finding text, and no advisory finding, which stays in the review's output. \`action\` is \`auto-fixed\` or \`open\`." \
+    "Put no finding text in the inline JSON, and no \`findings\` key; leave \`status\`, \`issues_found\`, \`unresolved\`, \`critical_gaps\`, \`critical\` and \`informational\` out of it, and keep \`completed\`, \`converged\` and \`cycles\` in it." \
+    "\`issues_found\` is the number of findings, auto-fixed ones included, and \`status\` is \`issues_open\` while any finding is \`open\` and \`clean\` once none is;" \
+    "a spawned session never marks one \`skipped\`: a finding it declines stays \`open\`, with its reason in the MR note."
+}
+if refpin_rowrule "$skill"; then pass
+else fail "SKILL.md's agent prompt lost its review-row counting rule"; fi
+for c in 's/auto-fixed ones included,/auto-fixed ones excluded,/' \
+         's/outside the worktree,$/inside the worktree,/' \
+         's/Put no finding text in$/Put the finding text in/' \
+         's/as an empty file/with no file/' \
+         's/declines stays .open., with/declines is skipped, with/'; do
+  if ! sed -e "$c" "$skill" >"$rp_copy"; then
+    fail "rowrule mutation did not run: $c"
+  elif cmp -s "$skill" "$rp_copy"; then
+    fail "rowrule mutation changed nothing: $c"
+  elif refpin_rowrule "$rp_copy"; then
+    fail "refpin_rowrule passed on a mutated copy: $c"
+  else pass; fi
+done
+rr_file=$root/docs/reference-agent-dispatch.md
+rr_from='^- [*][*]Count every finding in the review row' rr_to='^- [*][*]Check a finding against'
+if refpin_rowrule "$rr_file" "$rr_from" "$rr_to"; then pass
+else fail "${rr_file#"$root"/} lost the review-row rule the agent prompt states"; fi
+if ! sed -e 's/as an empty file/with no file/' "$rr_file" >"$rp_copy"; then
+  fail "rowrule mutation did not run on ${rr_file#"$root"/}"
+elif cmp -s "$rr_file" "$rp_copy"; then
+  fail "rowrule mutation changed nothing in ${rr_file#"$root"/}"
+elif refpin_rowrule "$rp_copy" "$rr_from" "$rr_to"; then
+  fail "refpin_rowrule passed on a mutated copy of ${rr_file#"$root"/}"
+else pass; fi
+if refpin_rowrule "$work/no-such-reference.md" "$rr_from" "$rr_to"; then
+  fail "refpin_rowrule passed on a missing file"
+else pass; fi
+
+# The claim race the pull before every pick leaves (decided 2026-12-10 by the owner:
+# name the window and report a superseded release, no change to the claim order). The first
+# pick pulls even straight after step 0; the window and what each side sees are named
+# beside the publish; step 6 names the command that restores a raced bead the other side had
+# released. The backticks are SKILL.md's text.
+# shellcheck disable=SC2016
+for want in 'The first pick pulls again even' 'every pick, the first included, however recent' \
+            '**The window a pull before every pick leaves**' \
+            'The side whose publish lands first' 'The side whose publish lands second' \
+            'side had released it**' \
+            "release '<id>' '<run label>' 'raced: restoring the release the other side made'"; do
+  if grep -q -F -e "$want" "$skill"; then pass
+  else fail "SKILL.md does not carry '$want'"; fi
+done
+# Step 6 names the restore command and never runs it, picks the other side by its newest
+# claimed: entry, so an older run's released: does not count, reads the bead before saying
+# the release was superseded, and asks for a fresh pull before the human runs it. Each is
+# looked for between the raced beads' bd show and step 6's unpublished-ledger link, so the same
+# words elsewhere in SKILL.md cannot satisfy it. The backticks are SKILL.md's text.
+# shellcheck disable=SC2016
+for want in 'Do not run it[.]' 'latest `claimed:` entry is the newest' \
+            'all of these hold: it reads$' 'after a `bd dolt pull`, the bead still reads' \
+            'cut to a preview, was not' "newer than this run's own \`claimed:\` entry" \
+            'no bops `run:`$' 'as of the pull that found the race'; do
+  if awk -v w="$want" '/beads stay claimed[.] Then read each with/ { f = 1 } f && $0 ~ w { ok = 1 }
+      f && /unpublished-ledger/ { exit } END { exit !ok }' "$skill"; then pass
+  else fail "SKILL.md step 6's raced-release rule does not carry /$want/"; fi
+done
+
+# The last line: the entry checks it, so a part that stops early fails rather than losing
+# its remaining cases.
+# shellcheck disable=SC2034  # read by the entry
+bl_part_end=4-refresh-find-run-and-arm
