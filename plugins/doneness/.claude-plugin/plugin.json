@@ -1,0 +1,11 @@
+{
+  "name": "doneness",
+  "version": "0.1.0",
+  "description": "Skills to brief, prove, land and dispatch agent work, plus a command that runs the repo's done-gate",
+  "author": {
+    "name": "Alex Nelson"
+  },
+  "homepage": "https://github.com/extremenelson/doneness",
+  "repository": "https://github.com/extremenelson/doneness",
+  "license": "MIT"
+}

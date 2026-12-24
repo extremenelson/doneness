@@ -1,0 +1,14 @@
+{
+  "name": "doneness",
+  "description": "The doneness skills for running coding agents against an enforced definition of done",
+  "owner": {
+    "name": "Alex Nelson"
+  },
+  "plugins": [
+    {
+      "name": "doneness",
+      "source": "./plugins/doneness",
+      "description": "Skills to brief, prove, land and dispatch agent work, plus a command that runs the repo's done-gate"
+    }
+  ]
+}

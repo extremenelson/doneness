@@ -243,6 +243,73 @@ The module path prefix comes from `-prefix`, else `$DONENESS_PREFIX`, else
 golangci-lint config, CI, agent rules, `.doneness.json` and the Stop hook in
 its committed `.claude/settings.json`. The container layout needs git 2.42+.
 
+## Claude Code plugin
+
+This repository is also a Claude Code plugin marketplace with one plugin,
+`doneness`:
+
+```sh
+claude plugin marketplace add extremenelson/doneness
+claude plugin install doneness@doneness
+claude plugin details doneness     # the installed version and what it provides
+```
+
+| Provides | What it does |
+|---|---|
+| `/doneness:prove-it` | Prove code works before calling it done. |
+| `/doneness:task-brief` | Turn a vague request into a brief an agent can execute. |
+| `/doneness:land-mr` | Land a branch through a merge request and stop there. |
+| `/doneness:bead-loop` | Run a repo's ready beads through subagents. |
+| `/doneness:bead-prep` | Get a repo's ready beads into shape for the loop. |
+| `/doneness:check` | Run `doneness check`, or say how to install the binary. |
+
+**Three skills install but do not run from the plugin yet.** `land-mr`,
+`bead-loop` and `bead-prep` look for themselves under `~/.claude/skills/`, and
+`bead-loop` also requires that copy to be in a git checkout. With only the plugin
+installed, `land-mr` and `bead-loop` stop at their first step; `bead-prep` stops
+while it reads the queue, after it has pulled the ledger. Where those links exist,
+the plugin's copies run the scripts of the linked checkout, not the plugin's own.
+Until that changes, link all three from one clone's `skills/` directory.
+`prove-it` and `check` need no link. `task-brief` writes a brief without one, but
+in a repo with a protocol file or a beads ledger it hands off to `land-mr` or
+`bead-loop`, which do.
+
+**The binary.** The plugin does not include `doneness`; it looks it up on `PATH`,
+as the shared Stop hook does. Bundling it would mean shipping a build for every
+platform, and it could differ from the one your hooks and terminal run. If it is
+missing, `/doneness:check` stops and prints the `go install` line above.
+
+**No hooks.** The plugin registers none. `doneness adopt` and `doneness new`
+write the Stop hook into a repository's own settings, and Claude Code would run a
+plugin's copy as well, so the gate would run twice on each stop.
+
+**Upgrade.** Refresh the marketplace first: `plugin update` alone compares against
+the copy it already has. Then restart Claude Code or run `/reload-plugins`.
+
+```sh
+claude plugin marketplace update doneness
+claude plugin update doneness@doneness
+```
+
+An upgrade arrives only when `version` in
+`plugins/doneness/.claude-plugin/plugin.json` changes, so a change to anything the
+plugin ships needs a version bump in the same pull request.
+
+**Pin.** Add the marketplace at a tag or a full commit SHA, and updates stay there.
+A SHA needs Claude Code 2.1.324 or later. To move the pin, remove the marketplace
+(which uninstalls the plugin), then add it at the new one and install again.
+
+```sh
+claude plugin marketplace add extremenelson/doneness#<tag-or-full-sha>
+```
+
+**Install check, 2026-12-24**, Claude Code 2.1.358 on macOS: in a new, empty
+`CLAUDE_CONFIG_DIR`, installing from a git clone of this tree gave version 0.1.0
+with all five skills and the `check` command. Upgrading to a test 0.1.1 worked, and
+an install pinned to the first commit's SHA stayed at 0.1.0. This was an isolated
+config directory on the author's Mac, not a clean machine. The clone was a local
+repository standing in for GitHub, and no skill was run.
+
 ## Requirements
 
 macOS or Linux, git 2.42+ for the container layout, and `sh`. Claude Code for
