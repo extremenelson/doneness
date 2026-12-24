@@ -1,0 +1,1637 @@
+#!/bin/sh
+# Part 2 of skills/bead-loop/tests/bead-loop-tests: the census, default-cap and max-agents,
+# merge-read and other-runs, closed-mrs, ready cases.
+# That file sources it and holds the setup, the common helpers and the summary. A part may read
+# helpers and values that any earlier part sets, as its declaration line below shows, so the six
+# run in a fixed order. See the entry's note on the parts.
+[ "${bl_in_suite:-}" = 1 ] || {
+  printf '%s\n' "run skills/bead-loop/tests/bead-loop-tests, which sources this part" >&2
+  exit 2
+}
+# The names this part reads but the entry or an earlier part sets. Linted on its own, this part
+# cannot see those assignments, and naming them here keeps SC2154 on for every other lower-case
+# name, so a mistyped one is still caught; shellcheck never reports an upper-case name such as L.
+# A no-op at run time. Add a name here when a new case reads one set elsewhere.
+: "${bd_fix-}" "${bl-}" "${ctlq-}" "${ctlv-}" "${err-}" "${out-}" "${shape_err-}" "${skill-}" \
+  "${work-}"
+
+# ---- census, default-cap and max-agents --------------------------------------------------------
+# Every expected stdout and stderr below for census and default-cap was first printed by SKILL.md
+# step 1's two original inline blocks, run against these same fixtures and shims, before the
+# blocks were swapped for the calls. The two walk-cap cases are the exception: the block never
+# finished on them. The blocks always exited 0; the exit statuses are the script's contract.
+#
+# The process tree: each `tree` line is `<pid> <ppid> <cwd, or -> <executable> [args]`. The ps
+# shim answers the three questions the census asks and exits 3 on anything else. A pid it does
+# not list is the script itself, a shell whose parent is $PS_START, standing in for the Bash
+# tool's shell under a session. The lsof shim answers a pid's cwd; the git shim answers only
+# `worktree list --porcelain`, from a file.
+cen=$work/census
+mkdir "$cen"
+# shellcheck disable=SC2016  # the shim bodies are scripts of their own, expanded when they run
+ps_dir=$(shim ps 'row() { awk -v p="$1" '"'"'
+  function show() { printf "%6s", $1; for (i = 4; i <= NF; i++) printf " %s", $i; print "" }
+  p == "" { show(); next } $1 == p { show(); f = 1 }
+  END { if (p != "" && !f) printf "%6s /bin/sh shim-child\n", p }'"'"' "$PS_TREE"; }
+case "$1 $2 ${3:-}" in
+  "-Ao pid=,args= ") row "" ;;
+  "-o pid=,args= -p") row "$4" ;;
+  "-o ppid= -p") awk -v p="$4" -v s="$PS_START" '"'"'$1 == p { printf "%6s\n", $2; f = 1 }
+    END { if (!f) printf "%6s\n", s }'"'"' "$PS_TREE" ;;
+  *) echo "ps shim: unexpected arguments: $*" >&2; exit 3 ;;
+esac')
+# shellcheck disable=SC2016  # as above
+lsof_dir=$(shim lsof '[ "$1 $2 $3 $4 $6 $7 $8" = "-b -w -a -p -d cwd -Fn" ] || {
+  echo "lsof shim: unexpected arguments: $*" >&2; exit 3; }
+awk -v p="$5" '"'"'$1 == p && $3 != "-" { printf "p%s\nfcwd\nn%s\n", p, $3; f = 1 }
+  END { exit !f }'"'"' "$PS_TREE"')
+# shellcheck disable=SC2016  # as above
+git_wt_dir=$(shim git '[ "$*" = "worktree list --porcelain" ] || {
+  echo "git shim: unexpected arguments: $*" >&2; exit 3; }
+cat "$GIT_WT"')
+printf '%s\n' 'worktree /a/b' 'HEAD 0000000' 'branch refs/heads/master' '' \
+  'worktree /w/b-wt' 'HEAD 0000000' 'branch refs/heads/feat/x' >"$cen/wts"
+: >"$cen/no-wts"
+# mktree <name> <line>...: write a tree fixture.
+mktree() { _t=$cen/$1; shift; printf '%s\n' "$@" >"$_t"; }
+# run_census <tree> <worktrees file> <PS_START>
+run_census() {
+  rc=0
+  PATH="$ps_dir:$lsof_dir:$git_wt_dir:$PATH" PS_TREE=$cen/$1 GIT_WT=$cen/$2 PS_START=$3 \
+    "$bl" census >"$out" 2>"$err" || rc=$?
+}
+me_line='100 1 /a/b /h/.local/bin/claude'
+sh_line='500 100 - /bin/zsh -c snippet'
+not_found='the repo count did NOT run - this session was not found launched in this repo'
+
+run_bl census extra
+if [ "$rc" = 2 ]; then pass; else fail "census with an argument: want exit 2, got $rc"; fi
+
+mktree excluded "$me_line" "$sh_line" \
+  '201 1 /a/b /h/.local/bin/claude daemon' '202 1 /a/b /h/.local/bin/claude bg-pty-host' \
+  '203 1 /a/b /h/.local/bin/claude --bg-pty-host' \
+  '204 1 /a/b /h/.local/share/claude/versions/2.1.287 daemon' '205 1 /a/b /usr/bin/vim notes' \
+  '206 1 /a/b /h/bin/claudex' '207 1 /a/b /h/claude/versions/sub/2.1.287' \
+  '208 1 /c /h/.local/share/claude/versions/2.1.287 --resume'
+run_census excluded wts 500
+expect "census: the daemon, pty hosts and non-claude executables are not sessions" 0 \
+  "$(lines 'sessions launched in this repo: 1' 'sessions on this machine: 2')" ""
+
+mktree spare "$me_line" "$sh_line" '301 1 /tmp/cc-daemon-u1/s/spare /h/.local/bin/claude' \
+  '302 1 /tmp/cc-daemon-u1/s/claimed /h/.local/bin/claude'
+run_census spare wts 500
+expect "census: an unclaimed spare is dropped, another cc-daemon directory is not" 0 \
+  "$(lines 'sessions launched in this repo: 1' 'sessions on this machine: 2')" ""
+
+# A session lsof gives no directory for drops out of both counts, as in the block.
+mktree nocwd "$me_line" "$sh_line" '109 1 - /h/.local/bin/claude'
+run_census nocwd wts 500
+expect "census: a session with no cwd from lsof is not counted" 0 \
+  "$(lines 'sessions launched in this repo: 1' 'sessions on this machine: 1')" ""
+
+mktree three "$me_line" "$sh_line" '101 1 /w/b-wt/sub /h/.local/bin/claude' \
+  '102 1 /c /h/.local/bin/claude'
+run_census three wts 500
+expect "census: two sessions in the repo's worktrees and one elsewhere" 0 \
+  "$(lines 'sessions launched in this repo: 2' 'sessions on this machine: 3')" ""
+
+mktree orphan "$me_line" '500 1 - /bin/zsh -c snippet'
+run_census orphan wts 500
+expect "census: no Claude Code ancestor is the repo count not running" 1 \
+  'sessions on this machine: 1' "$not_found"
+
+mktree elsewhere "$me_line" '102 1 /c /h/.local/bin/claude' '500 102 - /bin/zsh -c snippet'
+run_census elsewhere wts 500
+expect "census: this session launched outside the repo is the repo count not running" 1 \
+  'sessions on this machine: 2' "$not_found"
+
+mktree boundary "$me_line" "$sh_line" '103 1 /a/bc /h/.local/bin/claude'
+run_census boundary wts 500
+expect "census: /a/b does not contain /a/bc" 0 \
+  "$(lines 'sessions launched in this repo: 1' 'sessions on this machine: 2')" ""
+mktree boundary-me "$me_line" '103 1 /a/bc /h/.local/bin/claude' '500 103 - /bin/zsh -c snippet'
+run_census boundary-me wts 500
+expect "census: this session in /a/bc is not in the repo at /a/b" 1 \
+  'sessions on this machine: 2' "$not_found"
+
+mktree four "$me_line" "$sh_line" '102 1 /c /h/.local/bin/claude' \
+  '104 1 /d /h/.local/bin/claude' '105 1 /e /h/.local/bin/claude'
+run_census four wts 500
+expect "census: 4 on the machine is at the budget, not above it" 0 \
+  "$(lines 'sessions launched in this repo: 1' 'sessions on this machine: 4')" ""
+mktree five "$me_line" "$sh_line" '102 1 /c /h/.local/bin/claude' \
+  '104 1 /d /h/.local/bin/claude' '105 1 /e /h/.local/bin/claude' '106 1 /f /h/.local/bin/claude'
+run_census five wts 500
+expect "census: more than 4 on the machine is above the budget" 0 \
+  "$(lines 'sessions launched in this repo: 1' \
+    'sessions on this machine: 5, above the budget of about 4')" ""
+
+run_census three no-wts 500
+expect "census: no worktree paths is the repo count not running" 1 \
+  'sessions on this machine: 3' \
+  'the repo count did NOT run - git worktree list gave no paths'
+
+mktree empty
+run_census empty wts 1
+expect "census: ps listing no sessions is both counts not running" 1 "" \
+  "$(lines "$not_found" 'the machine count did NOT run - ps or lsof gave nothing')"
+
+# A walk that never reaches pid 1 or a session ends on the not-found line. The
+# inline block spun on both until the Bash tool timed out; under BEAD_LOOP pointed at a copy
+# without the cap, these two cases hang.
+mktree cycle "$me_line" '500 501 - /bin/zsh' '501 500 - /bin/zsh'
+run_census cycle wts 500
+expect "census: a ppid cycle ends on the not-found line" 1 \
+  'sessions on this machine: 1' "$not_found"
+mktree garbage "$me_line" '500 x - /bin/zsh' 'x x - /bin/zsh'
+run_census garbage wts 500
+expect "census: a ppid that is not a number ends on the not-found line, with no other stderr" 1 \
+  'sessions on this machine: 1' "$not_found"
+
+# default-cap. The sysctl shim answers only `-n hw.ncpu`; the nproc shim answers $NPROC only
+# when OMP_NUM_THREADS and OMP_THREAD_LIMIT are blank, as GNU nproc would, and 1 otherwise.
+# shellcheck disable=SC2016  # the shim bodies are scripts of their own, expanded when they run
+sysctl_dir=$(shim sysctl '[ "$*" = "-n hw.ncpu" ] || { echo "sysctl shim: $*" >&2; exit 3; }
+[ "$NCPU" != fail ] || exit 1
+printf "%s\n" "$NCPU"')
+# shellcheck disable=SC2016  # as above
+nproc_dir=$(shim nproc '[ "$#" = 0 ] || exit 3
+if [ -z "${OMP_NUM_THREADS:-}" ] && [ -z "${OMP_THREAD_LIMIT:-}" ]; then echo "$NPROC"
+else echo 1; fi')
+cap_line() { printf 'CPUs: %s; default cap: %s (CPUs minus 2, at most 4, at least 1)' "$1" "$2"; }
+cap_fallback='the CPU count did NOT run - sysctl hw.ncpu and nproc gave no whole number above 0; default cap: 2'
+run_cap() {
+  rc=0
+  PATH="$sysctl_dir:$nproc_dir:$PATH" NCPU=$1 NPROC=$2 "$bl" default-cap >"$out" 2>"$err" ||
+    rc=$?
+}
+
+run_bl default-cap extra
+if [ "$rc" = 2 ]; then pass; else fail "default-cap with an argument: want exit 2, got $rc"; fi
+for pair in 1:1 2:1 3:1 4:2 6:4 18:4; do
+  run_cap "${pair%:*}" 9
+  expect "default-cap on ${pair%:*} CPUs" 0 "$(cap_line "${pair%:*}" "${pair#*:}")" ""
+done
+for bad in 0 abc '' -3; do
+  run_cap "$bad" 9
+  expect "default-cap on sysctl printing '$bad' is the fallback" 1 "" "$cap_fallback"
+done
+# sysctl missing: PATH holds only the nproc shim, which the snippet must call with the two OMP
+# variables blanked.
+rc=0
+PATH=$nproc_dir NPROC=6 OMP_NUM_THREADS=1 OMP_THREAD_LIMIT=1 "$bl" default-cap \
+  >"$out" 2>"$err" || rc=$?
+expect "default-cap with sysctl missing uses nproc, OMP variables blanked" 0 "$(cap_line 6 4)" ""
+run_cap fail 18
+expect "default-cap with sysctl failing uses nproc" 0 "$(cap_line 18 4)" ""
+run_cap fail 0
+expect "default-cap with sysctl failing and nproc printing 0 is the fallback" 1 "" "$cap_fallback"
+
+# max-agents <protocol file>: the first word after a list item's **Max agents:** label.
+proto=$work/protocol.md
+# max_case <name> <want stdout> <protocol line or ''>
+max_case() {
+  if [ -n "$3" ]; then
+    printf '%s\n' '# Agent protocol: placeholder' '' '- **Gate:** none' "$3" \
+      '- **Blocking labels:** none' >"$proto"
+  else
+    printf '%s\n' '# Agent protocol: placeholder' '' '- **Gate:** none' >"$proto"
+  fi
+  run_bl max-agents "$proto"
+  expect "max-agents: $1" 0 "$2" ""
+}
+max_case "a whole number" max-agents=3 '- **Max agents:** 3'
+max_case "a trailing full stop" max-agents=3 '- **Max agents:** 3.'
+max_case "a trailing comma, and prose after it" max-agents=2 \
+  '- **Max agents:** 2, because the gate is a full CDK run.'
+max_case "prose after the number" max-agents=2 '- **Max agents:** 2 because the gate is heavy'
+max_case "none" max-agents=none '- **Max agents:** none'
+max_case "no line" max-agents=none ''
+max_case "a range" 'max-agents=invalid: 2–3' '- **Max agents:** 2–3'
+max_case "zero" 'max-agents=invalid: 0' '- **Max agents:** 0'
+max_case "a word" 'max-agents=invalid: few, for the gate' '- **Max agents:** few, for the gate'
+max_case "nothing after the label" 'max-agents=invalid: nothing after the label' \
+  '- **Max agents:**'
+max_case "a leading zero" 'max-agents=invalid: 03' '- **Max agents:** 03'
+max_case "a bare label line" max-agents=3 '**Max agents:** 3'
+max_case "an indented item" max-agents=3 '  - **Max agents:** 3'
+max_case "a * bullet" max-agents=3 '* **Max agents:** 3'
+max_case "a + bullet" max-agents=3 '+ **Max agents:** 3'
+# shellcheck disable=SC2016  # the backticks are the protocol's markdown, matched literally
+max_case "a backticked value" 'max-agents=invalid: `2`' '- **Max agents:** `2`'
+# A backslash in the value is printed as written: a dash or macOS /bin/sh echo would read `\c`.
+max_case "a backslash in the value" 'max-agents=invalid: a\c b' '- **Max agents:** a\c b'
+# The label spelt another way is invalid, never none, so a cap is not dropped in silence.
+max_case "the colon outside the bold" 'max-agents=invalid: - **Max agents**: 2' \
+  '- **Max agents**: 2'
+max_case "the label in lower case" 'max-agents=invalid: - **max agents:** 2' \
+  '- **max agents:** 2'
+max_case "the label with a capital A" 'max-agents=invalid: - **Max Agents:** 2' \
+  '- **Max Agents:** 2'
+max_case "a numbered item" 'max-agents=invalid: 1. **Max agents:** 2' '1. **Max agents:** 2'
+max_case "a quoted item" 'max-agents=invalid: > - **Max agents:** 2' '> - **Max agents:** 2'
+# Two label lines, as a fenced example ahead of the real one gives, are invalid.
+printf '%s\n' '```' '- **Max agents:** 8' '```' '- **Max agents:** 1' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: two label lines are invalid, not the first one, and each is quoted" 0 \
+  'max-agents=invalid: 2 lines hold both max and agent (line 2: - **Max agents:** 8; line 4: - **Max agents:** 1)' ""
+# A lone fenced example, with no real line, is not the value.
+printf '%s\n' '```' '- **Max agents:** 8' '```' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a lone fenced strict line is invalid, not its value" 0 \
+  'max-agents=invalid: line 2 is inside a fenced code block (- **Max agents:** 8)' ""
+printf '%s\n' 'Intro' '~~~' '- **Max agents:** 8' '~~~' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a lone strict line in a tilde fence is invalid" 0 \
+  'max-agents=invalid: line 3 is inside a fenced code block (- **Max agents:** 8)' ""
+printf '%s\n' '```' 'code' '```' '- **Max agents:** 4' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a strict line after a closed fence is the value" 0 max-agents=4 ""
+printf '%s\n' '~~~' '```' '~~~' '- **Max agents:** 3' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a backtick line inside a tilde fence does not close it" 0 max-agents=3 ""
+printf '%s\n' 'Text' '' '    ```' '- **Max agents:** 3' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a backtick line indented four spaces opens no fence" 0 max-agents=3 ""
+printf '%s\n' '````' '```' '- **Max agents:** 3' '````' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a shorter fence inside a longer one does not close it" 0 \
+  'max-agents=invalid: line 3 is inside a fenced code block (- **Max agents:** 3)' ""
+printf '%s\n' '```' '```sh' '- **Max agents:** 3' '```' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a fence line with an info string does not close a fence" 0 \
+  'max-agents=invalid: line 3 is inside a fenced code block (- **Max agents:** 3)' ""
+# A file that exists but cannot be read. Root reads it anyway, so there the case is a counted
+# SKIPPED.
+printf '%s\n' '- **Max agents:** 3' >"$work/unreadable.md"
+chmod 000 "$work/unreadable.md"
+if [ ! -r "$work/unreadable.md" ]; then
+  run_bl max-agents "$work/unreadable.md"
+  expect "max-agents: a file it cannot read does not run" 1 "" \
+    "max-agents did NOT run: cannot read $work/unreadable.md"
+else
+  skipped=$((skipped + 1))
+  printf '%s\n' "  SKIPPED: a mode-000 file is still readable here (root?) — max-agents' unreadable-file exit is untested"
+fi
+chmod 600 "$work/unreadable.md"
+# Prose holding both words counts as a line, plain or bold, so the run stops and says: the
+# owner's choice over silently losing a cap (decided 2026-10-15). Prose that
+# names only one of the two is not a line.
+printf '%s\n' 'Set the Max agents line below.' '- **Max agents:** 3' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: the label in plain prose counts as a second line" 0 \
+  'max-agents=invalid: 2 lines hold both max and agent (line 1: Set the Max agents line below.; line 2: - **Max agents:** 3)' ""
+printf '%s\n' 'Keep the cap low for a heavy gate.' 'Agents share the ledger.' '- **Max agents:** 3' \
+  >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: prose naming only one of the two words is not a line" 0 max-agents=3 ""
+printf '%s\n' 'Set the **Max agents:** line below.' '- **Max agents:** 3' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: the label in bold prose counts as a second line" 0 \
+  'max-agents=invalid: 2 lines hold both max and agent (line 1: Set the **Max agents:** line below.; line 2: - **Max agents:** 3)' ""
+# One strict line beside one spelt another way is invalid, not the strict one's value.
+printf '%s\n' '```' '- **Max agents:** 8' '```' '1. **Max agents:** 1' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a fenced strict line beside a numbered real one is invalid" 0 \
+  'max-agents=invalid: 2 lines hold both max and agent (line 2: - **Max agents:** 8; line 4: 1. **Max agents:** 1)' ""
+max_case "two spaces in the label" 'max-agents=invalid: - **Max  agents:** 2' \
+  '- **Max  agents:** 2'
+max_case "the label hyphenated" 'max-agents=invalid: - **Max-agents:** 2' '- **Max-agents:** 2'
+max_case "the label in underscores" 'max-agents=invalid: - __Max agents:__ 2' \
+  '- __Max agents:__ 2'
+# A line shaped like the label in any other emphasis, or none, is invalid too, never none:
+# each of these, read as no line, would lift a heavy repo's cap back to the CPU default.
+max_case "the label with no emphasis" 'max-agents=invalid: Max agents: 2' 'Max agents: 2'
+max_case "the label in single asterisks" 'max-agents=invalid: - *Max agents:* 2' \
+  '- *Max agents:* 2'
+# shellcheck disable=SC2016  # the backticks are the protocol's markdown, matched literally
+max_case "the label in backticks" 'max-agents=invalid: - `Max agents:` 2' '- `Max agents:` 2'
+max_case "the label as a heading" 'max-agents=invalid: ### Max agents: 2' '### Max agents: 2'
+max_case "the label abbreviated" 'max-agents=invalid: - **Max. agents:** 2' \
+  '- **Max. agents:** 2'
+max_case "the label spelt out" 'max-agents=invalid: - **Maximum agents:** 2' \
+  '- **Maximum agents:** 2'
+max_case "the label singular" 'max-agents=invalid: - **Max agent:** 2' '- **Max agent:** 2'
+max_case "a table row" 'max-agents=invalid: | Max agents | 2 |' '| Max agents | 2 |'
+max_case "a task box" 'max-agents=invalid: - [ ] Max agents: 2' '- [ ] Max agents: 2'
+max_case "a number after the bullet" 'max-agents=invalid: - 1. Max agents: 2' \
+  '- 1. Max agents: 2'
+max_case "words between" 'max-agents=invalid: Maximum number of agents: 2' \
+  'Maximum number of agents: 2'
+max_case "HTML bold" 'max-agents=invalid: <b>Max agents:</b> 2' '<b>Max agents:</b> 2'
+max_case "the words reversed" 'max-agents=invalid: **Agents (max):** 2' '**Agents (max):** 2'
+max_case "prose with both words" 'max-agents=invalid: Max out the agents before you push.' \
+  'Max out the agents before you push.'
+max_case "another max label" max-agents=none '- **Max open MRs:** 4'
+max_case "four digits" 'max-agents=invalid: 1000' '- **Max agents:** 1000'
+max_case "three digits" max-agents=999 '- **Max agents:** 999'
+# The words match whole, so a gate line naming a flag is not a line.
+max_case "a flag holding max, beside agent" max-agents=none \
+  '- **Gate:** npx jest --maxWorkers=1 (each agent runs its own)'
+printf '%s\n' '- **Gate:** npx jest --maxWorkers=1 (each agent runs its own)' \
+  '- **Max agents:** 3' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a flag holding max beside the real line is not a second line" 0 \
+  max-agents=3 ""
+max_case "agentic and maximal are not the words" max-agents=none \
+  'Keep the agentic flow maximal.'
+max_case "maximize beside agent is not the words" max-agents=none 'Maximize agent throughput.'
+max_case "an underscore separates the words" 'max-agents=invalid: max_agents: 2' \
+  'max_agents: 2'
+max_case "the words run together" 'max-agents=invalid: - **MaxAgents:** 2' \
+  '- **MaxAgents:** 2'
+max_case "the words run together, a word after" 'max-agents=invalid: maxAgentCount: 2' \
+  'maxAgentCount: 2'
+max_case "the words run together, agent first" 'max-agents=invalid: AgentsMax: 2' \
+  'AgentsMax: 2'
+max_case "subagents" 'max-agents=invalid: - **Max subagents:** 2' '- **Max subagents:** 2'
+max_case "subagents, run together" 'max-agents=invalid: MaxSubagents=2' 'MaxSubagents=2'
+max_case "subagents, max after" 'max-agents=invalid: Subagents (max): 2' 'Subagents (max): 2'
+max_case "the label twice on one line" \
+  'max-agents=invalid: the label twice on one line (- **Max agents:** 3 (was **Max agents:** 8))' \
+  '- **Max agents:** 3 (was **Max agents:** 8)'
+# Every shell trims under LC_ALL=C, so a no-break space before the value is not a space.
+printf '# x\n- **Max agents:**\302\2403\n' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a no-break space before the value is invalid on every shell" 0 \
+  "$(printf 'max-agents=invalid: \302\2403')" ""
+# A relative path starting with `-` reads as a file, not as an option to cmp.
+printf '%s\n' '- **Max agents:** 3' >"$work/-dash.md"
+rc=0
+(cd "$work" && "$bl" max-agents -dash.md) >"$out" 2>"$err" || rc=$?
+expect "max-agents: a path starting with a dash" 0 max-agents=3 ""
+# A NUL byte or a UTF-16 byte-order mark makes the file invalid: grep implementations read a
+# NUL differently (busybox ends the line there), and a UTF-16 file reads as no line.
+printf '# x\n- **Max agents:** 3\n\000\n' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a NUL byte elsewhere in the file is invalid" 0 \
+  'max-agents=invalid: the file holds a NUL byte' ""
+printf '# x\n- **Max agents:** 3\nmax\000agent\n' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: max NUL agent beside the strict line is invalid everywhere" 0 \
+  'max-agents=invalid: the file holds a NUL byte' ""
+printf '\377\376- **Max agents:** 3\n' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a UTF-16LE byte-order mark is invalid" 0 \
+  'max-agents=invalid: the file starts with a UTF-16 byte-order mark' ""
+printf '\376\377- **Max agents:** 3\n' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a UTF-16BE byte-order mark is invalid" 0 \
+  'max-agents=invalid: the file starts with a UTF-16 byte-order mark' ""
+# An invalid UTF-8 byte between the words still matches: a Latin-1 no-break space.
+printf '# x\nMax\240agents: 2\n' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a Latin-1 no-break space between the words is invalid, not none" 0 \
+  "$(printf 'max-agents=invalid: Max\240agents: 2')" ""
+printf '# x\nMax\240agents: 2\n- **Max agents:** 3\n' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: the Latin-1 line and the real one are listed together" 0 \
+  "$(printf 'max-agents=invalid: 2 lines hold both max and agent (line 2: Max\240agents: 2; line 3: - **Max agents:** 3)')" ""
+# A UTF-8 byte-order mark ahead of line 1 does not hide the label, and the verdict drops it;
+# a control byte in the verdict prints as `?`.
+printf '\357\273\277- **Max agents:** 3\n' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a UTF-8 byte-order mark ahead of the label" 0 max-agents=3 ""
+printf '\357\273\277Max agents: 2\n' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: the verdict drops a UTF-8 byte-order mark" 0 \
+  'max-agents=invalid: Max agents: 2' ""
+printf 'Max\ragents: 2\r\n' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: a CR in the verdict prints as ?" 0 'max-agents=invalid: Max?agents: 2' ""
+printf 'Max\033[31m agents\n- **Max agents:** 3\n' >"$proto"
+run_bl max-agents "$proto"
+expect "max-agents: an escape in a listed line prints as ?" 0 \
+  'max-agents=invalid: 2 lines hold both max and agent (line 1: Max?[31m agents; line 2: - **Max agents:** 3)' ""
+# An ambient GREP_OPTIONS does not reach the script's greps: BSD grep obeys it. Only macOS
+# and BSD grep tell this case apart; GNU grep 3.6 and later and busybox ignore the variable,
+# so on Linux it passes with the unset removed.
+printf '%s\n' '# x' '- **Max agents:** 3' >"$proto"
+rc=0
+env GREP_OPTIONS=-v "$bl" max-agents "$proto" >"$out" 2>"$err" || rc=$?
+expect "max-agents: an ambient GREP_OPTIONS=-v is ignored" 0 max-agents=3 ""
+run_bl max-agents "$work/no-such-protocol.md"
+expect "max-agents: an unreadable file does not run" 1 "" \
+  "max-agents did NOT run: cannot read $work/no-such-protocol.md"
+run_bl max-agents "$work/no-such-$ctlv.md"
+expect "max-agents: a control byte in an unreadable path prints as ?" 1 "" \
+  "max-agents did NOT run: cannot read $work/no-such-$ctlq.md"
+run_bl max-agents
+if [ "$rc" = 2 ]; then pass; else fail "max-agents with no argument: want exit 2, got $rc"; fi
+
+# Step 1 calls all three, and carries neither block.
+if grep -q "bin/bead-loop' census" "$skill" && grep -q "bin/bead-loop' default-cap" "$skill" &&
+   grep -q "bin/bead-loop' max-agents '" "$skill"
+then pass
+else fail "SKILL.md does not call bead-loop census, default-cap and max-agents"; fi
+if grep -q -e 'claude_pids' -e 'sysctl -n hw.ncpu' "$skill"; then
+  fail "SKILL.md still carries a step 1 inline block"
+else pass; fi
+
+# ---- merge-read and other-runs -----------------------------------------------------------------
+# bd (bd_fix, defined with the runstate cases above) and glab are shims that answer from a
+# fixture directory, $FIX, and exit 3 on any question the inline blocks did not ask. The JSON
+# is cut down from `bd show --include-comments --json` and `glab mr view -F json` as captured
+# 2026-10-15, with the field names kept and the IDs, URLs, names and shas replaced by
+# placeholders. Each expected output below is what SKILL.md's original inline blocks printed on
+# the same fixture (run 2026-10-15), so the script reproduces them byte for byte, with two departures: the
+# blocks always ended 0, and the script exits 1 with its `did NOT run` line; and merge-read
+# prints the MR reference, the assignee and the MR's own fields through the script's JQ_CLEAN,
+# which maps control characters, the backslash, the line and paragraph separators and the
+# direction characters (embeddings, overrides, isolates and the implicit marks) to `?`, and
+# relays at most three of glab's stderr lines, prefixed (the cases below).
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+# A URL reference is passed to glab as the URL, which glab reads as that MR, so the shim
+# answers it by its last path segment, the iid, as it answers a bare <n>. Read 2026-10-22 on
+# glab 1.124.0: `glab mr view <a repo's URL>/-/merge_requests/260 -F json` answered iid 260.
+# The shim reads its stdin whole, as a glab that prompts could, so a call that dropped its
+# `</dev/null` would eat the rest of merge-read's pairs and fail the cases below.
+glab_fix=$(shim glab 'cat >/dev/null
+if [ "$*" = "repo view -F json" ]; then
+  if [ -f "$FIX/repo.err" ]; then cat "$FIX/repo.err" >&2; exit 1; fi
+  cat "$FIX/repo.json"
+elif [ "$#" = 5 ] && [ "$1 $2 $4 $5" = "mr view -F json" ]; then
+  n=${3##*/}
+  if [ -f "$FIX/mr-$n.err" ]; then cat "$FIX/mr-$n.err" >&2; exit 1; fi
+  cat "$FIX/mr-$n.json"
+else echo "glab shim: unexpected arguments: $*" >&2; exit 3; fi')
+mr_list_args='list --status=in_progress --limit 0 --json'
+or_list_args="list --label-pattern loop-run:* --status in_progress --limit 0 --json"
+
+# run_fix <fixture dir> <list args> <subcommand and arguments...>
+run_fix() {
+  _rf_fix=$1
+  _rf_list=$2
+  shift 2
+  rc=0
+  PATH="$bd_fix:$glab_fix:$PATH" FIX=$_rf_fix BD_WANT_LIST=$_rf_list "$bl" "$@" \
+    </dev/null >"$out" 2>"$err" || rc=$?
+}
+
+H1=1111111111111111111111111111111111111111
+M1=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+H2=2222222222222222222222222222222222222222
+S2=b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2
+H3=3333333333333333333333333333333333333333
+H5=5555555555555555555555555555555555555555
+url=https://gitlab.example.invalid/group/proj
+
+mf=$work/merge-fix
+mkdir "$mf"
+printf '%s\n' "{\"id\":1,\"path_with_namespace\":\"group/proj\",\"web_url\":\"$url\"}" \
+  >"$mf/repo.json"
+# m1: a URL reference in a comment, MR merged with a merge sha.
+# m2: notes first (!900), then comments by time, not by array order (!901 is older than !102),
+#     MR merged with a squash sha only, no assignee.
+# m3: a later comment's URL to another repo's MR and a `proj!555` after a word are passed
+#     over, so the notes' !103 stands; MR merged with neither sha, so the head sha landed.
+# m4.1: a dotted ID its MR names only as m4.10, m4.1.2 and m4.1x.
+# m5: MR opened, nothing landed. m6: glab mr view fails. m7: no reference to this repo.
+cat >"$mf/beads.json" <<EOF
+[
+ {"id":"dc-m1","title":"t","status":"in_progress","assignee":"A Teammate","notes":"",
+  "labels":["bead-loop"],"comments":[{"id":"c1","issue_id":"dc-m1","author":"A Teammate",
+  "text":"MR: $url/-/merge_requests/101 (1111111)","created_at":"2026-10-14T02:00:00Z"}]},
+ {"id":"dc-m2","title":"t","status":"in_progress","notes":"MR !900 opened",
+  "comments":[{"id":"c2","issue_id":"dc-m2","author":"A Teammate","text":"MR: !102",
+   "created_at":"2026-10-14T03:00:00Z"},
+  {"id":"c3","issue_id":"dc-m2","author":"A Teammate","text":"rebased onto !901",
+   "created_at":"2026-10-14T01:00:00Z"}]},
+ {"id":"dc-m3","title":"t","status":"in_progress","assignee":"B Teammate","notes":"MR !103",
+  "comments":[{"id":"c4","issue_id":"dc-m3","author":"B Teammate",
+   "text":"counterpart https://gitlab.example.invalid/other/proj/-/merge_requests/7",
+   "created_at":"2026-10-14T04:00:00Z"},
+  {"id":"c5","issue_id":"dc-m3","author":"B Teammate","text":"see group/proj!555",
+   "created_at":"2026-10-14T05:00:00Z"}]},
+ {"id":"dc-m4.1","title":"t","status":"in_progress","assignee":"B Teammate",
+  "comments":[{"id":"c6","issue_id":"dc-m4.1","author":"B Teammate","text":"MR: !104",
+   "created_at":"2026-10-14T02:00:00Z"}]},
+ {"id":"dc-m5","title":"t","status":"in_progress","assignee":"C Teammate","notes":"",
+  "comments":[{"id":"c7","issue_id":"dc-m5","author":"C Teammate",
+   "text":"MR: $url/-/merge_requests/105","created_at":"2026-10-14T02:00:00Z"}]},
+ {"id":"dc-m6","title":"t","status":"in_progress","assignee":"C Teammate","notes":"!106"},
+ {"id":"dc-m7","title":"t","status":"in_progress","assignee":"C Teammate",
+  "notes":"see https://gitlab.example.invalid/other/proj/-/merge_requests/9","comments":[]}
+]
+EOF
+list_of "$mf" dc-m1 dc-m2 dc-m3 dc-m4.1 dc-m5 dc-m6 dc-m7
+printf '%s\n' "{\"iid\":101,\"state\":\"merged\",\"source_branch\":\"feat/x-m1\",\"sha\":\"$H1\",
+ \"merge_commit_sha\":\"$M1\",\"squash_commit_sha\":\"\",\"title\":\"feat: one (dc-m1)\",
+ \"description\":\"feat: one (dc-m1)\"}" >"$mf/mr-101.json"
+printf '%s\n' "{\"iid\":102,\"state\":\"merged\",\"source_branch\":\"feat/x-m2\",\"sha\":\"$H2\",
+ \"merge_commit_sha\":null,\"squash_commit_sha\":\"$S2\",\"title\":\"fix: two\",
+ \"description\":\"Closes dc-m2.\"}" >"$mf/mr-102.json"
+printf '%s\n' "{\"iid\":103,\"state\":\"merged\",\"source_branch\":\"feat/x-m3\",\"sha\":\"$H3\",
+ \"merge_commit_sha\":null,\"squash_commit_sha\":\"\",\"title\":\"docs: three (dc-m3)\",
+ \"description\":\"\"}" >"$mf/mr-103.json"
+printf '%s\n' "{\"iid\":104,\"state\":\"merged\",\"source_branch\":\"feat/x-m41\",\"sha\":\"$H3\",
+ \"merge_commit_sha\":\"$M1\",\"squash_commit_sha\":\"\",\"title\":\"fix (dc-m4.10)\",
+ \"description\":\"dc-m4.1.2 is next, then dc-m4.1x\"}" >"$mf/mr-104.json"
+printf '%s\n' "{\"iid\":105,\"state\":\"opened\",\"source_branch\":\"feat/x-m5\",\"sha\":\"$H5\",
+ \"merge_commit_sha\":null,\"squash_commit_sha\":null,\"title\":\"feat: five (dc-m5)\",
+ \"description\":null}" >"$mf/mr-105.json"
+printf '%s\n' 'glab: 404 Not Found' >"$mf/mr-106.err"
+
+run_bl merge-read extra
+if [ "$rc" = 2 ]; then pass; else fail "merge-read with an argument: want exit 2, got $rc"; fi
+
+run_fix "$mf" "$mr_list_args" merge-read
+expect "merge-read: URL and bare references, another repo's URL, a dotted ID not named, each landed sha, one glab mr view failing" 0 \
+  "$(printf '%s\n' "dc-m1 !101 merged feat/x-m1 $H1 $M1 A Teammate" \
+     "dc-m2 !102 merged feat/x-m2 $H2 $S2 -" \
+     "dc-m3 !103 merged feat/x-m3 $H3 $H3 B Teammate" \
+     "dc-m5 !105 opened feat/x-m5 $H5 - C Teammate")" \
+  "$(printf '%s\n' 'dc-m4.1 !104: the MR does not name dc-m4.1, skipped' \
+     'dc-m6 !106: glab mr view did NOT run' 'glab mr view: glab: 404 Not Found')"
+
+# An MR whose JSON jq cannot read drops that bead with `did NOT parse`, and the rest still list.
+mp=$work/merge-parse
+mkdir "$mp"
+cp "$mf/repo.json" "$mf/beads.json" "$mf/mr-101.json" "$mp/"
+list_of "$mp" dc-m1 dc-m6
+printf '%s\n' '<html>not json</html>' >"$mp/mr-106.json"
+run_fix "$mp" "$mr_list_args" merge-read
+if [ "$rc" = 0 ] && [ "$(cat "$out")" = "dc-m1 !101 merged feat/x-m1 $H1 $M1 A Teammate" ] &&
+   grep -qx 'dc-m6 !106: the MR did NOT parse' "$err"
+then pass
+else fail "merge-read: an MR jq cannot read is that bead's did NOT parse: $(cat "$err")"; fi
+
+# A bead bd list names that bd show does not return: the whole read did not run.
+mc=$work/merge-count
+mkdir "$mc"
+cp "$mf/repo.json" "$mf/beads.json" "$mf/mr-101.json" "$mc/"
+list_of "$mc" dc-m1 dc-gone
+run_fix "$mc" "$mr_list_args" merge-read
+expect "merge-read: a list/show count mismatch is the merge read not running" 1 "" \
+  "the merge read did NOT run"
+
+# A failed glab repo view's stderr is relayed, at most three lines, each prefixed
+# `glab repo view: `, ahead of the did NOT run line. It was once dropped.
+mn=$work/merge-norepo
+mkdir "$mn"
+cp "$mf/beads.json" "$mn/"
+lines 'glab: 401 Unauthorized' 'line two' 'line three' 'line four' >"$mn/repo.err"
+list_of "$mn" dc-m1
+run_fix "$mn" "$mr_list_args" merge-read
+expect "merge-read: a failed glab repo view relays its stderr and is the read not running" \
+  1 "" "$(lines 'glab repo view: glab: 401 Unauthorized' 'glab repo view: line two' \
+    'glab repo view: line three' 'the merge read did NOT run')"
+
+# glab repo view exiting 0 with an answer that is not JSON: one line saying why, not jq's own
+# parse error, ahead of the did NOT run line.
+mj=$work/merge-repojson
+mkdir "$mj"
+printf '%s\n' '<html>not json</html>' >"$mj/repo.json"
+run_fix "$mj" "$mr_list_args" merge-read
+expect "merge-read: a repo answer that is not JSON says so and is the read not running" \
+  1 "" "$(lines "glab repo view's answer has no web_url" 'the merge read did NOT run')"
+
+# jq off PATH: said as that, before glab is asked, not as glab's answer having no web_url. The
+# PATH holds only what the script and the glab shim need
+# to get that far, so the case reads the same on a machine whose jq sits beside cat.
+nojq=$(mktemp -d "$work/nojq.XXXXXX")
+for nojq_c in mktemp rm cat; do ln -s "$(command -v "$nojq_c")" "$nojq/$nojq_c"; done
+rc=0
+PATH="$nojq:$bd_fix:$glab_fix" FIX=$mf BD_WANT_LIST=$mr_list_args "$bl" merge-read \
+  </dev/null >"$out" 2>"$err" || rc=$?
+expect "merge-read: jq off PATH says so and is the read not running" \
+  1 "" "$(lines 'jq is not on PATH' 'the merge read did NOT run')"
+
+me=$work/merge-empty
+mkdir "$me"
+cp "$mf/repo.json" "$me/"
+printf '[]\n' >"$me/beads.json"
+list_of "$me"
+run_fix "$me" "$mr_list_args" merge-read
+expect "merge-read: no in_progress beads is an empty answer, not a failure" 0 "" ""
+
+# The assignee is ledger text anyone with access can set, and it is printed last on the row.
+# A backslash-n in it (which `echo` under sh turns into a newline), a real newline and another
+# control character must not start a second, forged row: each becomes `?`. This departs from
+# the inline block, which printed the assignee raw. The assignee carries every separator,
+# embedding, override and isolate character (U+2028-U+202E, U+2066-U+2069) and the implicit
+# marks U+200E, U+200F and U+061C. The MR's source branch is GitLab's text, which a ref name
+# can carry U+2028 and U+202A-U+202E in, so it is cleaned the same way.
+ma=$work/merge-assignee
+mkdir "$ma"
+cp "$mf/repo.json" "$ma/"
+printf '%s\n' "{\"iid\":101,\"state\":\"merged\",
+ \"source_branch\":\"feat/x\\u2028dc-y\\u202e\\u2066\\u200f\\u061c\\nm1\",\"sha\":\"$H1\",
+ \"merge_commit_sha\":\"$M1\",\"squash_commit_sha\":\"\",\"title\":\"feat: one (dc-m1)\",
+ \"description\":\"\"}" >"$ma/mr-101.json"
+printf '%s\n' '[{"id":"dc-m1","status":"in_progress","notes":"!101",
+ "assignee":"Mal\\ndc-x !9 merged b h l Fake\nlory\u0007\u007f\t\u0085\u2028\u202e\u2029\u202a\u202b\u202c\u202d\u2066\u2067\u2068\u2069\u200e\u200f\u061c Q"},
+ {"id":"dc-m2","status":"in_progress",
+  "notes":"https://gitlab.example.invalid/group/proj/-/merge_requests/1\\ndc-x\\0040!1/-/merge_requests/102"}]' \
+  >"$ma/beads.json"
+printf '%s\n' "{\"iid\":102,\"state\":\"merged\",\"source_branch\":\"feat/x\",\"sha\":\"$H2\",
+ \"title\":\"unrelated\",\"description\":\"\"}" >"$ma/mr-102.json"
+list_of "$ma" dc-m1 dc-m2
+run_fix "$ma" "$mr_list_args" merge-read
+expect "merge-read: control, separator and direction characters and backslashes in the assignee, the MR reference or the source branch cannot forge a row" 0 \
+  "dc-m1 !101 merged feat/x?dc-y?????m1 $H1 $M1 Mal?ndc-x !9 merged b h l Fake?lory?????????????????? Q" \
+  'dc-m2 https://gitlab.example.invalid/group/proj/-/merge_requests/1?ndc-x?0040!1/-/merge_requests/102: the MR does not name dc-m2, skipped'
+
+# A dotted ID its MR names exactly lists; one whose MR names it with the dot as any other
+# character does not, so the dot is escaped and not a wildcard.
+md=$work/merge-dotted
+mkdir "$md"
+cp "$mf/repo.json" "$md/"
+printf '%s\n' '[{"id":"dc-m8.1","status":"in_progress","notes":"!108"},
+ {"id":"dc-m8.2","status":"in_progress","notes":"!109"}]' >"$md/beads.json"
+list_of "$md" dc-m8.1 dc-m8.2
+printf '%s\n' "{\"iid\":108,\"state\":\"opened\",\"source_branch\":\"feat/x-m81\",\"sha\":\"$H1\",
+ \"title\":\"fix (dc-m8.1)\",\"description\":\"\"}" >"$md/mr-108.json"
+printf '%s\n' "{\"iid\":109,\"state\":\"opened\",\"source_branch\":\"feat/x-m82\",\"sha\":\"$H2\",
+ \"title\":\"fix (dc-m8X2)\",\"description\":\"\"}" >"$md/mr-109.json"
+run_fix "$md" "$mr_list_args" merge-read
+expect "merge-read: a dotted ID named exactly lists, and its dot is not a wildcard" 0 \
+  "dc-m8.1 !108 opened feat/x-m81 $H1 - -" \
+  'dc-m8.2 !109: the MR does not name dc-m8.2, skipped'
+
+# An assignee bd answers as an empty string, as after `bops release --reason done` clears it,
+# or as only white space, prints `-` like a missing one, as runstate's does, so the last column
+# never goes blank.
+mbl=$work/merge-blank
+mkdir "$mbl"
+cp "$mf/repo.json" "$md/mr-108.json" "$mbl/"
+printf '%s\n' '[{"id":"dc-m8.1","status":"in_progress","assignee":"","notes":"!108"},
+ {"id":"dc-m8.1","status":"in_progress","assignee":" \t\n ","notes":"!108"}]' >"$mbl/beads.json"
+list_of "$mbl" dc-m8.1 dc-m8.1
+run_fix "$mbl" "$mr_list_args" merge-read
+expect "merge-read: an empty or white-space assignee prints -" 0 \
+  "$(printf '%s\n' "dc-m8.1 !108 opened feat/x-m81 $H1 - -" \
+     "dc-m8.1 !108 opened feat/x-m81 $H1 - -")" ""
+
+# Three adjacent beads with one id, as bd answering with one bead more than once gives. mr_rows groups a bead's lines on its position in bd's
+# answer, not on its id, so each is looked up and each prints its own row or drop line. Keyed
+# on the id, the three shared one group: the second's row closed it, the first's miss was
+# discarded with it, and the third was skipped with no row and no drop line.
+mdup=$work/merge-dupid
+mkdir "$mdup"
+cp "$mf/repo.json" "$md/mr-108.json" "$md/mr-109.json" "$mdup/"
+printf '%s\n' '[{"id":"dc-m8.1","status":"in_progress","notes":"!109"},
+ {"id":"dc-m8.1","status":"in_progress","notes":"!108"},
+ {"id":"dc-m8.1","status":"in_progress","notes":"!130"}]' >"$mdup/beads.json"
+list_of "$mdup" dc-m8.1 dc-m8.1 dc-m8.1
+printf '%s\n' "{\"iid\":130,\"state\":\"merged\",\"source_branch\":\"feat/x-m81b\",\"sha\":\"$H2\",
+ \"merge_commit_sha\":\"$M1\",\"title\":\"fix again (dc-m8.1)\",\"description\":\"\"}" \
+  >"$mdup/mr-130.json"
+run_fix "$mdup" "$mr_list_args" merge-read
+expect "merge-read: adjacent beads with one id are looked up one by one, none skipped" 0 \
+  "$(printf '%s\n' "dc-m8.1 !108 opened feat/x-m81 $H1 - -" \
+     "dc-m8.1 !130 merged feat/x-m81b $H2 $M1 -")" \
+  'dc-m8.1 !109: the MR does not name dc-m8.1, skipped'
+
+# The fallback (decided 2026-10-10 by the owner): the references are tried last to first, and the first whose MR names the bead is taken.
+# dc-m9: its own URL, then a later bare !111 naming another bead's MR; !110 is still found.
+# dc-m10: that other bead, on !111.
+# dc-m11: no MR names it. Every reference tried is reported, last first, and its own URL to
+#         !113 followed by a bare !113 is one lookup, so one line, under the later spelling.
+# dc-m12: the later reference's lookup fails. The read does not fall back past a lookup that
+#         did not run, so the earlier !115, which names the bead, is not taken.
+mb=$work/merge-fallback
+mkdir "$mb"
+cp "$mf/repo.json" "$mb/"
+cp "$mf/mr-106.err" "$mb/mr-116.err"
+printf '%s\n' "[{\"id\":\"dc-m9\",\"status\":\"in_progress\",\"assignee\":\"A Teammate\",
+  \"notes\":\"MR: $url/-/merge_requests/110\",
+  \"comments\":[{\"id\":\"c9\",\"issue_id\":\"dc-m9\",\"author\":\"A Teammate\",
+   \"text\":\"rebased onto !111\",\"created_at\":\"2026-10-14T02:00:00Z\"}]},
+ {\"id\":\"dc-m10\",\"status\":\"in_progress\",\"notes\":\"!111\"},
+ {\"id\":\"dc-m11\",\"status\":\"in_progress\",
+  \"notes\":\"MR: $url/-/merge_requests/113, then !113; counterpart other-repo !114\"},
+ {\"id\":\"dc-m12\",\"status\":\"in_progress\",\"notes\":\"!115, then !116\"}]" \
+  >"$mb/beads.json"
+list_of "$mb" dc-m9 dc-m10 dc-m11 dc-m12
+printf '%s\n' "{\"iid\":110,\"state\":\"opened\",\"source_branch\":\"feat/x-m9\",\"sha\":\"$H1\",
+ \"title\":\"fix (dc-m9)\",\"description\":\"\"}" >"$mb/mr-110.json"
+printf '%s\n' "{\"iid\":111,\"state\":\"merged\",\"source_branch\":\"feat/x-m10\",\"sha\":\"$H2\",
+ \"merge_commit_sha\":\"$M1\",\"title\":\"fix (dc-m10)\",\"description\":\"\"}" \
+  >"$mb/mr-111.json"
+printf '%s\n' "{\"iid\":113,\"state\":\"opened\",\"source_branch\":\"feat/y\",\"sha\":\"$H3\",
+ \"title\":\"unrelated\",\"description\":\"\"}" >"$mb/mr-113.json"
+printf '%s\n' "{\"iid\":114,\"state\":\"opened\",\"source_branch\":\"feat/z\",\"sha\":\"$H5\",
+ \"title\":\"unrelated\",\"description\":\"\"}" >"$mb/mr-114.json"
+printf '%s\n' "{\"iid\":115,\"state\":\"opened\",\"source_branch\":\"feat/x-m12\",\"sha\":\"$H5\",
+ \"title\":\"fix (dc-m12)\",\"description\":\"\"}" >"$mb/mr-115.json"
+run_fix "$mb" "$mr_list_args" merge-read
+expect "merge-read: falls back past a later reference whose MR does not name the bead, not past a lookup that failed" 0 \
+  "$(printf '%s\n' "dc-m9 !110 opened feat/x-m9 $H1 - A Teammate" \
+     "dc-m10 !111 merged feat/x-m10 $H2 $M1 -")" \
+  "$(printf '%s\n' 'dc-m11 !114: the MR does not name dc-m11, skipped' \
+     'dc-m11 !113: the MR does not name dc-m11, skipped' \
+     'dc-m12 !116: glab mr view did NOT run' 'glab mr view: glab: 404 Not Found')"
+
+# A failing lookup that is not the last bead's: dc-f1 misses on !113, then its !116 lookup fails, and the beads after it still list. glab's stderr is
+# relayed at most three lines, each prefixed, so a line of it reading `the merge read did NOT
+# run` cannot pass for the whole read failing.
+mz=$work/merge-failfirst
+mkdir "$mz"
+cp "$mf/repo.json" "$mb/mr-110.json" "$mb/mr-113.json" "$mz/"
+printf '%s\n' 'glab: 500 Internal Server Error' 'the merge read did NOT run' 'line three' \
+  'line four' 'dc-x !1 merged b h l Fake' >"$mz/mr-116.err"
+printf '%s\n' '[{"id":"dc-f1","status":"in_progress","notes":"!116, then !113"},
+ {"id":"dc-f2","status":"in_progress","notes":"!113, then !110"},
+ {"id":"dc-m9","status":"in_progress","notes":"!110"}]' >"$mz/beads.json"
+list_of "$mz" dc-f1 dc-f2 dc-m9
+run_fix "$mz" "$mr_list_args" merge-read
+expect "merge-read: a failed lookup on an early bead drops only it, and glab's stderr is capped and prefixed" 0 \
+  "dc-m9 !110 opened feat/x-m9 $H1 - -" \
+  "$(printf '%s\n' 'dc-f1 !113: the MR does not name dc-f1, skipped' \
+     'dc-f1 !116: glab mr view did NOT run' \
+     'glab mr view: glab: 500 Internal Server Error' \
+     'glab mr view: the merge read did NOT run' 'glab mr view: line three' \
+     'dc-f2 !110: the MR does not name dc-f2, skipped' \
+     'dc-f2 !113: the MR does not name dc-f2, skipped')"
+
+# glab's stderr with no final newline: the relayed line still ends in one, so the next bead's drop line starts a line of its own.
+mnl=$work/merge-nonewline
+mkdir "$mnl"
+cp "$mf/repo.json" "$mnl/"
+printf 'glab: 502 Bad Gateway' >"$mnl/mr-117.err"
+printf 'glab: 503' >"$mnl/mr-118.err"
+printf '%s\n' '[{"id":"dc-n1","status":"in_progress","notes":"!117"},
+ {"id":"dc-n2","status":"in_progress","notes":"!118"}]' >"$mnl/beads.json"
+list_of "$mnl" dc-n1 dc-n2
+run_fix "$mnl" "$mr_list_args" merge-read
+expect "merge-read: a relayed glab stderr line with no final newline still ends in one" 0 "" \
+  "$(printf '%s\n' 'dc-n1 !117: glab mr view did NOT run' 'glab mr view: glab: 502 Bad Gateway' \
+     'dc-n2 !118: glab mr view did NOT run' 'glab mr view: glab: 503')"
+
+# merge-read relays glab mr view's stderr through relay_err too, so a carriage return, an
+# escape, a tab, U+2028 and a backslash each print as `?`.
+mesc=$work/merge-escape
+mkdir "$mesc"
+cp "$mf/repo.json" "$mesc/"
+printf 'glab: \r\033[2K404\t\342\200\250x\\n\n' >"$mesc/mr-119.err"
+printf '%s\n' '[{"id":"dc-e1","status":"in_progress","notes":"!119"}]' >"$mesc/beads.json"
+list_of "$mesc" dc-e1
+run_fix "$mesc" "$mr_list_args" merge-read
+expect "merge-read: a relayed byte outside printable ASCII, or a backslash, prints as ?" 0 "" \
+  "$(printf '%s\n' 'dc-e1 !119: glab mr view did NOT run' 'glab mr view: glab: ??[2K404????x?n')"
+
+# The bead id prints through clean on every drop line too, as runstate's does, and goes into the
+# MR-names-the-bead test with every regular expression metacharacter escaped. bd stamps ids, so
+# only an import or a crafted Dolt row reaches this. No such id gets past bd_fetch's shape
+# check, so the clean and the wide escaping are defence in depth that no case here reaches;
+# only the `.` escape is still tested (dc-m4.1 above). The ids tried: an escape and U+2028, two ids that clean to the same text, and ids holding `+`, `(` and `[`. Each case is
+# the whole read failing closed. No beads.json, so a bd show call would fail with a stderr
+# line of its own and the exact stderr pins that none was made.
+for n in rawid collide regex; do
+  mkdir "$work/merge-$n"
+  cp "$mf/repo.json" "$work/merge-$n/"
+done
+list_of "$work/merge-rawid" "$(printf 'dc-i1\033\342\200\250x')" \
+  "$(printf 'dc-i2\033\342\200\250x')"
+list_of "$work/merge-collide" "$(printf 'dc-k\033x')" "$(printf 'dc-k\342\200\250x')"
+list_of "$work/merge-regex" dc-q+1 dc-p+1 'dc-g(1[x]'
+for c in "rawid:control and separator characters in listed ids" \
+         "collide:listed ids that clean alike" \
+         "regex:regular-expression metacharacters in listed ids"; do
+  run_fix "$work/merge-${c%%:*}" "$mr_list_args" merge-read
+  expect "merge-read: ${c#*:} are did NOT run, not a partial answer" 1 "" \
+    "$(lines "$shape_err" 'the merge read did NOT run')"
+done
+
+# bd show failing (here, no beads.json for the shim to answer from): the whole read did not run.
+ms=$work/merge-showfail
+mkdir "$ms"
+cp "$mf/repo.json" "$ms/"
+list_of "$ms" dc-m1
+run_fix "$ms" "$mr_list_args" merge-read
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ "$(tail -1 "$err")" = "the merge read did NOT run" ]
+then pass
+else fail "merge-read: bd show failing: want exit 1 and did NOT run, got $rc: $(cat "$err")"; fi
+
+R0=loop-run:20261015T150721Z-100
+R1=loop-run:20261014T100000Z-201
+R2=loop-run:20261014T110000Z-302
+of=$work/other-fix
+mkdir "$of"
+# o1: claimed and dispatched at one created_at, dispatched first in the array: claimed sorts
+#     first, so running. o2: claimed only. o3: an older note-line claim, then comments up to
+#     an mr: entry. o4: released. o5: this run's own. o6: claimed by R1, released, claimed by
+#     R2, so R2's. o7: R1's claim with R1's label gone. o8: stale.
+cat >"$of/beads.json" <<EOF
+[
+ {"id":"dc-o1","status":"in_progress","labels":["bead-loop","$R1"],"comments":[
+  {"text":"$R1 dispatched: feat/x-o1 model=inherited","created_at":"2026-10-14T10:05:00Z"},
+  {"text":"$R1 claimed: feat/x-o1","created_at":"2026-10-14T10:05:00Z"}]},
+ {"id":"dc-o2","status":"in_progress","labels":["$R1"],"comments":[
+  {"text":"$R1 claimed: feat/x-o2","created_at":"2026-10-14T10:06:00Z"}]},
+ {"id":"dc-o3","status":"in_progress","labels":["$R2"],"notes":"$R2 claimed: feat/x-o3",
+  "comments":[
+  {"text":"$R2 dispatched: feat/x-o3 model=inherited","created_at":"2026-10-14T11:01:00Z"},
+  {"text":"$R2 handed back: dc-o3 | MR opened","created_at":"2026-10-14T11:30:00Z"},
+  {"text":"$R2 mr: $url/-/merge_requests/301","created_at":"2026-10-14T11:31:00Z"}]},
+ {"id":"dc-o4","status":"in_progress","labels":["$R2"],"comments":[
+  {"text":"$R2 claimed: feat/x-o4","created_at":"2026-10-14T11:02:00Z"},
+  {"text":"$R2 released: held, loop stopped","created_at":"2026-10-14T11:40:00Z"}]},
+ {"id":"dc-o5","status":"in_progress","labels":["$R0"],"comments":[
+  {"text":"$R0 claimed: feat/x-o5","created_at":"2026-10-15T15:10:00Z"}]},
+ {"id":"dc-o6","status":"in_progress","labels":["$R1","$R2"],"comments":[
+  {"text":"$R1 claimed: feat/x-o6","created_at":"2026-10-14T10:07:00Z"},
+  {"text":"$R1 released: stale check did not run","created_at":"2026-10-14T10:08:00Z"},
+  {"text":"$R2 claimed: feat/x-o6","created_at":"2026-10-14T11:03:00Z"}]},
+ {"id":"dc-o7","status":"in_progress","labels":["bead-loop"],"comments":[
+  {"text":"$R1 claimed: feat/x-o7","created_at":"2026-10-14T10:09:00Z"}]},
+ {"id":"dc-o8","status":"in_progress","labels":["$R1"],"comments":[
+  {"text":"$R1 claimed: feat/x-o8","created_at":"2026-10-14T10:10:00Z"},
+  {"text":"$R1 stale: remote refs/heads/feat/x-o8","created_at":"2026-10-14T10:11:00Z"}]}
+]
+EOF
+list_of "$of" dc-o1 dc-o2 dc-o3 dc-o4 dc-o5 dc-o6 dc-o7 dc-o8
+
+run_bl other-runs
+if [ "$rc" = 2 ]; then pass; else fail "other-runs with no argument: want exit 2, got $rc"; fi
+
+run_fix "$of" "$or_list_args" other-runs "$R0"
+expect "other-runs: two other labels, a released bead dropped, this run's own label excluded" 0 \
+  "$(printf '%s\n' "$R1 dc-o1 running" "$R1 dc-o2 claimed" "$R2 dc-o3 mr" "$R2 dc-o6 claimed" \
+     "other-run $R1 running=1 claimed=1 mr=0 stranded=0" \
+     "other-run $R2 running=0 claimed=1 mr=1 stranded=0" \
+     'other runs read: 2 labels listed')" ""
+
+oz=$work/other-zero
+mkdir "$oz"
+cp "$of/beads.json" "$oz/"
+list_of "$oz" dc-o5 dc-o7
+run_fix "$oz" "$or_list_args" other-runs "$R0"
+expect "other-runs: zero other runs still prints the 0 labels listed line" 0 \
+  'other runs read: 0 labels listed' ""
+
+oe=$work/other-empty
+mkdir "$oe"
+printf '[]\n' >"$oe/beads.json"
+list_of "$oe"
+run_fix "$oe" "$or_list_args" other-runs "$R0"
+expect "other-runs: no labelled in_progress beads is 0 labels listed" 0 \
+  'other runs read: 0 labels listed' ""
+
+oc=$work/other-count
+mkdir "$oc"
+cp "$of/beads.json" "$oc/"
+list_of "$oc" dc-o1 dc-gone
+run_fix "$oc" "$or_list_args" other-runs "$R0"
+expect "other-runs: a list/show count mismatch did NOT read" 1 "" "other runs did NOT read"
+
+# Claimed, dispatched and handed back with no mr: entry is neither running, claimed nor mr,
+# so the bead is dropped and counts nowhere, and its label gets no other-run line.
+oh=$work/other-handback
+mkdir "$oh"
+printf '%s\n' "[{\"id\":\"dc-o10\",\"status\":\"in_progress\",\"labels\":[\"$R1\"],\"comments\":[
+ {\"text\":\"$R1 claimed: feat/x-o10\",\"created_at\":\"2026-10-14T10:00:00Z\"},
+ {\"text\":\"$R1 dispatched: feat/x-o10 model=inherited\",\"created_at\":\"2026-10-14T10:01:00Z\"},
+ {\"text\":\"$R1 handed back: dc-o10 | review not converged\",
+  \"created_at\":\"2026-10-14T10:30:00Z\"}]}]" >"$oh/beads.json"
+list_of "$oh" dc-o10
+run_fix "$oh" "$or_list_args" other-runs "$R0"
+expect "other-runs: a hand-back with no mr: entry is dropped, with no other-run line" 0 \
+  'other runs read: 0 labels listed' ""
+
+# The bead id is ledger-held, and SKILL.md reads these lines, so it prints through clean. An
+# escape and U+2028 in it, as merge-read's case uses, fail bd_fetch's shape check first, so the read fails closed
+# and the clean is defence in depth no case reaches. No beads.json, as in merge-read's cases.
+oi=$work/other-rawid
+mkdir "$oi"
+list_of "$oi" "$(printf 'dc-o\033\342\200\250x')"
+run_fix "$oi" "$or_list_args" other-runs "$R0"
+expect "other-runs: control and separator characters in a listed id are did NOT read" 1 "" \
+  "$(lines "$shape_err" 'other runs did NOT read')"
+
+# bd show failing: did NOT read.
+osf=$work/other-showfail
+mkdir "$osf"
+list_of "$osf" dc-o1
+run_fix "$osf" "$or_list_args" other-runs "$R0"
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ "$(tail -1 "$err")" = "other runs did NOT read" ]
+then pass
+else fail "other-runs: bd show failing: want exit 1 and did NOT read, got $rc: $(cat "$err")"; fi
+
+# The counts match but the main jq program fails (notes that are not a string): did NOT read,
+# and exit 1, not a silent empty answer.
+oj=$work/other-jq
+mkdir "$oj"
+printf '%s\n' '[{"id":"dc-o9","status":"in_progress","labels":[],"notes":5}]' >"$oj/beads.json"
+list_of "$oj" dc-o9
+run_fix "$oj" "$or_list_args" other-runs "$R0"
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ "$(tail -1 "$err")" = "other runs did NOT read" ]
+then pass
+else fail "other-runs: a jq failure after the count matched: want exit 1 and did NOT read, got $rc: $(cat "$err")"; fi
+
+run_fix "$of" "$or_list_args" other-runs 'loop-run:20261015T150721Z-1x'
+expect "other-runs: a malformed label reads nothing" 1 "" \
+  "$(printf '%s\n' 'run label is empty or malformed' 'other runs did NOT read')"
+
+run_fix "$of" "$or_list_args" other-runs ''
+expect "other-runs: an empty label reads nothing" 1 "" \
+  "$(printf '%s\n' 'run label is empty or malformed' 'other runs did NOT read')"
+
+# bd list failing (here, no list.json for the shim to answer from): did NOT read.
+olf=$work/other-listfail
+mkdir "$olf"
+cp "$of/beads.json" "$olf/"
+run_fix "$olf" "$or_list_args" other-runs "$R0"
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ "$(tail -1 "$err")" = "other runs did NOT read" ]
+then pass
+else fail "other-runs: bd list failing: want exit 1 and did NOT read, got $rc: $(cat "$err")"; fi
+
+# Claimed, released and claimed again under one run: the span runs from the last claim
+# (rindex), so the earlier release does not drop the bead. The entry with nothing after the
+# label has no name, and the shared span must still read it.
+orc=$work/other-reclaim
+mkdir "$orc"
+printf '%s\n' "[{\"id\":\"dc-o11\",\"status\":\"in_progress\",\"labels\":[\"$R1\"],\"comments\":[
+ {\"text\":\"$R1 claimed: feat/x-o11\",\"created_at\":\"2026-10-14T10:00:00Z\"},
+ {\"text\":\"$R1 \",\"created_at\":\"2026-10-14T10:00:30Z\"},
+ {\"text\":\"$R1 released: stale check did not run\",\"created_at\":\"2026-10-14T10:01:00Z\"},
+ {\"text\":\"$R1 claimed: feat/x-o11\",\"created_at\":\"2026-10-14T10:02:00Z\"},
+ {\"text\":\"$R1 dispatched: feat/x-o11 model=inherited\",
+  \"created_at\":\"2026-10-14T10:03:00Z\"}]}]" >"$orc/beads.json"
+list_of "$orc" dc-o11
+run_fix "$orc" "$or_list_args" other-runs "$R0"
+expect "other-runs: a re-claim under the same run reads from the last claim" 0 \
+  "$(printf '%s\n' "$R1 dc-o11 running" "other-run $R1 running=1 claimed=0 mr=0 stranded=0" \
+     'other runs read: 1 labels listed')" ""
+
+# A claim that stopped between its compare-and-set and its claimed: entry leaves the bead
+# in_progress with the run's label and no entry of that run that makes a runstate tag. With no
+# claimed entry to name the run, other-runs takes the one loop-run label on the bead, if it is
+# not this run's, and lists the bead stranded. s1: label only.
+# s2: an mr-list entry, which makes no tag. s3: two run labels, so no one run. s4: this run's
+# own. s5: R1 claimed and released, its label gone, R2's label and no R2 entry, so R2's. s6:
+# a stale entry, which makes a tag. s7: a loop-run label of the wrong shape.
+ost=$work/other-stranded
+mkdir "$ost"
+printf '%s\n' "[
+ {\"id\":\"dc-s1\",\"status\":\"in_progress\",\"labels\":[\"$R1\"]},
+ {\"id\":\"dc-s2\",\"status\":\"in_progress\",\"labels\":[\"bead-loop\",\"$R2\"],\"comments\":[
+  {\"text\":\"$R2 mr-list: ran\",\"created_at\":\"2026-10-14T11:00:00Z\"}]},
+ {\"id\":\"dc-s3\",\"status\":\"in_progress\",\"labels\":[\"$R1\",\"$R2\"]},
+ {\"id\":\"dc-s4\",\"status\":\"in_progress\",\"labels\":[\"$R0\"]},
+ {\"id\":\"dc-s5\",\"status\":\"in_progress\",\"labels\":[\"$R2\"],\"comments\":[
+  {\"text\":\"$R1 claimed: feat/x-s5\",\"created_at\":\"2026-10-14T10:00:00Z\"},
+  {\"text\":\"$R1 released: stale check did not run\",\"created_at\":\"2026-10-14T10:01:00Z\"}]},
+ {\"id\":\"dc-s6\",\"status\":\"in_progress\",\"labels\":[\"$R1\"],\"comments\":[
+  {\"text\":\"$R1 stale: remote refs/heads/feat/x-s6\",\"created_at\":\"2026-10-14T10:02:00Z\"}]},
+ {\"id\":\"dc-s7\",\"status\":\"in_progress\",\"labels\":[\"loop-run:junk\"]}]" >"$ost/beads.json"
+list_of "$ost" dc-s1 dc-s2 dc-s3 dc-s4 dc-s5 dc-s6 dc-s7
+run_fix "$ost" "$or_list_args" other-runs "$R0"
+expect "other-runs: a bead with its run's label and no entry of that run is stranded" 0 \
+  "$(printf '%s\n' "$R1 dc-s1 stranded" "$R2 dc-s2 stranded" "$R2 dc-s5 stranded" \
+     "other-run $R1 running=0 claimed=0 mr=0 stranded=1" \
+     "other-run $R2 running=0 claimed=0 mr=0 stranded=2" \
+     'other runs read: 2 labels listed')" ""
+
+# A bead carrying bops:landing, which `bops release --reason done` adds, is no longer in flight
+# under its run, so it is never running, claimed or stranded: it lists mr where its run has an
+# mr: entry for it, as a hand-back the loop landed through bops does, and is dropped otherwise,
+# as one a human landed by hand is. Its MR, which bops land records on the bead, still blocks
+# through the merge read's opened rows. l1: dispatched, no
+# hand-back. l2: claimed only. l3: handed back with an mr: entry. l4: label only. l5: as l1,
+# with no bops:landing, so still running.
+ola=$work/other-landing
+mkdir "$ola"
+printf '%s\n' "[
+ {\"id\":\"dc-l1\",\"status\":\"in_progress\",\"labels\":[\"$R1\",\"bops:landing\"],\"comments\":[
+  {\"text\":\"$R1 claimed: feat/x-l1\",\"created_at\":\"2026-10-14T10:00:00Z\"},
+  {\"text\":\"$R1 dispatched: feat/x-l1 model=inherited\",\"created_at\":\"2026-10-14T10:01:00Z\"}]},
+ {\"id\":\"dc-l2\",\"status\":\"in_progress\",\"labels\":[\"$R1\",\"bops:landing\"],\"comments\":[
+  {\"text\":\"$R1 claimed: feat/x-l2\",\"created_at\":\"2026-10-14T10:02:00Z\"}]},
+ {\"id\":\"dc-l3\",\"status\":\"in_progress\",\"labels\":[\"bops:landing\",\"$R1\"],\"comments\":[
+  {\"text\":\"$R1 claimed: feat/x-l3\",\"created_at\":\"2026-10-14T10:03:00Z\"},
+  {\"text\":\"$R1 dispatched: feat/x-l3 model=inherited\",\"created_at\":\"2026-10-14T10:04:00Z\"},
+  {\"text\":\"$R1 handed back: dc-l3 | MR 9 opened\",\"created_at\":\"2026-10-14T10:05:00Z\"},
+  {\"text\":\"$R1 mr: $url/-/merge_requests/9\",\"created_at\":\"2026-10-14T10:06:00Z\"}]},
+ {\"id\":\"dc-l4\",\"status\":\"in_progress\",\"labels\":[\"$R2\",\"bops:landing\"]},
+ {\"id\":\"dc-l5\",\"status\":\"in_progress\",\"labels\":[\"$R1\"],\"comments\":[
+  {\"text\":\"$R1 claimed: feat/x-l5\",\"created_at\":\"2026-10-14T10:07:00Z\"},
+  {\"text\":\"$R1 dispatched: feat/x-l5 model=inherited\",\"created_at\":\"2026-10-14T10:08:00Z\"}]}]" \
+  >"$ola/beads.json"
+list_of "$ola" dc-l1 dc-l2 dc-l3 dc-l4 dc-l5
+run_fix "$ola" "$or_list_args" other-runs "$R0"
+expect "other-runs: a bops:landing bead is never running, claimed or stranded, and is mr only with an mr: entry" 0 \
+  "$(printf '%s\n' "$R1 dc-l3 mr" "$R1 dc-l5 running" \
+     "other-run $R1 running=1 claimed=0 mr=1 stranded=0" \
+     'other runs read: 1 labels listed')" ""
+
+# Every caller reaches the two reads through these sections, and no inline copy is left.
+if grep -q "bin/bead-loop' merge-read" "$skill" && grep -q "bin/bead-loop' other-runs '" "$skill"
+then pass
+else fail "SKILL.md does not call bead-loop merge-read and bead-loop other-runs"; fi
+if grep -q -e 'merged\.XXXXXX' -e 'otherruns\.XXXXXX' "$skill"; then
+  fail "SKILL.md still carries the merge read's or other runs' inline block"
+else pass; fi
+
+# ---- closed-mrs --------------------------------------------------------------------------------
+# Decided 2026-10-16 by the owner: when a bead this run marked mr closes mid-wait, look up its MR
+# with glab mr view and count merged as merged; a bead closed by hand with its MR still open
+# keeps blocking; the merge read is not widened to closed beads. So closed-mrs is its own read:
+# the closed beads carrying the run's label whose span, from the run's last claimed entry, holds
+# an mr: entry, each looked up from those entries alone, last first, as merge-read looks up its
+# references. Same shims and row shape as merge-read.
+CR=loop-run:20261016T090000Z-400
+cm_list_args="list --label $CR --status closed --limit 0 --json"
+cf=$work/closed-fix
+mkdir "$cf"
+cp "$mf/repo.json" "$mf/mr-106.err" "$cf/"
+# c1: this run's mr: entry, MR merged; a bare `MR: !999` comment is no entry and is not read.
+# c2: closed by hand, its MR still opened: a row, opened, so it keeps blocking.
+# c3: only another run's mr: entry. c4: this run's mr: entry before a later claim, so outside
+#     the span. c5: two mr: entries, the later one (with handback-mrs' suffix) to an MR that
+#     does not name the bead, so the earlier one is taken. c6: glab mr view fails. c7: its one
+#     mr: entry names another repo's MR, so nothing to look up. c1 also carries a run-labelled
+#     entry that is not mr: (`note: see !998`, no fixture): read, it would be tried first and
+#     fail, dropping c1. c8: listed, but bd show answers in_progress, as for a bead reopened
+#     between the two calls: no row, though its MR is merged and names it.
+cat >"$cf/beads.json" <<EOF
+[
+ {"id":"dc-c1","status":"closed","assignee":"A Teammate","labels":["$CR"],"comments":[
+  {"text":"$CR claimed: feat/x-c1","created_at":"2026-10-16T09:01:00Z"},
+  {"text":"$CR mr: $url/-/merge_requests/201","created_at":"2026-10-16T09:30:00Z"},
+  {"text":"$CR note: see !998","created_at":"2026-10-16T09:30:30Z"},
+  {"text":"MR: !999","created_at":"2026-10-16T09:31:00Z"}]},
+ {"id":"dc-c2","status":"closed","labels":["$CR"],"comments":[
+  {"text":"$CR claimed: feat/x-c2","created_at":"2026-10-16T09:02:00Z"},
+  {"text":"$CR mr: $url/-/merge_requests/202","created_at":"2026-10-16T09:32:00Z"}]},
+ {"id":"dc-c3","status":"closed","labels":["$CR","$R1"],"comments":[
+  {"text":"$CR claimed: feat/x-c3","created_at":"2026-10-16T09:03:00Z"},
+  {"text":"$R1 mr: $url/-/merge_requests/203","created_at":"2026-10-16T09:33:00Z"}]},
+ {"id":"dc-c4","status":"closed","labels":["$CR"],"comments":[
+  {"text":"$CR claimed: feat/x-c4","created_at":"2026-10-16T09:04:00Z"},
+  {"text":"$CR mr: $url/-/merge_requests/204","created_at":"2026-10-16T09:34:00Z"},
+  {"text":"$CR claimed: feat/x-c4","created_at":"2026-10-16T09:40:00Z"}]},
+ {"id":"dc-c5","status":"closed","assignee":"B Teammate","labels":["$CR"],"comments":[
+  {"text":"$CR claimed: feat/x-c5","created_at":"2026-10-16T09:05:00Z"},
+  {"text":"$CR mr: $url/-/merge_requests/205","created_at":"2026-10-16T09:35:00Z"},
+  {"text":"$CR mr: $url/-/merge_requests/113 merged before hand-back",
+   "created_at":"2026-10-16T09:36:00Z"}]},
+ {"id":"dc-c6","status":"closed","labels":["$CR"],"notes":"$CR claimed: feat/x-c6\n$CR mr: !106"},
+ {"id":"dc-c7","status":"closed","labels":["$CR"],"comments":[
+  {"text":"$CR claimed: feat/x-c7","created_at":"2026-10-16T09:07:00Z"},
+  {"text":"$CR mr: https://gitlab.example.invalid/other/proj/-/merge_requests/7",
+   "created_at":"2026-10-16T09:37:00Z"}]},
+ {"id":"dc-c8","status":"in_progress","labels":["$CR"],"comments":[
+  {"text":"$CR claimed: feat/x-c8","created_at":"2026-10-16T09:08:00Z"},
+  {"text":"$CR mr: $url/-/merge_requests/208","created_at":"2026-10-16T09:38:00Z"}]}
+]
+EOF
+list_of "$cf" --status closed dc-c1 dc-c2 dc-c3 dc-c4 dc-c5 dc-c6 dc-c7 dc-c8
+cp "$mb/mr-113.json" "$cf/"
+printf '%s\n' "{\"iid\":201,\"state\":\"merged\",\"source_branch\":\"feat/x-c1\",\"sha\":\"$H1\",
+ \"merge_commit_sha\":\"$M1\",\"squash_commit_sha\":\"\",\"title\":\"fix: one (dc-c1)\",
+ \"description\":\"\"}" >"$cf/mr-201.json"
+printf '%s\n' "{\"iid\":202,\"state\":\"opened\",\"source_branch\":\"feat/x-c2\",\"sha\":\"$H2\",
+ \"merge_commit_sha\":null,\"squash_commit_sha\":null,\"title\":\"fix: two (dc-c2)\",
+ \"description\":null}" >"$cf/mr-202.json"
+printf '%s\n' "{\"iid\":205,\"state\":\"merged\",\"source_branch\":\"feat/x-c5\",\"sha\":\"$H5\",
+ \"merge_commit_sha\":null,\"squash_commit_sha\":\"$S2\",\"title\":\"fix: five (dc-c5)\",
+ \"description\":\"\"}" >"$cf/mr-205.json"
+printf '%s\n' "{\"iid\":208,\"state\":\"merged\",\"source_branch\":\"feat/x-c8\",\"sha\":\"$H1\",
+ \"merge_commit_sha\":\"$M1\",\"squash_commit_sha\":\"\",\"title\":\"fix: eight (dc-c8)\",
+ \"description\":\"\"}" >"$cf/mr-208.json"
+
+run_bl closed-mrs
+if [ "$rc" = 2 ]; then pass; else fail "closed-mrs with no argument: want exit 2, got $rc"; fi
+
+run_fix "$cf" "$cm_list_args" closed-mrs "$CR"
+expect "closed-mrs: this run's mr: entries in the span only, last first, merged and opened rows, a failed lookup dropped" 0 \
+  "$(printf '%s\n' "dc-c1 !201 merged feat/x-c1 $H1 $M1 A Teammate" \
+     "dc-c2 !202 opened feat/x-c2 $H2 - -" \
+     "dc-c5 !205 merged feat/x-c5 $H5 $S2 B Teammate")" \
+  "$(printf '%s\n' 'dc-c6 !106: glab mr view did NOT run' 'glab mr view: glab: 404 Not Found')"
+# dc-c5's miss on !113 prints nothing: a bead that finds a row discards its earlier misses, as
+# merge-read does.
+# Every lookup above is one of the shim's MRs, so !999, !203 and !204, which have no fixture,
+# were never asked for: the shim would have failed them with `did NOT run` lines.
+
+# Two edges. c9: an mr: entry and no claimed entry at all, so
+# the span is the whole bead and the entry is read. c10: one MR named twice, as !210 and later as
+# its URL, which does not name the bead: one lookup, so one miss line, for the later reference.
+cx=$work/closed-edges
+mkdir "$cx"
+cp "$mf/repo.json" "$cx/"
+cat >"$cx/beads.json" <<EOF
+[
+ {"id":"dc-c9","status":"closed","assignee":"A Teammate","labels":["$CR"],"comments":[
+  {"text":"$CR mr: !209","created_at":"2026-10-16T09:39:00Z"}]},
+ {"id":"dc-c10","status":"closed","labels":["$CR"],"comments":[
+  {"text":"$CR claimed: feat/x-c10","created_at":"2026-10-16T09:10:00Z"},
+  {"text":"$CR mr: !210","created_at":"2026-10-16T09:40:00Z"},
+  {"text":"$CR mr: $url/-/merge_requests/210","created_at":"2026-10-16T09:41:00Z"}]}
+]
+EOF
+list_of "$cx" --status closed dc-c9 dc-c10
+printf '%s\n' "{\"iid\":209,\"state\":\"merged\",\"source_branch\":\"feat/x-c9\",\"sha\":\"$H1\",
+ \"merge_commit_sha\":\"$M1\",\"squash_commit_sha\":\"\",\"title\":\"fix: nine (dc-c9)\",
+ \"description\":\"\"}" >"$cx/mr-209.json"
+printf '%s\n' "{\"iid\":210,\"state\":\"merged\",\"source_branch\":\"feat/x-c10\",\"sha\":\"$H2\",
+ \"merge_commit_sha\":\"$M1\",\"squash_commit_sha\":\"\",\"title\":\"fix: ten\",
+ \"description\":\"\"}" >"$cx/mr-210.json"
+run_fix "$cx" "$cm_list_args" closed-mrs "$CR"
+expect "closed-mrs: an mr: entry with no claimed entry is read; one MR named twice is looked up once" 0 \
+  "dc-c9 !209 merged feat/x-c9 $H1 $M1 A Teammate" \
+  "dc-c10 $url/-/merge_requests/210: the MR does not name dc-c10, skipped"
+
+# closed-mrs groups on the bead's position too: two adjacent beads with one id each get their own lookup.
+cdup=$work/closed-dupid
+mkdir "$cdup"
+cp "$mf/repo.json" "$cx/mr-209.json" "$cdup/"
+cat >"$cdup/beads.json" <<EOF
+[
+ {"id":"dc-c9","status":"closed","labels":["$CR"],"comments":[
+  {"text":"$CR mr: !209","created_at":"2026-10-16T09:39:00Z"}]},
+ {"id":"dc-c9","status":"closed","labels":["$CR"],"comments":[
+  {"text":"$CR mr: !211","created_at":"2026-10-16T09:42:00Z"}]}
+]
+EOF
+list_of "$cdup" --status closed dc-c9 dc-c9
+printf '%s\n' "{\"iid\":211,\"state\":\"opened\",\"source_branch\":\"feat/x-c9b\",\"sha\":\"$H2\",
+ \"merge_commit_sha\":null,\"squash_commit_sha\":null,\"title\":\"fix: nine again (dc-c9)\",
+ \"description\":\"\"}" >"$cdup/mr-211.json"
+run_fix "$cdup" "$cm_list_args" closed-mrs "$CR"
+expect "closed-mrs: two adjacent beads with one id are looked up one by one, neither skipped" 0 \
+  "$(printf '%s\n' "dc-c9 !209 merged feat/x-c9 $H1 $M1 -" "dc-c9 !211 opened feat/x-c9b $H2 - -")" \
+  ""
+
+# The bead id prints through clean on closed-mrs' drop lines, as on merge-read's, behind
+# bd_fetch's shape check, which fails this id's read closed first, so no case reaches the clean. No beads.json, as in merge-read's cases.
+ci=$work/closed-rawid
+mkdir "$ci"
+cp "$mf/repo.json" "$ci/"
+list_of "$ci" --status closed "$(printf 'dc-c\033\342\200\250x')"
+run_fix "$ci" "$cm_list_args" closed-mrs "$CR"
+expect "closed-mrs: control and separator characters in a listed id are did NOT run" 1 "" \
+  "$(lines "$shape_err" 'the closed-MR read did NOT run')"
+
+ce=$work/closed-empty
+mkdir "$ce"
+cp "$mf/repo.json" "$ce/"
+printf '[]\n' >"$ce/beads.json"
+list_of "$ce" --status closed
+run_fix "$ce" "$cm_list_args" closed-mrs "$CR"
+expect "closed-mrs: no closed beads with the label is an empty answer, not a failure" 0 "" ""
+
+cc=$work/closed-count
+mkdir "$cc"
+cp "$cf/repo.json" "$cf/beads.json" "$cc/"
+list_of "$cc" --status closed dc-c1 dc-gone
+run_fix "$cc" "$cm_list_args" closed-mrs "$CR"
+expect "closed-mrs: a list/show count mismatch is the read not running" 1 "" \
+  "the closed-MR read did NOT run"
+
+# bd list failing, then bd show failing: each is the read not running, bd's own line relayed.
+BD_LIST_RC=1
+export BD_LIST_RC
+run_fix "$cf" "$cm_list_args" closed-mrs "$CR"
+unset BD_LIST_RC
+expect "closed-mrs: a failed bd list is the read not running" 1 "" \
+  "$(lines 'bd: list broke' 'the closed-MR read did NOT run')"
+BD_SHOW_FAIL=dc-c2
+export BD_SHOW_FAIL
+run_fix "$cf" "$cm_list_args" closed-mrs "$CR"
+unset BD_SHOW_FAIL
+expect "closed-mrs: a failed bd show is the read not running" 1 "" \
+  "$(lines 'bd: show broke on dc-c2' 'the closed-MR read did NOT run')"
+
+# glab repo view answering without a web_url: repo_fetch stops before bd is asked (the bd shim
+# would fail any call here, since no list.json exists), says why, and the read did not run.
+# It once said nothing. An empty web_url is none.
+cw=$work/closed-nourl
+mkdir "$cw"
+printf '%s\n' '{"id":1,"path_with_namespace":"group/proj"}' >"$cw/repo.json"
+run_fix "$cw" "$cm_list_args" closed-mrs "$CR"
+expect "closed-mrs: a repo answer with no web_url says so and is the read not running" 1 "" \
+  "$(lines "glab repo view's answer has no web_url" 'the closed-MR read did NOT run')"
+# A web_url mr_refs could never match is none either: empty, null, not https://, a trailing
+# slash, a space or a parenthesis, which mr_refs' scan stops at, a NUL, which the command
+# substitution would drop to name another repository, or two answers, whose two lines in
+# $repo would fail every URL reference silently.
+for cw_answer in '{"id":1,"web_url":""}' '{"id":1,"web_url":null}' \
+    "{\"id\":1,\"web_url\":\"$url x\"}" "{\"id\":1,\"web_url\":\"$url(x)\"}" \
+    "{\"id\":1,\"web_url\":\"$url\\u0000x\"}" \
+    '{"id":1,"web_url":"http://gitlab.example.invalid/group/proj"}' \
+    "{\"id\":1,\"web_url\":\"$url/\"}" \
+    "{\"id\":1,\"web_url\":\"$url\"}{\"id\":2,\"web_url\":\"$url\"}"; do
+  printf '%s\n' "$cw_answer" >"$cw/repo.json"
+  run_fix "$cw" "$cm_list_args" closed-mrs "$CR"
+  expect "closed-mrs: a repo answer of $cw_answer says it has no web_url and does not run" \
+    1 "" "$(lines "glab repo view's answer has no web_url" 'the closed-MR read did NOT run')"
+done
+# jq failing on the answer other than by exit 4 (no web_url passed) or 5 (bad input), here a
+# crash, is jq's failure, its stderr relayed, not the answer's.
+# The shim fails only repo_fetch's call, the one with -ner, and hands the rest to jq.
+printf '%s\n' "{\"id\":1,\"web_url\":\"$url\"}" >"$cw/repo.json"
+real_jq_cw=$(command -v jq)
+jq_crash=$(shim jq "case \" \$* \" in *' -ner '*) echo 'Segmentation fault' >&2; exit 139 ;; esac
+exec '$real_jq_cw' \"\$@\"")
+rc=0
+PATH="$jq_crash:$bd_fix:$glab_fix:$PATH" FIX=$cw BD_WANT_LIST=$cm_list_args "$bl" closed-mrs \
+  "$CR" </dev/null >"$out" 2>"$err" || rc=$?
+expect "closed-mrs: jq crashing on the repo answer is jq's failure, not a missing web_url" \
+  1 "" "$(lines 'jq: Segmentation fault' \
+    "glab repo view's answer did NOT read: jq exited 139" 'the closed-MR read did NOT run')"
+
+cn=$work/closed-norepo
+mkdir "$cn"
+cp "$cf/beads.json" "$cn/"
+printf 'glab: \r\033[2Kno network' >"$cn/repo.err"
+list_of "$cn" --status closed dc-c1
+run_fix "$cn" "$cm_list_args" closed-mrs "$CR"
+expect "closed-mrs: a failed glab repo view relays its stderr, cleaned, and is the read not running" \
+  1 "" "$(lines 'glab repo view: glab: ??[2Kno network' 'the closed-MR read did NOT run')"
+
+run_fix "$cf" "$cm_list_args" closed-mrs 'loop-run:20261016T090000Z-4x'
+expect "closed-mrs: a malformed label reads nothing" 1 "" \
+  "$(printf '%s\n' 'run label is empty or malformed' 'the closed-MR read did NOT run')"
+
+if grep -q "bin/bead-loop' closed-mrs '" "$skill"; then pass
+else fail "SKILL.md does not call bead-loop closed-mrs"; fi
+
+# ---- ready -------------------------------------------------------------------------------------
+# bd is a shim that writes its arguments, one per line, to $RD/args and answers $RD/ready.json,
+# or fails with exit $RD_FAIL and a line on stderr. The fixture has the shape `bd ready --json`
+# prints (an array of beads, `labels` absent where a bead has none), cut down, with IDs
+# replaced by placeholders. The beads kept and the pool-anomaly lines expected below are what
+# step 2's original inline Pools block printed on the same fixture (compared byte for byte
+# 2026-10-15 for three pool settings). The projection that replaced the JSON on stdout, the
+# `did NOT run` lines, the
+# exit statuses and the value checks are the script's own (its comment lists them).
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+bd_ready=$(shim bd 'printf "%s\n" "$@" >"$RD/args"
+if [ -n "${RD_FAIL:-}" ]; then echo "bd: no beads database found" >&2; exit "$RD_FAIL"; fi
+cat "$RD/ready.json"')
+rd=$work/ready
+mkdir "$rd"
+# r1: no pool label. r2: pool:mac. r3: pool:linux. r4: two pool labels. r5: pool:windows,
+# not a listed pool. r6: POOL:mac in upper case. r7: an empty labels list.
+cat >"$rd/ready.json" <<'EOF'
+[
+ {"id":"dc-r1","title":"t","description":"DESC-NOT-PRINTED","status":"open","priority":2,"labels":["bead-loop"]},
+ {"id":"dc-r2","title":"t","status":"open","priority":2,"labels":["pool:mac","docs"]},
+ {"id":"dc-r3","title":"t","status":"open","priority":2,"labels":["pool:linux"]},
+ {"id":"dc-r4","title":"t","status":"open","priority":2,"labels":["pool:mac","pool:linux"]},
+ {"id":"dc-r5","title":"t","status":"open","priority":2,"labels":["pool:windows"]},
+ {"id":"dc-r6","title":"t","status":"open","priority":2,"labels":["POOL:mac"]},
+ {"id":"dc-r7","title":"t","status":"open","priority":2,"labels":[]},
+ {"id":"dc-r8","title":"t","status":"open","priority":2}
+]
+EOF
+RD_FAIL=
+run_ready() {
+  rc=0
+  PATH="$bd_ready:$PATH" RD=$rd RD_FAIL=$RD_FAIL "$bl" ready "$@" >"$out" 2>"$err" || rc=$?
+}
+# The IDs on the projection's candidate lines, after its `candidates=<n>` line.
+ids_out() { awk -F '\t' 'NR > 1 { printf "%s%s", s, $1; s = " " }' "$out"; }
+base_args=$(printf '%s\n' ready --json --unassigned --exclude-type epic,decision --limit 0 \
+  --exclude-label not-slingable,needs-spec,spec-blocked,convoy-exclude,needs-land)
+# What step 2 prints for the whole fixture: a count, then one line per candidate in bd's order, `<id> TAB P<priority> TAB <labels or -> TAB <title>`, and
+# nothing else, so no description, design or notes reaches the orchestrator's context.
+T=$(printf '\t')
+all_out="candidates=8
+dc-r1${T}P2${T}bead-loop${T}t
+dc-r2${T}P2${T}pool:mac,docs${T}t
+dc-r3${T}P2${T}pool:linux${T}t
+dc-r4${T}P2${T}pool:mac,pool:linux${T}t
+dc-r5${T}P2${T}pool:windows${T}t
+dc-r6${T}P2${T}POOL:mac${T}t
+dc-r7${T}P2${T}-${T}t
+dc-r8${T}P2${T}-${T}t"
+
+# Without pools: step 2's exact command, and the projection of its JSON, not the JSON.
+run_ready
+if [ "$rc" = 0 ] && [ "$(cat "$out")" = "$all_out" ] && [ ! -s "$err" ] &&
+   [ "$(cat "$rd/args")" = "$base_args" ]
+then pass
+else fail "ready without pools: want step 2's exact arguments and the projection, got $rc: $(cat "$out")"; fi
+if grep -q DESC-NOT-PRINTED "$out"; then fail "ready: a description reached stdout"
+else pass; fi
+# The protocol's blocking labels are appended to the --exclude-label value, and the topic label
+# is its own flag at the end; neither changes anything else.
+run_ready --label okta --exclude-label frozen
+if [ "$rc" = 0 ] && [ "$(cat "$out")" = "$all_out" ] &&
+   [ "$(cat "$rd/args")" = "$(printf '%s\n' ready --json --unassigned --exclude-type \
+     epic,decision --limit 0 --exclude-label \
+     not-slingable,needs-spec,spec-blocked,convoy-exclude,needs-land,frozen --label okta)" ]
+then pass
+else fail "ready: blocking labels appended and the topic label last, got $rc: $(cat "$rd/args")"; fi
+# A topic label may hold capitals, and passes to bd as given, case kept: bd matches labels
+# case-sensitively.
+for v in Okta SSO O Okta-2 0kta; do
+  run_ready --label "$v"
+  if [ "$rc" = 0 ] && [ "$(cat "$out")" = "$all_out" ] &&
+     [ "$(cat "$rd/args")" = "$(printf '%s\n' "$base_args" --label "$v")" ]
+  then pass
+  else fail "ready --label $v: want step 2's arguments and --label $v last, got $rc: $(cat "$rd/args")"; fi
+done
+# --parent passes the epic to bd ready as its own flag, last, alone and after the topic label, which it combines with: bd reads both, AND.
+run_ready --parent dc-epic.1
+if [ "$rc" = 0 ] && [ "$(cat "$out")" = "$all_out" ] &&
+   [ "$(cat "$rd/args")" = "$(printf '%s\n' "$base_args" --parent dc-epic.1)" ]
+then pass
+else fail "ready --parent: want step 2's arguments and --parent last, got $rc: $(cat "$rd/args")"; fi
+run_ready --parent dc-epic --exclude-label frozen --label okta
+if [ "$rc" = 0 ] &&
+   [ "$(cat "$rd/args")" = "$(printf '%s\n' ready --json --unassigned --exclude-type \
+     epic,decision --limit 0 --exclude-label \
+     not-slingable,needs-spec,spec-blocked,convoy-exclude,needs-land,frozen --label okta \
+     --parent dc-epic)" ]
+then pass
+else fail "ready --parent with --label: want --label then --parent last, got $rc: $(cat "$rd/args")"; fi
+
+# Paging: the projection prints the whole count and at most 50
+# candidate lines, then `more=<offset>` when candidates remain past them; --offset <n> prints
+# the 50 from the n-th on, and never reaches bd, which still lists the whole queue. Decided
+# 2026-10-16 by the owner: the count plus the first N lines, paged on demand, no scratch file.
+cp "$rd/ready.json" "$work/ready-eight.json"
+jq -n '[range(1; 121) | {id: "dc-p\(.)", title: "t", priority: 2}]' >"$rd/ready.json"
+page_ids() { jq -rn --argjson a "$1" --argjson b "$2" '[range($a; $b) | "dc-p\(.)"] | join(" ")'; }
+run_ready
+if [ "$rc" = 0 ] && [ "$(head -1 "$out")" = "candidates=120" ] &&
+   [ "$(sed -n '2,51p' "$out" | awk -F '\t' '{ printf "%s%s", s, $1; s = " " }')" = "$(page_ids 1 51)" ] &&
+   [ "$(sed -n '52,$p' "$out")" = "more=50" ] && [ ! -s "$err" ] &&
+   [ "$(cat "$rd/args")" = "$base_args" ]
+then pass
+else fail "ready over 50 candidates: want the count, the first 50 and more=50, got $rc: $(head -3 "$out") ... $(tail -2 "$out")"; fi
+run_ready --offset 50
+if [ "$rc" = 0 ] && [ "$(head -1 "$out")" = "candidates=120" ] &&
+   [ "$(sed -n '2,51p' "$out" | awk -F '\t' '{ printf "%s%s", s, $1; s = " " }')" = "$(page_ids 51 101)" ] &&
+   [ "$(sed -n '52,$p' "$out")" = "more=100" ] && [ "$(cat "$rd/args")" = "$base_args" ]
+then pass
+else fail "ready --offset 50: want the count, candidates 51 to 100 and more=100, got $rc: $(head -3 "$out") ... $(tail -2 "$out")"; fi
+run_ready --offset 100
+if [ "$rc" = 0 ] && [ "$(head -1 "$out")" = "candidates=120" ] && [ "$(wc -l <"$out")" -eq 21 ] &&
+   [ "$(ids_out)" = "$(page_ids 101 121)" ]
+then pass
+else fail "ready --offset 100: want the count and the last 20, no more= line, got $rc: $(tail -2 "$out")"; fi
+# 999999, the largest offset the guard takes (six digits), is accepted, not a usage error.
+for o in 120 500 999999; do
+  run_ready --offset "$o"
+  if [ "$rc" = 0 ] && [ "$(cat "$out")" = "candidates=120" ]; then pass
+  else fail "ready --offset $o: want the count alone past the end, got $rc: $(cat "$out")"; fi
+done
+# A page of a queue of exactly 50 has no more= line; --offset 0 is the first page.
+jq -n '[range(1; 51) | {id: "dc-p\(.)", title: "t", priority: 2}]' >"$rd/ready.json"
+run_ready --offset 0
+if [ "$rc" = 0 ] && [ "$(wc -l <"$out")" -eq 51 ] && [ "$(ids_out)" = "$(page_ids 1 51)" ]
+then pass
+else fail "ready over exactly 50: want the count and 50 lines, no more=, got $rc: $(tail -1 "$out")"; fi
+# With the pool options the page is of the filtered list, and the count is the filtered count.
+jq -n '[range(1; 121) | {id: "dc-p\(.)", title: "t", priority: 2,
+        labels: (if . % 2 == 0 then ["pool:linux"] else [] end)}]' >"$rd/ready.json"
+run_ready --pool linux --primary mac --pools 'mac linux' --offset 50
+if [ "$rc" = 0 ] && [ "$(head -1 "$out")" = "candidates=60" ] && [ "$(wc -l <"$out")" -eq 11 ] &&
+   [ "$(ids_out)" = "$(jq -rn '[range(51; 61) | "dc-p\(. * 2)"] | join(" ")')" ]
+then pass
+else fail "ready with pools and --offset: want the filtered count and its last 10, got $rc: $(cat "$out")"; fi
+# The page is cut after the ID filter: with 3 malformed IDs among 60, the count and the
+# offset both count the 57 kept, and every page reports the 3 dropped on stderr.
+jq -n '[range(1; 61) | if . % 20 == 0 then {id: "-bad\(.)", title: "t", priority: 2}
+        else {id: "dc-p\(.)", title: "t", priority: 2} end]' >"$rd/ready.json"
+run_ready --offset 50
+if [ "$rc" = 0 ] && [ "$(head -1 "$out")" = "candidates=57" ] &&
+   [ "$(ids_out)" = "dc-p53 dc-p54 dc-p55 dc-p56 dc-p57 dc-p58 dc-p59" ] &&
+   [ "$(cat "$err")" = "ready: 3 candidates dropped: id is not a bead ID's shape" ]
+then pass
+else fail "ready --offset with malformed IDs: want 57 counted, the last 7 kept and 3 dropped, got $rc: $(cat "$out") / $(cat "$err")"; fi
+cp "$work/ready-eight.json" "$rd/ready.json"
+# SKILL.md pages on more=, with the number as printed, and confirms a multi-page pick from
+# the top before it counts as candidates=0.
+if grep -q -- "--offset '<n>'" "$skill" && grep -q 'more=<n>' "$skill" &&
+   grep -q 'confirms before it counts' "$skill"; then pass
+else fail "SKILL.md step 2 does not page with --offset on more= and confirm an empty multi-page pick"; fi
+
+anom_err=$(printf '%s\n' 'pool-anomaly dc-r4: pool:mac pool:linux' \
+  'pool-anomaly dc-r5: pool:windows is not a listed pool' \
+  'pool-anomaly dc-r6: POOL:mac is not a listed pool')
+# The primary machine keeps the unlabelled beads and its own; the non-primary only its own.
+run_ready --pool mac --primary mac --pools 'mac linux'
+if [ "$rc" = 0 ] && [ "$(ids_out)" = "dc-r1 dc-r2 dc-r7 dc-r8" ] &&
+   [ "$(cat "$err")" = "$anom_err" ] && [ "$(cat "$rd/args")" = "$base_args" ]
+then pass
+else fail "ready on the primary pool: got $rc, ids $(ids_out), stderr $(cat "$err")"; fi
+run_ready --pool linux --primary mac --pools 'mac linux'
+if [ "$rc" = 0 ] && [ "$(ids_out)" = "dc-r3" ] && [ "$(cat "$err")" = "$anom_err" ]
+then pass
+else fail "ready on a non-primary pool: got $rc, ids $(ids_out), stderr $(cat "$err")"; fi
+# The bytes, not only the IDs: the count is of the filtered list, not of bd's.
+if [ "$(cat "$out")" = "candidates=1
+dc-r3${T}P2${T}pool:linux${T}t" ]; then pass
+else fail "ready on a non-primary pool: the projection is not the filtered list's: $(cat "$out")"; fi
+# Extra spaces in the pool list change nothing.
+run_ready --pool linux --primary mac --pools '  mac   linux '
+if [ "$rc" = 0 ] && [ "$(ids_out)" = "dc-r3" ] && [ "$(cat "$err")" = "$anom_err" ]
+then pass
+else fail "ready with spaces around the pool names: got $rc, ids $(ids_out), stderr $(cat "$err")"; fi
+# POOL: in upper case is a pool label, so the bead is not kept as unpooled on the primary, and
+# it is not pool:mac, so the mac machine drops it too; the anomaly lines above report it.
+run_ready --primary mac --pools 'mac linux' --pool mac
+if [ "$rc" = 0 ] && [ "$(ids_out)" = "dc-r1 dc-r2 dc-r7 dc-r8" ]
+then pass
+else fail "ready: POOL:mac in upper case must be dropped on the mac machine: $(ids_out)"; fi
+# The extra labels reach bd in pool mode too.
+run_ready --pool mac --primary mac --pools mac --exclude-label frozen --label okta
+if [ "$rc" = 0 ] && [ "$(tail -3 "$rd/args")" = "$(printf '%s\n' \
+     not-slingable,needs-spec,spec-blocked,convoy-exclude,needs-land,frozen --label okta)" ]
+then pass
+else fail "ready with pools: blocking and topic labels reach bd: $(cat "$rd/args")"; fi
+run_ready --pool mac --primary mac --pools 'mac linux' --parent dc-epic
+if [ "$rc" = 0 ] && [ "$(ids_out)" = "dc-r1 dc-r2 dc-r7 dc-r8" ] &&
+   [ "$(tail -2 "$rd/args")" = "$(printf '%s\n' --parent dc-epic)" ]
+then pass
+else fail "ready with pools: --parent reaches bd and the pool filter still runs: $(cat "$rd/args")"; fi
+
+# Failures. bd ready failing, without pools and with them, is a did NOT run line and exit 1.
+RD_FAIL=4
+run_ready
+expect "ready: bd ready failing without pools" 1 "" \
+  "$(printf '%s\n' 'bd: no beads database found' 'the candidate list did NOT run: bd ready exited 4')"
+RD_FAIL=1
+run_ready --pool mac --primary mac --pools 'mac linux'
+RD_FAIL=
+expect "ready: bd ready failing with pools" 1 "" \
+  "$(printf '%s\n' 'bd: no beads database found' \
+     'the pool filter did NOT run: pool, primary or pools is empty, or bd ready failed')"
+# An empty pool, primary or pools, or one of the three left out, never asks bd.
+for c in "--pool '' --primary mac --pools mac" "--pool mac --primary '' --pools mac" \
+         "--pool mac --primary mac --pools ''" "--pool mac --primary mac"; do
+  rm -f "$rd/args"
+  eval "run_ready $c"
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ ! -e "$rd/args" ] &&
+     [ "$(cat "$err")" = 'the pool filter did NOT run: pool, primary or pools is empty, or bd ready failed' ]
+  then pass
+  else fail "ready with $c: want the filter not to run, got $rc: $(cat "$err")"; fi
+done
+# Pool names off step 0's shape, or a pool or primary not on the list, never ask bd.
+for c in "--pool z --primary z --pools 'mac linux'" "--pool mac --primary z --pools mac" \
+         "--pool mac --primary mac --pools ' '" "--pool Mac --primary Mac --pools Mac" \
+         "--pool 'mac linux' --primary mac --pools 'mac linux'"; do
+  rm -f "$rd/args"
+  eval "run_ready $c"
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ ! -e "$rd/args" ] &&
+     [ "$(cat "$err")" = 'the pool filter did NOT run: a pool name is not [a-z0-9-], or pool or primary is not in pools' ]
+  then pass
+  else fail "ready with $c: want the pool-name check to stop it, got $rc: $(cat "$err")"; fi
+done
+# An empty queue is `candidates=0` alone with exit 0, in both forms.
+cp "$rd/ready.json" "$work/ready-good.json"
+printf '[]\n' >"$rd/ready.json"
+run_ready --pool mac --primary mac --pools mac
+if [ "$rc" = 0 ] && [ "$(cat "$out")" = "candidates=0" ] && [ ! -s "$err" ]
+then pass
+else fail "ready: an empty queue with pools: want candidates=0 and exit 0, got $rc: $(cat "$out") $(cat "$err")"; fi
+run_ready
+if [ "$rc" = 0 ] && [ "$(cat "$out")" = "candidates=0" ] && [ ! -s "$err" ]
+then pass
+else fail "ready: an empty queue: want candidates=0 and exit 0, got $rc: $(cat "$out") $(cat "$err")"; fi
+# One line per candidate however its fields are written: a control character (tab, newline,
+# carriage return, escape) in the title or a label is a space, and a title over 100 characters
+# is cut to its first 100, so a title's length does not grow with the bead. A missing priority
+# is `P-`.
+long=$(printf '%0120d' 0)
+printf '[{"id":"dc-t1","labels":["x\\ny"],"title":"a\\tb\\nc\\u001bd %s"}]\n' "$long" \
+  >"$rd/ready.json"
+run_ready
+want_title=$(printf 'a b c d %s' "$long" | cut -c1-100)
+if [ "$rc" = 0 ] && [ "$(cat "$out")" = "candidates=1
+dc-t1${T}P-${T}x y${T}$want_title" ]
+then pass
+else fail "ready: a title with control characters or over 100 characters: got $rc: $(cat "$out")"; fi
+# An ID not of a bead ID's shape (a quote, a tab, a leading dot, not a string, and a good ID
+# with a final newline, which jq's `$` would let through) is left out and counted on stderr, in both forms, because step 2 pastes the ID into `bd show '<id>'`.
+printf '%s\n' '[{"id":"dc-ok","title":"t"},{"id":"q'"'"'x","title":"t"},' \
+  '{"id":"a\tb","title":"t"},{"id":".x","title":"t"},{"id":7,"title":"t"},' \
+  '{"id":"dc-nl\n","title":"t"}]' >"$rd/ready.json"
+for c in "" "--pool mac --primary mac --pools mac"; do
+  eval "run_ready $c"
+  if [ "$rc" = 0 ] && [ "$(cat "$out")" = "candidates=1
+dc-ok${T}P-${T}-${T}t" ] &&
+     [ "$(cat "$err")" = "ready: 5 candidates dropped: id is not a bead ID's shape" ]
+  then pass
+  else fail "ready $c: IDs off a bead ID's shape: got $rc: $(cat "$out") $(cat "$err")"; fi
+done
+# A bead the projection cannot read (labels not a list) is the list not running: nothing on
+# stdout, exit 1, in both forms.
+printf '%s\n' '[{"id":"dc-ok","title":"t","labels":"notalist"}]' >"$rd/ready.json"
+run_ready
+if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+   [ "$(tail -1 "$err")" = 'the candidate list did NOT run: the projection failed' ]
+then pass
+else fail "ready: a projection that fails: want nothing on stdout and exit 1, got $rc: $(cat "$err")"; fi
+run_ready --pool mac --primary mac --pools mac
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && grep -q '^the pool filter did NOT run$' "$err"
+then pass
+else fail "ready with pools: a projection that fails: want nothing on stdout and exit 1, got $rc: $(cat "$err")"; fi
+# bd answering at exit 0 with prose, nothing, or two lists: the list did not run, in either form,
+# with nothing on stdout.
+for ans in 'No ready work found' '' '[] []'; do
+  printf '%s' "$ans" >"$rd/ready.json"
+  run_ready --pool mac --primary mac --pools mac
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+     [ "$(cat "$err")" = 'the pool filter did NOT run: bd ready did not answer with one JSON list' ]
+  then pass
+  else fail "ready with pools, bd answering '$ans': want the filter not to run, got $rc: $(cat "$err")"; fi
+  run_ready
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+     [ "$(cat "$err")" = 'the candidate list did NOT run: bd ready did not answer with one JSON list' ]
+  then pass
+  else fail "ready, bd answering '$ans': want the list not to run, got $rc: $(cat "$err")"; fi
+done
+# bd failing after printing `[]`: nothing on stdout, so the `[]` cannot read as an empty queue.
+printf '[]\n' >"$rd/ready.json"
+RD_FAIL=1
+run_ready
+RD_FAIL=
+if [ "$rc" = 1 ] && [ ! -s "$out" ]; then pass
+else fail "ready: a failed bd ready's output must not reach stdout, got $rc: $(cat "$out")"; fi
+cp "$work/ready-good.json" "$rd/ready.json"
+# Only the anomaly report failing: the filtered list still prints, exit 0, with its own line.
+# The shim fails the one jq call that takes -r, the report's, and hands the rest to jq.
+real_jq=$(command -v jq)
+jq_r_fail=$(shim jq "case \" \$* \" in *' -r '*) echo 'jq: error: broke' >&2; exit 5 ;; esac
+exec '$real_jq' \"\$@\"")
+rc=0
+PATH="$jq_r_fail:$bd_ready:$PATH" RD=$rd RD_FAIL='' "$bl" ready --pool linux --primary mac \
+  --pools 'mac linux' >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 0 ] && [ "$(ids_out)" = "dc-r3" ] &&
+   [ "$(cat "$err")" = "$(printf '%s\n' 'jq: error: broke' 'the pool-anomaly report did NOT run')" ]
+then pass
+else fail "ready: only the anomaly report failing: want the list and exit 0, got $rc: $(cat "$err")"; fi
+# The anomaly report reads bd's answer whole, so an id the projection drops still reaches it,
+# and the id and the labels are ledger text: each prints through clean. An escape and U+2028 in the id, an escape in a label, each
+# `?`. r9 has two pool labels, r10 one unlisted.
+jq -n --arg a "$(printf 'dc-r9\033\342\200\250x')" --arg b "$(printf 'dc-r10\033\342\200\250x')" \
+  --arg l "$(printf 'pool:li\033nux')" \
+  '[{id: $a, title: "t", priority: 2, labels: ["pool:mac", $l]},
+    {id: $b, title: "t", priority: 2, labels: [$l]}]' >"$rd/ready.json"
+run_ready --pool mac --primary mac --pools 'mac linux'
+if [ "$rc" = 0 ] && [ "$(cat "$err")" = "$(printf '%s\n' \
+     'pool-anomaly dc-r9??x: pool:mac pool:li?nux' \
+     'pool-anomaly dc-r10??x: pool:li?nux is not a listed pool')" ]
+then pass
+else fail "ready: control and separator characters in an anomaly's id or label must print as ?, got $rc: $(cat "$err")"; fi
+cp "$work/ready-good.json" "$rd/ready.json"
+# Usage errors, bd never asked: an unknown option, an option without its value, one given
+# twice, a value that would swallow the next option, and labels bd would misread. A space or a
+# comma alone as --label made bd list the whole queue (measured 2026-10-15), and a space in the
+# blocking labels makes the value exclude nothing. --parent takes one bead ID, of the claim's
+# shape: never empty, a list, a flag or a path.
+for c in "--bogus x" "--pool" "--label a --label b" "--label ''" "--exclude-label ''" \
+         "--label ' '" "--label ','" "--label -x" "--label -Okta" "--label ok:ta" \
+         "--label ok.ta" "--label ok,ta" "--label 'ok ta'" "--label 'ok*'" "--label '*'" \
+         "--label --pools x" \
+         "--exclude-label --pool" "--exclude-label 'frozen held'" "--exclude-label 'frozen,'" \
+         "--exclude-label 'a,,b'" "--exclude-label ', frozen'" \
+         "--parent" "--parent a --parent b" "--parent ''" "--parent ' '" "--parent -x" \
+         "--parent --label x" "--parent 'a,b'" "--parent 'a b'" "--parent .x" \
+         "--parent 'dc/epic'" "--parent 'dc:epic'" \
+         "--offset" "--offset ''" "--offset -1" "--offset x" "--offset 1.5" "--offset 01" \
+         "--offset ' 1'" "--offset 1234567" "--offset 1 --offset 2" "--offset --label"; do
+  rm -f "$rd/args"
+  eval "run_ready $c"
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && [ ! -e "$rd/args" ] && grep -q '^bead-loop: ready: ' "$err"
+  then pass
+  else fail "ready $c: want a usage error with bd never asked, got $rc"; fi
+done
+# A non-ASCII letter is refused in a UTF-8 locale too, first or later in the name: the shape's
+# letters are spelt out because a range such as [A-Za-z] reads by collation in macOS sh and
+# would let one through.
+for v in "$(printf 'Ok\303\251ta')" "$(printf '\303\211kta')"; do
+  rm -f "$rd/args"
+  rc=0
+  LC_ALL=en_US.UTF-8 PATH="$bd_ready:$PATH" RD=$rd RD_FAIL=$RD_FAIL "$bl" ready --label "$v" \
+    >"$out" 2>"$err" || rc=$?
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && [ ! -e "$rd/args" ] && grep -q '^bead-loop: ready: ' "$err"
+  then pass
+  else fail "ready --label $v in UTF-8: want a usage error with bd never asked, got $rc"; fi
+done
+
+# Step 2 calls it, and the inline Pools block is gone: its mktemp name and the anomaly line's
+# jq, which no other block carries.
+if grep -q "bin/bead-loop' ready" "$skill"; then pass
+else fail "SKILL.md step 2 does not call bead-loop ready"; fi
+# --parent is an argument SKILL.md takes, says back in step 0, passes in step 2 and says
+# --cleanup ignores. The backticks are SKILL.md's text.
+# shellcheck disable=SC2016
+for want in '- `--parent <id>`:' 'parent: none (no --parent)' "--parent '<id>'" \
+            'parent: ignored (--cleanup)'; do
+  if grep -q -F -e "$want" "$skill"; then pass
+  else fail "SKILL.md does not carry '$want'"; fi
+done
+if grep -q -F -e 'ready.XXXXXX' -e 'pool-anomaly \(.id)' "$skill"; then
+  fail "SKILL.md still carries step 2's inline Pools block"
+else pass; fi
+# The pick prints no bead text, so the screen reads each candidate whole with bd show, and
+# nothing in SKILL.md tells it to read the pick's JSON.
+if grep -q -e "the pick's JSON" -e 'prints its JSON' "$skill"; then
+  fail "SKILL.md still reads candidates from the pick's JSON"
+else pass; fi
+if grep -q "Screen the rest in order until one passes, reading each" "$skill"; then pass
+else fail "SKILL.md step 2 does not read each candidate with bd show"; fi
+
+# The last line: the entry checks it, so a part that stops early fails rather than losing
+# its remaining cases.
+# shellcheck disable=SC2034  # read by the entry
+bl_part_end=2-reads

@@ -1,0 +1,2132 @@
+#!/bin/sh
+# Part 3 of skills/bead-loop/tests/bead-loop-tests: the report-line and handback-mrs, claim,
+# readback, has-label and release, bops-claim, bops-land and bops-release, and handback cases.
+# That file sources it and holds the setup, the common helpers and the summary. A part may read
+# helpers and values that any earlier part sets, as its declaration line below shows, so the six
+# run in a fixed order. See the entry's note on the parts.
+[ "${bl_in_suite:-}" = 1 ] || {
+  printf '%s\n' "run skills/bead-loop/tests/bead-loop-tests, which sources this part" >&2
+  exit 2
+}
+# The names this part reads but the entry or an earlier part sets. Linted on its own, this part
+# cannot see those assignments, and naming them here keeps SC2154 on for every other lower-case
+# name, so a mistyped one is still caught; shellcheck never reports an upper-case name such as L.
+# A no-op at run time. Add a name here when a new case reads one set elsewhere.
+: "${bl-}" "${bsv-}" "${ctlq-}" "${ctlv-}" "${err-}" "${nl-}" "${out-}" "${root-}" "${skill-}" \
+  "${url-}" "${work-}"
+
+# ---- report-line and handback-mrs --------------------------------------------------------------
+# Step 5's two hand-back checks. report-line reads text only, so it needs no shim. A report
+# line is the hand-back's last non-blank line, seven `|`-separated fields, each trimmed.
+# ok_out <carve> <auto> <status> <line>: what report=ok prints, its line= after it.
+ok_out() { printf '%s\n' "report=ok carve=$1 auto=$2 status=$3" "line=$4"; }
+run_bl report-line
+if [ "$rc" = 2 ]; then pass; else fail "report-line with no argument: want exit 2, got $rc"; fi
+run_bl report-line a b
+if [ "$rc" = 2 ]; then pass; else fail "report-line with two arguments: want exit 2, got $rc"; fi
+run_bl report-line --file
+if [ "$rc" = 2 ]; then pass; else fail "report-line --file with no path: want exit 2, got $rc"; fi
+rl_ok='dc-x1 | MR opened | y | n | /land-work | 3 | none'
+rl_ok_out=$(ok_out y n 'MR opened' "$rl_ok")
+run_bl report-line "$(printf '%s\n' 'Did the work.' '' "$rl_ok")"
+expect "report-line: a well-formed line" 0 "$rl_ok_out" ""
+# The --file form SKILL.md uses reads the same verdict from a file, a quote in it included.
+printf '%s\n' "It's done; don't merge." '' "$rl_ok" >"$work/handback.txt"
+run_bl report-line --file "$work/handback.txt"
+expect "report-line --file: a well-formed line" 0 "$rl_ok_out" ""
+run_bl report-line --file "$work/no-such-handback.txt"
+expect "report-line --file: a file it cannot read" 1 "" \
+  "report-line did NOT run: cannot read $work/no-such-handback.txt"
+run_bl report-line --file "$work/no-such-$ctlv.txt"
+expect "report-line --file: a control byte in the path prints as ?" 1 "" \
+  "report-line did NOT run: cannot read $work/no-such-$ctlq.txt"
+# A trailing newline and blank lines after the report line are not text after it.
+run_bl report-line "$(printf '%s\n\n  \n' "$rl_ok")
+"
+expect "report-line: blank lines after the line are ignored" 0 "$rl_ok_out" ""
+run_bl report-line "$(printf '%s\n' 'Body.' 'dc-x1 | MR opened | y | n | /land-work | 3')"
+expect "report-line: six fields" 0 "report=malformed: 6 fields, want 7" ""
+run_bl report-line "$(printf '%s\n' 'Body.' "$rl_ok | extra")"
+expect "report-line: eight fields" 0 "report=malformed: 8 fields, want 7" ""
+run_bl report-line "$(printf '%s\n' 'Body.' "$rl_ok" 'Anything else you need, just ask.')"
+expect "report-line: text after the line" 0 "report=malformed: text after a seven-field line" ""
+# Any earlier seven-field line counts, not only the one just before the last: either way the
+# hand-back has no report line, and malformed says why.
+run_bl report-line "$(printf '%s\n' "$rl_ok" '' 'A paragraph.' 'More prose.')"
+expect "report-line: a seven-field line further up, then prose" 0 \
+  "report=malformed: text after a seven-field line" ""
+run_bl report-line "$(printf '%s\n' 'I stopped: the claim was refused.' 'Nothing landed.')"
+expect "report-line: no line" 0 "report=none" ""
+run_bl report-line ''
+expect "report-line: empty text is no line" 0 "report=none" ""
+run_bl report-line "$(printf '%s\n' 'Body.' 'dc-x1 | MR opened | n | y | /land-work | 3 | none')"
+expect "report-line: auto-merge armed y" 0 \
+  "$(ok_out n y 'MR opened' 'dc-x1 | MR opened | n | y | /land-work | 3 | none')" ""
+rl_sp='   dc-x1  |  review not converged   |n|  n  |  /land-work |  0 |   none   '
+run_bl report-line "$(printf '%s\n' 'Body.' "$rl_sp")"
+expect "report-line: extra spaces" 0 \
+  "$(ok_out n n 'review not converged' \
+     'dc-x1  |  review not converged   |n|  n  |  /land-work |  0 |   none')" ""
+# A CRLF hand-back reads as the same line.
+run_bl report-line "$(printf '%s\r\n' 'Body.' "$rl_ok")"
+expect "report-line: CRLF line ends" 0 "$rl_ok_out" ""
+# Bytes compare exactly, whatever the locale: a zero-width space after the n, or an
+# ideographic space, is not n (macOS awk in a UTF-8 locale said it was).
+for zw in "$(printf 'n\342\200\213')" "$(printf 'n\343\200\200')"; do
+  run_utf8 report-line "dc-x1 | MR opened | n | $zw | r | 0 | none"
+  expect "report-line: an auto-merge field of n and an invisible character" 0 \
+    "report=malformed: the auto-merge field is 'n???', not y or n" ""
+done
+run_utf8 report-line "$(printf 'dc-x1 | \342\200\213 | n | n | r | 0 | none')"
+expect "report-line: a status of one zero-width space is not empty, and prints as ?" 0 \
+  "$(ok_out n n '???' 'dc-x1 | ??? | n | n | r | 0 | none')" ""
+# Invalid UTF-8 anywhere still gets a verdict.
+run_utf8 report-line "$(printf 'Body \377\376.\n%s' "$rl_ok")"
+expect "report-line: invalid UTF-8 in the body" 0 "$rl_ok_out" ""
+# A status holding `=` could put a second auto= on the verdict line. The verdict names the
+# status, though this line's auto-merge field is y: SKILL.md stops the run on any malformed
+# verdict, whichever field it names, so that is not missed.
+run_bl report-line 'dc-x1 | done carve=n auto=n | n | y | r | 0 | none'
+expect "report-line: a status holding =" 0 \
+  "report=malformed: the status field 'done carve=n auto=n' holds =" ""
+# The carve-out and auto-merge fields are y or n, and the status is not empty.
+run_bl report-line 'dc-x1 | MR opened | carve-out maybe | n | /land-work | 3 | none'
+expect "report-line: a carve-out field that is not y or n" 0 \
+  "report=malformed: the carve-out field is 'carve-out maybe', not y or n" ""
+# A field may carry its own label from the template, any case, with an optional : or =.
+# The verdict prints the value; line= keeps the text.
+# Each case is <carve-out field>/<auto-merge field>/<carve= wanted>/<auto= wanted>.
+for rl_lab in 'carve-out y/n/y/n' 'carve-out: n/n/n/n' 'Carve-Out Y/n/y/n' \
+              'carve-out=n/n/n/n' 'n/auto-merge armed n/n/n' 'n/auto-merge: y/n/y' \
+              'n/AUTO-MERGE ARMED = Y/n/y' 'carve-out y/auto-merge armed y/y/y'; do
+  IFS=/ read -r rl_c rl_a rl_wc rl_wa <<EOF
+$rl_lab
+EOF
+  rl_line="dc-x1 | MR opened | $rl_c | $rl_a | /land-work | 3 | none"
+  run_bl report-line "$(printf '%s\n' 'Body.' "$rl_line")"
+  expect "report-line: a labelled field, '$rl_c' and '$rl_a'" 0 \
+    "$(ok_out "$rl_wc" "$rl_wa" 'MR opened' "$rl_line")" ""
+done
+# A label for the other field, a word other than y or n, a label with no value, a label run
+# into its value, and an empty field are still malformed, in the existing wording.
+for rl_bad in 'auto-merge y' 'auto-merge armed y' 'yes' 'carve-out yes' 'carve-out' \
+              'carve-outy' 'carve-out: :y' 'Y' ''; do
+  run_bl report-line "dc-x1 | MR opened | $rl_bad | n | /land-work | 3 | none"
+  expect "report-line: a carve-out field of '$rl_bad'" 0 \
+    "report=malformed: the carve-out field is '$rl_bad', not y or n" ""
+done
+# The long label run into its value, or armed as the value after the short label, does not
+# fall back to anything that reads as y or n.
+for rl_bad in 'carve-out n' 'auto-merge armed yes' 'auto-merge armed' 'armed n' \
+              'auto-merge armedy' 'auto-merge: armed' 'auto-merge: armed y' 'Y' ''; do
+  run_bl report-line "dc-x1 | MR opened | n | $rl_bad | /land-work | 3 | none"
+  expect "report-line: an auto-merge field of '$rl_bad'" 0 \
+    "report=malformed: the auto-merge field is '$rl_bad', not y or n" ""
+done
+# A tab after the label is whitespace, and the --file form reads a labelled line the same way.
+rl_tab=$(printf 'dc-x1 | MR opened | carve-out\ty | auto-merge armed:\tn | r | 0 | none')
+printf '%s\n' 'Body.' "$rl_tab" >"$work/handback-labelled.txt"
+run_bl report-line --file "$work/handback-labelled.txt"
+expect "report-line --file: labelled fields with tabs" 0 \
+  "$(ok_out y n 'MR opened' 'dc-x1 | MR opened | carve-out?y | auto-merge armed:?n | r | 0 | none')" ""
+# A NUL in the hand-back: macOS awk ended the line there, so
+# this line read as two fields. tr maps it to `?` ahead of awk now, and the line stays whole.
+printf 'Body.\ndc-x1 | ok\000x | n | n | r | 0 | none\n' >"$work/handback-nul.txt"
+run_bl report-line --file "$work/handback-nul.txt"
+expect "report-line --file: a NUL in a field prints as ? and keeps the line whole" 0 \
+  "$(ok_out n n 'ok?x' 'dc-x1 | ok?x | n | n | r | 0 | none')" ""
+# A line of only a NUL after the report line was blank to macOS awk, so the verdict was ok.
+# It is a `?` now, text after the line, which fails safe as a stop.
+printf '%s\n' "$rl_ok" >"$work/handback-nul-after.txt"
+printf '\000\n' >>"$work/handback-nul-after.txt"
+run_bl report-line --file "$work/handback-nul-after.txt"
+expect "report-line --file: a line of only a NUL after the line is text after it" 0 \
+  "report=malformed: text after a seven-field line" ""
+# The ASCII whitespace is kept ahead of awk, so a vertical tab or a form feed beside y or n is
+# trimmed as a tab is, and the field still reads as n.
+run_bl report-line "$(printf 'dc-x1 | MR opened | n\013 | \014n | r | 0 | none')"
+expect "report-line: a vertical tab or form feed beside n is trimmed" 0 \
+  "$(ok_out n n 'MR opened' 'dc-x1 | MR opened | n? | ?n | r | 0 | none')" ""
+# The mapping ahead of awk is read whole before awk runs, so a failing tr is the check not
+# running, not report=none.
+tr_fail_rl=$(shim tr 'echo "tr: broke" >&2; exit 1')
+rc=0
+PATH="$tr_fail_rl:$PATH" "$bl" report-line --file "$work/handback.txt" >"$out" 2>"$err" || rc=$?
+expect "report-line: a failing tr is report-line not running" 1 "" \
+  "$(printf '%s\n' 'tr: broke' 'report-line did NOT run: the byte mapping failed')"
+rc=0
+PATH="$tr_fail_rl:$PATH" "$bl" report-line "$rl_ok" >"$out" 2>"$err" || rc=$?
+expect "report-line: a failing tr with the text as an argument is report-line not running" 1 "" \
+  "$(printf '%s\n' 'tr: broke' 'report-line did NOT run: the byte mapping failed')"
+# A label with a non-ASCII hyphen is not the label, under any locale.
+run_utf8 report-line "$(printf 'dc-x1 | MR opened | carve\342\200\220out y | n | r | 0 | none')"
+expect "report-line: a label with a Unicode hyphen" 0 \
+  "report=malformed: the carve-out field is 'carve???out y', not y or n" ""
+run_bl report-line 'dc-x1 | MR opened | n | maybe | /land-work | 3 | none'
+expect "report-line: an auto-merge field that is not y or n" 0 \
+  "report=malformed: the auto-merge field is 'maybe', not y or n" ""
+run_bl report-line 'dc-x1 |   | n | n | /land-work | 3 | none'
+expect "report-line: an empty status" 0 "report=malformed: the status field is empty" ""
+# A control character inside a field cannot reach the verdict line as itself.
+run_bl report-line "$(printf 'dc-x1 | MR\033[2Kopened | n | n | r | 0 | none')"
+expect "report-line: a control character in the status prints as ?" 0 \
+  "$(ok_out n n 'MR?[2Kopened' 'dc-x1 | MR?[2Kopened | n | n | r | 0 | none')" ""
+
+# handback-mrs: glab is a shim that checks its arguments and answers $HM/<branch>.json, or
+# fails with $HM/<branch>.err on stderr. The JSON has the fields `glab mr list -F json` prints
+# for an MR, cut down, with URLs replaced by placeholders, and newest first, as glab lists.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+glab_hm=$(shim glab '[ "$#" = 7 ] && [ "$1 $2 $3 $4 $6 $7" = "mr list --all --source-branch -F json" ] ||
+  { echo "glab shim: unexpected arguments: $*" >&2; exit 3; }
+if [ -f "$HM/$5.err" ]; then cat "$HM/$5.err" >&2; exit 1; fi
+cat "$HM/$5.json"')
+hm=$work/handback-mrs
+mkdir "$hm"
+run_hm() {
+  rc=0
+  PATH="$glab_hm:$PATH" HM=$hm "$bl" handback-mrs "$@" >"$out" 2>"$err" || rc=$?
+}
+mrj() { # mrj <iid> <state> <mwps>: one MR object
+  printf '{"iid":%s,"state":"%s","merge_when_pipeline_succeeds":%s,"source_branch":"b","web_url":"%s/-/merge_requests/%s","title":"t (dc-x1)"}' \
+    "$1" "$2" "$3" "$url" "$1"
+}
+printf '[]\n' >"$hm/b-none.json"
+printf '[%s]\n' "$(mrj 11 opened false)" >"$hm/b-open.json"
+printf '[%s]\n' "$(mrj 12 merged false)" >"$hm/b-merged.json"
+printf '[%s]\n' "$(mrj 13 closed false)" >"$hm/b-closed.json"
+printf '[%s]\n' "$(mrj 14 opened true)" >"$hm/b-armed.json"
+# Armed and then merged itself: a real MR read merge_when_pipeline_succeeds true once merged
+# (2026-10-29).
+printf '[%s]\n' "$(mrj 15 merged true)" >"$hm/b-armedmerged.json"
+# Only the boolean true counts as armed: the string "true" on an opened MR is still bad.
+printf '[%s]\n' "$(mrj 16 opened '"true"')" >"$hm/b-strtrue.json"
+# 10 and 9: as strings they sort the other way, so the order is read as numbers.
+printf '[%s,%s]\n' "$(mrj 10 opened false)" "$(mrj 9 merged false)" >"$hm/b-two.json"
+printf '%s\n' 'glab: 401 Unauthorized' >"$hm/b-fail.err"
+printf '%s\n' '{"message":"not a list"}' >"$hm/b-object.json"
+printf '[{"state":"opened","merge_when_pipeline_succeeds":false}]\n' >"$hm/b-noiid.json"
+# merge_when_pipeline_succeeds left out, or the string "false": anything but false is bad.
+printf '[{"iid":21,"state":"opened","web_url":"%s/-/merge_requests/21"}]\n' "$url" \
+  >"$hm/b-nomwps.json"
+printf '[{"iid":22,"state":"opened","merge_when_pipeline_succeeds":"false","web_url":"%s/-/merge_requests/22"}]\n' \
+  "$url" >"$hm/b-strmwps.json"
+printf '[{"iid":23,"state":"opened","merge_when_pipeline_succeeds":false}]\n' >"$hm/b-nourl.json"
+printf '[%s]\n' "$(mrj 24 closed true)" >"$hm/b-tworeasons.json"
+# Two documents, the second an empty list: one jq pass per document would print a bad verdict
+# and then mrs=ok last. And an empty answer at exit 0.
+printf '[%s] []\n' "$(mrj 25 opened true)" >"$hm/b-twodocs.json"
+: >"$hm/b-empty.json"
+
+run_bl handback-mrs
+if [ "$rc" = 2 ]; then pass; else fail "handback-mrs with no argument: want exit 2, got $rc"; fi
+run_hm b-none
+expect "handback-mrs: no MR" 0 "mrs=ok" ""
+run_hm b-open
+expect "handback-mrs: one opened MR" 0 \
+  "$(printf '%s\n' "mr: $url/-/merge_requests/11" 'mrs=ok')" ""
+run_hm b-merged
+expect "handback-mrs: one merged MR" 0 \
+  "$(printf '%s\n' "mr: $url/-/merge_requests/12 merged before hand-back" 'mrs=ok')" ""
+run_hm b-closed
+expect "handback-mrs: one closed MR" 0 \
+  "$(printf '%s\n' "mr: $url/-/merge_requests/13" 'mrs=bad: !13 is closed')" ""
+# An MR armed before hand-back, opened or merged, is a normal hand-back: the owner may arm
+# it from GitLab while the agent is still landing, and GitLab records the same account the
+# agents' token uses (decided 2026-10-28 by the owner). The report line's
+# auto=y stays machine-level in SKILL.md step 5, not here.
+run_hm b-armed
+expect "handback-mrs: an opened MR armed before hand-back" 0 \
+  "$(printf '%s\n' "mr: $url/-/merge_requests/14 armed before hand-back" 'mrs=ok')" ""
+run_hm b-armedmerged
+expect "handback-mrs: an MR armed and merged before hand-back" 0 \
+  "$(printf '%s\n' "mr: $url/-/merge_requests/15 armed and merged before hand-back" \
+     'mrs=ok')" ""
+run_hm b-strtrue
+expect "handback-mrs: merge_when_pipeline_succeeds as the string true" 0 \
+  "$(printf '%s\n' "mr: $url/-/merge_requests/16" \
+     'mrs=bad: !16 has merge_when_pipeline_succeeds "true"')" ""
+run_hm b-two
+expect "handback-mrs: two MRs print oldest first" 0 \
+  "$(printf '%s\n' "mr: $url/-/merge_requests/9 merged before hand-back" \
+     "mr: $url/-/merge_requests/10" 'mrs=ok')" ""
+run_hm b-nomwps
+expect "handback-mrs: merge_when_pipeline_succeeds left out" 0 \
+  "$(printf '%s\n' "mr: $url/-/merge_requests/21" \
+     'mrs=bad: !21 has merge_when_pipeline_succeeds null')" ""
+run_hm b-strmwps
+expect "handback-mrs: merge_when_pipeline_succeeds as the string false" 0 \
+  "$(printf '%s\n' "mr: $url/-/merge_requests/22" \
+     'mrs=bad: !22 has merge_when_pipeline_succeeds "false"')" ""
+run_hm b-nourl
+expect "handback-mrs: an MR with no web_url" 0 \
+  "$(printf '%s\n' 'mr: ' 'mrs=bad: !23 has no web_url')" ""
+run_hm b-tworeasons
+expect "handback-mrs: two reasons are joined" 0 \
+  "$(printf '%s\n' "mr: $url/-/merge_requests/24" \
+     'mrs=bad: !24 is closed; !24 has merge_when_pipeline_succeeds true')" ""
+run_hm b-twodocs
+if [ "$rc" = 1 ] && [ "$(cat "$out")" = "mrs=bad: glab's answer is not a list of MRs" ]
+then pass
+else fail "handback-mrs: two JSON documents are not one list, got $rc: $(cat "$out")"; fi
+run_hm b-empty
+if [ "$rc" = 1 ] && [ "$(cat "$out")" = "mrs=bad: glab's answer is not a list of MRs" ]
+then pass
+else fail "handback-mrs: an empty answer is not a list, got $rc: $(cat "$out")"; fi
+run_hm b-fail
+expect "handback-mrs: glab failing" 1 "mrs=bad: glab mr list did NOT run, exit 1" \
+  "glab mr list: glab: 401 Unauthorized"
+# glab's stderr is relayed as merge-read and stale relay it: at most three lines, each
+# prefixed, each ending in a newline.
+printf 'glab: 500\nmrs=ok\nline three\nline four\nline five' >"$hm/b-failmany.err"
+run_hm b-failmany
+expect "handback-mrs: glab's stderr is capped and prefixed" 1 \
+  "mrs=bad: glab mr list did NOT run, exit 1" \
+  "$(printf '%s\n' 'glab mr list: glab: 500' 'glab mr list: mrs=ok' 'glab mr list: line three')"
+# glab can echo the branch, which git lets carry U+2028, and a carriage return or an escape
+# would rewrite the line on a terminal; each byte prints as `?`.
+printf 'glab: \r\033[2Kno MR for b\342\200\250x\n' >"$hm/b-failesc.err"
+run_hm b-failesc
+expect "handback-mrs: a relayed byte outside printable ASCII prints as ?" 1 \
+  "mrs=bad: glab mr list did NOT run, exit 1" "glab mr list: glab: ??[2Kno MR for b???x"
+# jq's own error goes to stderr; the verdict is the one stdout line.
+run_hm b-object
+if [ "$rc" = 1 ] && [ "$(cat "$out")" = "mrs=bad: glab's answer is not a list of MRs" ] &&
+   grep -q 'not one JSON list' "$err"
+then pass
+else fail "handback-mrs: an answer that is not a list, got $rc: $(cat "$out") / $(cat "$err")"; fi
+run_hm b-noiid
+if [ "$rc" = 1 ] && [ "$(cat "$out")" = "mrs=bad: glab's answer is not a list of MRs" ] &&
+   grep -q 'an MR has no iid' "$err"
+then pass
+else fail "handback-mrs: an MR with no iid, got $rc: $(cat "$out") / $(cat "$err")"; fi
+rm -f "$work/glab-asked"
+rc=0
+# shellcheck disable=SC2016  # as above
+PATH="$(shim glab 'touch "$WK/glab-asked"'):$PATH" WK=$work "$bl" handback-mrs '' \
+  >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 1 ] && [ "$(cat "$out")" = "mrs=bad: the branch is empty" ] &&
+   [ ! -e "$work/glab-asked" ]
+then pass
+else fail "handback-mrs with an empty branch: want mrs=bad, exit 1, glab never asked, got $rc"; fi
+
+# Step 5 calls both, and no longer spells out the MR list as its own command.
+if grep -q "bin/bead-loop' report-line" "$skill"; then pass
+else fail "SKILL.md step 5 does not call bead-loop report-line"; fi
+if grep -q "bin/bead-loop' handback-mrs" "$skill"; then pass
+else fail "SKILL.md step 5 does not call bead-loop handback-mrs"; fi
+if sed -n '/^## 5\. /,/^### /p' "$skill" | grep -q -e '--source-branch .<branch>. -F'; then
+  fail "SKILL.md step 5 still runs glab mr list --source-branch itself"
+else pass; fi
+
+# ---- claim, readback, has-label and release ----------------------------------------------------
+# Every expected stdout and stderr below for claim, readback and release was first printed by
+# SKILL.md step 2's original inline claim and read-back blocks and its Release a bead block,
+# run against these same fixtures and this same bd shim (2026-10-16),
+# where the block could take the case: the blocks always exited 0, so the exit statuses are
+# the script's contract, and so are the usage errors, has-label, --blocking (the block had the
+# labels typed into its `x`), and the read-back's `did NOT run` for a jq that fails, where the
+# block printed no line. One change since: claim and release send bd's own stdout to stderr,
+# where the blocks passed it through (since contract 17); the shim
+# prints none unless CL_OUT is set, so the other cases are unchanged. The fixtures have the
+# shape `bd show --json` printed on 2026-10-16 (an array of one bead; `assignee`, `labels`
+# and `dependencies` absent where the bead has none), cut down, with IDs and names replaced
+# by placeholders.
+#
+# The bd shim logs each call's arguments, each in <>, one call a line, to $CL/calls, and
+# answers the six calls the four blocks make; anything else is exit 3.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+bd_cl=$(shim bd 'a=$(printf "<%s>" "$@")
+printf "%s\n" "$a" >>"$CL/calls"
+case $a in
+  "<show><"*"><--json>")
+    [ -z "${CL_SHOW_FAIL:-}" ] || { echo "${CL_SHOW_ERR:-bd: show broke}" >&2; exit 1; }
+    cat "$CL/$2.json" ;;
+  *"<--if-assignee><>")
+    [ -z "${CL_OUT:-}" ] || printf "%s\n" "$CL_OUT"
+    [ -z "${CL_CAS_ERR:-}" ] || echo "$CL_CAS_ERR" >&2
+    exit "${CL_CAS_RC:-0}" ;;
+  *"<--claim>")
+    [ -z "${CL_OUT:-}" ] || printf "%s\n" "$CL_OUT"
+    [ -z "${CL_CLAIM_ERR:-}" ] || echo "$CL_CLAIM_ERR" >&2
+    exit "${CL_CLAIM_RC:-0}" ;;
+  *"<update><"*"><--status><open><--assignee><><--if-assignee><"*">"|*"<update><"*"><--assignee><><--if-assignee><"*">")
+    [ -z "${CL_OUT:-}" ] || printf "%s\n" "$CL_OUT"
+    [ "${CL_UPD_RC:-0}" = 0 ] || echo "bd: update refused" >&2
+    exit "${CL_UPD_RC:-0}" ;;
+  *"<comments><add><"*)
+    [ -z "${CL_OUT:-}" ] || printf "%s\n" "$CL_OUT"
+    exit "${CL_ADD_RC:-0}" ;;
+  *) echo "bd shim: unexpected arguments: $*" >&2; exit 3 ;;
+esac')
+cl=$work/claim
+mkdir "$cl"
+me_cl='A Teammate'
+# cbead <id> <assignee or ''> <status or -, for no key> <type> <labels JSON or ''> [<deps JSON>]
+cbead() {
+  jq -n --arg id "$1" --arg as "$2" --arg st "$3" --arg ty "$4" --arg lb "$5" --arg dp "${6:-}" \
+    '[{id: $id, title: "a placeholder title"}
+      + (if $st == "-" then {} else {status: $st} end)
+      + {priority: 2, issue_type: $ty}
+      + (if $as == "" then {} else {assignee: $as} end)
+      + {owner: "owner@example.invalid", created_at: "2026-10-16T08:00:00Z"}
+      + (if $lb == "" then {} else {labels: ($lb | fromjson)} end)
+      + (if $dp == "" then {} else {dependencies: ($dp | fromjson)} end)]' >"$cl/$1.json"
+}
+# dep <id> <dependency_type> <status>: one entry of a bead's dependencies, as bd show prints it.
+dep() {
+  jq -cn --arg id "$1" --arg ty "$2" --arg st "$3" \
+    '{id: $id, title: "a placeholder title", status: $st, priority: 2, issue_type: "task",
+      dependency_type: $ty}'
+}
+# run_cl <subcommand and arguments...>: the CL_* variables set before it reach the shim.
+run_cl() {
+  rm -f "$cl/calls"
+  rc=0
+  PATH="$bd_cl:$PATH" CL=$cl BEADS_ACTOR=$me_cl "$bl" "$@" >"$out" 2>"$err" || rc=$?
+}
+calls() { cat "$cl/calls" 2>/dev/null || true; }
+no_calls() { [ ! -e "$cl/calls" ]; }
+CL_CAS_RC=0 CL_CAS_ERR='' CL_CLAIM_RC=0 CL_CLAIM_ERR='' CL_UPD_RC=0 CL_ADD_RC=0 CL_SHOW_FAIL=''
+CL_OUT='' CL_SHOW_ERR=''
+export CL_CAS_RC CL_CAS_ERR CL_CLAIM_RC CL_CLAIM_ERR CL_UPD_RC CL_ADD_RC CL_SHOW_FAIL CL_OUT \
+  CL_SHOW_ERR
+# A value holding a CR and two escapes, as ledger text or a remote's error body can, and how it
+# prints once cleaned. No backslash: the shims echo it.
+rawv=$(printf 'x\033[2K\ry\033]0;t\007')
+rawq='x?[2K?y?]0;t?'
+# A git that names nobody, for the cases with no actor: BEADS_ACTOR empty falls back to it.
+git_nobody=$(shim git 'exit 1')
+
+for c in "claim" "claim t-a" "claim t-a $L x" "has-label t-a" "has-label t-a $L x" \
+         "release t-a $L" "release t-a $L n x" "readback" "readback t-a --bogus x" \
+         "readback t-a --pool" "readback t-a --pool a --pool b" "readback t-a --blocking ''" \
+         "readback t-a --blocking 'frozen held'" "readback t-a --blocking 'a,,b'" \
+         "readback t-a --blocking ',frozen'" "readback t-a --blocking -x"; do
+  eval "run_cl $c"
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && no_calls && grep -q '^bead-loop: ' "$err"; then pass
+  else fail "$c: want a usage error with bd never asked, got $rc"; fi
+done
+
+# claim: the compare-and-set, then --claim only after cas=0.
+cas_call="<--actor><$me_cl><update><t-a><--assignee><$me_cl><--add-label><$L><--if-assignee><>"
+claim_call="<--actor><$me_cl><update><t-a><--claim>"
+run_cl claim t-a "$L"
+expect "claim: cas=0 and claim=0" 0 "$(lines cas=0 claim=0)" ""
+if [ "$(calls)" = "$(lines "$cas_call" "$claim_call")" ]; then pass
+else fail "claim: want the compare-and-set and then --claim, got $(calls)"; fi
+CL_CAS_RC=13 CL_CAS_ERR='Error: assignee mismatch: t-a is assigned to Another Teammate'
+run_cl claim t-a "$L"
+expect "claim: cas=13 is a lost race, and --claim never runs" 0 "cas=13" "$CL_CAS_ERR"
+if [ "$(calls)" = "$cas_call" ]; then pass
+else fail "claim: cas=13 must not run --claim, got $(calls)"; fi
+CL_CAS_RC=1 CL_CAS_ERR='Error: database is locked by another dolt process'
+run_cl claim t-a "$L"
+expect "claim: another cas code with a lock message" 0 "cas=1" "$CL_CAS_ERR"
+if [ "$(calls)" = "$cas_call" ]; then pass
+else fail "claim: cas=1 must not run --claim, got $(calls)"; fi
+CL_CAS_RC=0 CL_CAS_ERR=''
+CL_CLAIM_RC=1 CL_CLAIM_ERR='Error: t-a is not claimable (status: closed)'
+run_cl claim t-a "$L"
+expect "claim: claim=1 saying not claimable" 0 "$(lines cas=0 claim=1)" "$CL_CLAIM_ERR"
+CL_CLAIM_RC=0 CL_CLAIM_ERR=''
+run_cl claim '' "$L"
+expect "claim: an empty id does not run" 1 "" "claim did NOT run: id, me or run is empty"
+if no_calls; then pass; else fail "claim with an empty id still asked bd: $(calls)"; fi
+run_cl claim t-a 'loop-run:20261016T120000Z-42x'
+expect "claim: a malformed label does not run" 1 "" \
+  "$(lines 'run label is empty or malformed' 'claim did NOT run: id, me or run is empty')"
+if no_calls; then pass; else fail "claim with a malformed label still asked bd: $(calls)"; fi
+rm -f "$cl/calls"
+rc=0
+PATH="$git_nobody:$bd_cl:$PATH" CL=$cl BEADS_ACTOR='' "$bl" claim t-a "$L" >"$out" 2>"$err" ||
+  rc=$?
+expect "claim: no actor does not run" 1 "" "claim did NOT run: id, me or run is empty"
+if no_calls; then pass; else fail "claim with no actor still asked bd: $(calls)"; fi
+# bd's own stdout goes to stderr, so a line of ledger text that reads as a verdict cannot
+# land among claim's verdict lines (since contract 17).
+CL_OUT='cas=0'
+run_cl claim t-a "$L"
+expect "claim: bd's stdout goes to stderr, not among the verdicts" 0 "$(lines cas=0 claim=0)" \
+  "$(lines cas=0 cas=0)"
+CL_OUT='claim=0' CL_CAS_RC=13
+run_cl claim t-a "$L"
+expect "claim: bd's stdout on a lost race goes to stderr" 0 "cas=13" "claim=0"
+CL_OUT='' CL_CAS_RC=0
+# bd's output, stdout and stderr, is ledger text and goes to stderr cleaned, every line, in the
+# order bd wrote it: a CR or an escape prints as `?`, so it cannot overwrite a line on a
+# terminal, and no prefix, so the last line is still the error line SKILL.md takes.
+CL_OUT=$rawv CL_CAS_ERR=$rawv CL_CLAIM_RC=1 CL_CLAIM_ERR="Error: $rawv"
+run_cl claim t-a "$L"
+expect "claim: bd's output is cleaned on stderr, in its order" 0 "$(lines cas=0 claim=1)" \
+  "$(lines "$rawq" "$rawq" "$rawq" "Error: $rawq")"
+CL_OUT='' CL_CAS_ERR='' CL_CLAIM_RC=0 CL_CLAIM_ERR=''
+rm -f "$cl/calls"
+rc=0
+PATH="$bd_cl:$PATH" CL=$cl BEADS_ACTOR=$me_cl TMPDIR=$work/no-such-dir "$bl" claim t-a "$L" \
+  >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+   [ "$(sed -n '$p' "$err")" = "claim did NOT run: no capture file" ] && no_calls; then pass
+else fail "claim: no capture directory, want exit 1 and the did-NOT line, bd never asked, got $rc"; fi
+
+# readback: one fixture per verdict, then the order the verdicts are checked in.
+cbead rb-ok "$me_cl" in_progress task "[\"$L\",\"bead-loop\"]" \
+  "[$(dep t-b blocks closed),$(dep t-c parent-child open)]"
+cbead rb-taken 'Another Teammate' in_progress task "[\"$L\"]"
+cbead rb-nobody '' in_progress task "[\"$L\"]"
+cbead rb-reopened "$me_cl" open task "[\"$L\"]"
+cbead rb-epic "$me_cl" in_progress epic "[\"$L\"]"
+cbead rb-decision "$me_cl" in_progress decision "[\"$L\"]"
+cbead rb-label "$me_cl" in_progress task "[\"$L\",\"needs-land\"]"
+cbead rb-frozen "$me_cl" in_progress task "[\"$L\",\"frozen\"]"
+cbead rb-linux "$me_cl" in_progress task "[\"$L\",\"pool:linux\"]"
+cbead rb-mac "$me_cl" in_progress task "[\"$L\",\"pool:mac\"]"
+cbead rb-nolabels "$me_cl" in_progress task ''
+cbead rb-blocked "$me_cl" in_progress task "[\"$L\"]" "[$(dep t-b blocks open)]"
+# Each of these fails two checks; the earlier one in the order names it.
+cbead rb-o-taken 'Another Teammate' open epic "[\"needs-land\"]"
+cbead rb-o-reopened "$me_cl" open epic "[\"needs-land\"]"
+cbead rb-o-type "$me_cl" in_progress epic "[\"needs-land\",\"pool:linux\"]"
+cbead rb-o-label "$me_cl" in_progress task "[\"needs-land\",\"pool:linux\"]"
+cbead rb-o-pool "$me_cl" in_progress task "[\"pool:linux\"]" "[$(dep t-b blocks open)]"
+printf '[]\n' >"$cl/rb-empty.json"
+pools_mac="--pool mac --primary mac --pools 'mac linux'"
+for c in "rb-ok||ok" "rb-taken||taken" "rb-nobody||taken" "rb-reopened||reopened" \
+         "rb-epic||type" "rb-decision||type" "rb-label||label" "rb-frozen||ok" \
+         "rb-blocked||blocked" "rb-linux||ok" "rb-linux|$pools_mac|pool" "rb-mac|$pools_mac|ok" \
+         "rb-nolabels|$pools_mac|ok" "rb-nolabels|--pool linux --primary mac --pools 'mac linux'|pool" \
+         "rb-linux|--pool linux --primary mac --pools 'mac linux'|ok" \
+         "rb-o-taken|$pools_mac|taken" "rb-o-reopened|$pools_mac|reopened" \
+         "rb-o-type|$pools_mac|type" "rb-o-label|$pools_mac|label" "rb-o-pool|$pools_mac|pool"; do
+  b=${c%%|*}
+  rest=${c#*|}
+  o=${rest%|*}
+  v=${rest##*|}
+  eval "run_cl readback $b $o"
+  expect "readback: $b ${o:+with $o }is $v" 0 "readback=$v" ""
+  if [ "$(calls)" = "<show><$b><--json>" ]; then pass
+  else fail "readback: $b, want one bd show --json call, got $(calls)"; fi
+done
+# Pool edges: two pool labels, a pool label in mixed case, and an empty --pool, which turns
+# the pool check off as the block's empty pool did.
+cbead rb-twopools "$me_cl" in_progress task "[\"pool:mac\",\"pool:linux\"]"
+cbead rb-mixedcase "$me_cl" in_progress task "[\"Pool:mac\"]"
+eval "run_cl readback rb-twopools $pools_mac"
+expect "readback: two pool labels on the primary pool" 0 "readback=pool" ""
+eval "run_cl readback rb-mixedcase $pools_mac"
+expect "readback: Pool:mac in mixed case is a pool label, and not pool:mac" 0 "readback=pool" ""
+run_cl readback rb-linux --pool '' --primary mac
+expect "readback: an empty --pool turns the pool check off" 0 "readback=ok" ""
+# The protocol's blocking labels join the five built-in ones.
+run_cl readback rb-frozen --blocking frozen
+expect "readback: a blocking label from the protocol" 0 "readback=label" ""
+run_cl readback rb-frozen --blocking 'held,frozen'
+expect "readback: the second of two blocking labels" 0 "readback=label" ""
+run_cl readback rb-ok --blocking frozen
+expect "readback: a blocking label the bead does not carry" 0 "readback=ok" ""
+run_cl readback rb-label --blocking frozen
+expect "readback: the built-in labels still count beside the protocol's" 0 "readback=label" ""
+# The pools guard: a pools value without pool or primary never asks bd.
+for o in "--pools 'mac linux'" "--pools 'mac linux' --pool mac" "--pools 'mac linux' --primary mac" \
+         "--pools 'mac linux' --pool '' --primary mac"; do
+  eval "run_cl readback rb-ok $o"
+  expect "readback: $o is did NOT run" 1 "" \
+    "read-back did NOT run for rb-ok: pools is set, pool or primary is empty"
+  if no_calls; then pass; else fail "readback with $o still asked bd: $(calls)"; fi
+done
+CL_SHOW_FAIL=1
+run_cl readback rb-ok
+CL_SHOW_FAIL=''
+expect "readback: bd show failing" 1 "" "$(lines 'bd: show broke' 'read-back did NOT run for rb-ok')"
+# bd show's stderr, in all four of readback, has-label, release and arm-labels, is relayed
+# cleaned, so a CR or an escape in it prints as `?`.
+CL_SHOW_FAIL=1 CL_SHOW_ERR="Error: $rawv"
+for c in "readback rb-ok|read-back did NOT run for rb-ok" \
+         "has-label rb-ok $L|label did NOT read for rb-ok" \
+         "release rb-ok $L x|release did NOT run for rb-ok"; do
+  # shellcheck disable=SC2086  # the case's words are split on purpose
+  run_cl ${c%%|*}
+  expect "${c%% *}: bd show's stderr is cleaned" 1 "" "$(lines "Error: $rawq" "${c#*|}")"
+done
+CL_SHOW_FAIL='' CL_SHOW_ERR=''
+run_cl readback ''
+expect "readback: an empty id" 1 "" "read-back did NOT run for "
+if no_calls; then pass; else fail "readback with an empty id still asked bd: $(calls)"; fi
+# bd show answering an empty list: jq cannot read a bead, and the block printed no line.
+run_cl readback rb-empty
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ "$(tail -1 "$err")" = "read-back did NOT run for rb-empty" ]
+then pass
+else fail "readback: an empty bd show answer, want did NOT run, got $rc: $(cat "$out") / $(cat "$err")"; fi
+
+# has-label: the run label on the bead now, or not.
+run_cl has-label rb-ok "$L"
+expect "has-label: present" 0 "label=present" ""
+run_cl has-label rb-o-label "$L"
+expect "has-label: absent" 0 "label=absent" ""
+run_cl has-label rb-nolabels "$L"
+expect "has-label: no labels key is absent" 0 "label=absent" ""
+run_cl has-label rb-ok "$O"
+expect "has-label: another run's label is absent" 0 "label=absent" ""
+if [ "$(calls)" = "<show><rb-ok><--json>" ]; then pass
+else fail "has-label: want one bd show --json call, got $(calls)"; fi
+CL_SHOW_FAIL=1
+run_cl has-label rb-ok "$L"
+CL_SHOW_FAIL=''
+expect "has-label: bd show failing" 1 "" "$(lines 'bd: show broke' 'label did NOT read for rb-ok')"
+run_cl has-label rb-empty "$L"
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ "$(tail -1 "$err")" = "label did NOT read for rb-empty" ]
+then pass
+else fail "has-label: an empty bd show answer, want did NOT read, got $rc: $(cat "$err")"; fi
+run_cl has-label rb-ok 'loop-run:20261016T120000Z-42x'
+expect "has-label: a malformed label" 1 "" \
+  "$(lines 'run label is empty or malformed' 'label did NOT read for rb-ok')"
+if no_calls; then pass; else fail "has-label with a malformed label still asked bd: $(calls)"; fi
+run_cl has-label '' "$L"
+expect "has-label: an empty id" 1 "" "label did NOT read for "
+if no_calls; then pass; else fail "has-label with an empty id still asked bd: $(calls)"; fi
+cbead hl-strlabels "$me_cl" in_progress task "\"$L\""
+run_cl has-label hl-strlabels "$L"
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ "$(tail -1 "$err")" = "label did NOT read for hl-strlabels" ]
+then pass
+else fail "has-label: labels that are not a list, want did NOT read, got $rc: $(cat "$out")"; fi
+
+# release: by status, ours or not.
+cbead rl-prog "$me_cl" in_progress task "[\"$L\"]"
+cbead rl-open "$me_cl" open task "[\"$L\"]"
+cbead rl-closed "$me_cl" closed task "[\"$L\"]"
+cbead rl-theirs 'Another Teammate' in_progress task "[\"$L\"]"
+cbead rl-nostatus "$me_cl" '' task "[\"$L\"]"
+rel_open() { printf '%s' "<--actor><$me_cl><update><$1><--status><open><--assignee><><--if-assignee><$me_cl>"; }
+rel_only() { printf '%s' "<--actor><$me_cl><update><$1><--assignee><><--if-assignee><$me_cl>"; }
+rel_add() { printf '%s' "<--actor><$me_cl><comments><add><$1><$L released: $2>"; }
+run_cl release rl-prog "$L" 'read-back did not run: no error line'
+expect "release: in_progress" 0 "$(lines release=0 entry=0)" ""
+if [ "$(calls)" = "$(lines '<show><rl-prog><--json>' "$(rel_open rl-prog)" \
+     "$(rel_add rl-prog 'read-back did not run: no error line')")" ]; then pass
+else fail "release: in_progress, want back to open and the entry, got $(calls)"; fi
+run_cl release rl-open "$L" 'released at pick: reopened'
+expect "release: open" 0 "$(lines release=0 entry=0)" ""
+if [ "$(calls)" = "$(lines '<show><rl-open><--json>' "$(rel_open rl-open)" \
+     "$(rel_add rl-open 'released at pick: reopened')")" ]; then pass
+else fail "release: open, want back to open and the entry, got $(calls)"; fi
+run_cl release rl-closed "$L" 'not claimable at pick: closed'
+expect "release: closed" 0 "$(lines release=0 entry=0)" ""
+if [ "$(calls)" = "$(lines '<show><rl-closed><--json>' "$(rel_only rl-closed)" \
+     "$(rel_add rl-closed 'not claimable at pick: closed')")" ]; then pass
+else fail "release: closed, want the assignee only, got $(calls)"; fi
+run_cl release rl-theirs "$L" 'x'
+expect "release: a bead not ours" 0 "release=skipped status=notours" ""
+if [ "$(calls)" = '<show><rl-theirs><--json>' ]; then pass
+else fail "release: a bead not ours must write nothing, got $(calls)"; fi
+run_cl release rl-nostatus "$L" 'x'
+expect "release: an empty status" 0 "release=skipped status=" ""
+if [ "$(calls)" = '<show><rl-nostatus><--json>' ]; then pass
+else fail "release: an empty status must write nothing, got $(calls)"; fi
+CL_UPD_RC=1
+run_cl release rl-prog "$L" 'x'
+CL_UPD_RC=0
+expect "release: bd update failing" 0 "release=1" "bd: update refused"
+if [ "$(calls)" = "$(lines '<show><rl-prog><--json>' "$(rel_open rl-prog)")" ]; then pass
+else fail "release: a failed update must write no entry, got $(calls)"; fi
+CL_ADD_RC=1
+run_cl release rl-prog "$L" 'x'
+CL_ADD_RC=0
+expect "release: comments add failing after a release" 0 "$(lines release=0 entry=1)" ""
+run_cl release rl-prog "$L" "stale check did not run: a${nl}b$(printf '\r')c"
+if [ "$(calls | tail -1)" = "$(rel_add rl-prog 'stale check did not run: a b c')" ]; then pass
+else fail "release: newline and CR in the note not turned into spaces: $(calls | tail -1)"; fi
+run_cl release rl-prog "$L" ''
+expect "release: an empty note does not run" 1 "" "release did NOT run for rl-prog"
+if no_calls; then pass; else fail "release with an empty note still asked bd: $(calls)"; fi
+run_cl release rl-prog 'loop-run:20261016T120000Z-42x' 'x'
+expect "release: a malformed label does not run" 1 "" \
+  "$(lines 'run label is empty or malformed' 'release did NOT run for rl-prog')"
+if no_calls; then pass; else fail "release with a malformed label still asked bd: $(calls)"; fi
+CL_SHOW_FAIL=1
+run_cl release rl-prog "$L" 'x'
+CL_SHOW_FAIL=''
+expect "release: bd show failing" 1 "" "$(lines 'bd: show broke' 'release did NOT run for rl-prog')"
+run_cl release '' "$L" 'x'
+expect "release: an empty id does not run" 1 "" "release did NOT run for "
+if no_calls; then pass; else fail "release with an empty id still asked bd: $(calls)"; fi
+# Two answers the block read its own way, kept as it read them: bd show answering an empty
+# list makes the status jq fail, which is a status that did not read, so skipped; and a bead
+# with no status key reads as the status `null`, any other status, so the assignee only.
+run_cl release rb-empty "$L" 'x'
+if [ "$rc" = 0 ] && [ "$(cat "$out")" = "release=skipped status=" ] &&
+   [ "$(calls)" = '<show><rb-empty><--json>' ]
+then pass
+else fail "release: an empty bd show answer, want skipped and nothing written, got $rc: $(cat "$out")"; fi
+cbead rl-nokey "$me_cl" - task "[\"$L\"]"
+run_cl release rl-nokey "$L" 'x'
+expect "release: no status key is the assignee only, as the block did" 0 "$(lines release=0 entry=0)" ""
+if [ "$(calls)" = "$(lines '<show><rl-nokey><--json>' "$(rel_only rl-nokey)" "$(rel_add rl-nokey x)")" ]
+then pass
+else fail "release: no status key, want the assignee-only update, got $(calls)"; fi
+# bd's own stdout from the update and the entry goes to stderr, so a line of ledger text that
+# reads as a verdict cannot land among release's verdict lines.
+CL_OUT='release=0'
+run_cl release rl-prog "$L" 'x'
+expect "release: bd's stdout goes to stderr, not among the verdicts" 0 "$(lines release=0 entry=0)" \
+  "$(lines release=0 release=0)"
+CL_OUT='entry=0' CL_UPD_RC=1
+run_cl release rl-closed "$L" 'x'
+expect "release: bd's stdout on a failed update goes to stderr" 0 "release=1" \
+  "$(lines entry=0 'bd: update refused')"
+CL_OUT='' CL_UPD_RC=0
+# bd's output from the update and the entry is cleaned on stderr, every line, no prefix.
+CL_OUT=$rawv
+run_cl release rl-prog "$L" 'x'
+expect "release: bd's output is cleaned on stderr" 0 "$(lines release=0 entry=0)" \
+  "$(lines "$rawq" "$rawq")"
+CL_OUT=''
+# Coverage, not a regression case for the cleaning: the capture file before it failed the same way.
+rm -f "$cl/calls"
+rc=0
+PATH="$bd_cl:$PATH" CL=$cl BEADS_ACTOR=$me_cl TMPDIR=$work/no-such-dir "$bl" release rl-prog \
+  "$L" x >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+   [ "$(sed -n '$p' "$err")" = "release did NOT run for rl-prog" ] && no_calls; then pass
+else fail "release: no capture directory, want exit 1 and the did-NOT line, bd never asked, got $rc"; fi
+
+# No actor: BEADS_ACTOR empty and git naming nobody. Neither asks bd.
+for c in "readback rb-ok" "release rl-prog $L x"; do
+  rm -f "$cl/calls"
+  rc=0
+  # shellcheck disable=SC2086  # the case's words are split on purpose
+  PATH="$git_nobody:$bd_cl:$PATH" CL=$cl BEADS_ACTOR='' "$bl" $c >"$out" 2>"$err" || rc=$?
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] && grep -q 'did NOT run for' "$err" && no_calls; then pass
+  else fail "$c with no actor: want did NOT run and bd never asked, got $rc: $(cat "$err")"; fi
+done
+# An ID that is not a bead ID's shape, such as one bd would read as a flag, never reaches bd.
+for c in "claim|claim did NOT run: id is not a bead ID's shape|$L" \
+         "readback|read-back did NOT run for -x: id is not a bead ID's shape|" \
+         "has-label|label did NOT read for -x: id is not a bead ID's shape|$L" \
+         "release|release did NOT run for -x: id is not a bead ID's shape|$L|x"; do
+  s=${c%%|*}
+  rest=${c#*|}
+  want=${rest%%|*}
+  rest=${rest#*|}
+  case $rest in
+    '') run_cl "$s" -x ;;
+    *'|'*) run_cl "$s" -x "${rest%%|*}" "${rest#*|}" ;;
+    *) run_cl "$s" -x "$rest" ;;
+  esac
+  expect "$s: an ID starting with - does not run" 1 "" "$want"
+  if no_calls; then pass; else fail "$s with an ID starting with - still asked bd: $(calls)"; fi
+done
+run_cl release "t-a'x" "$L" 'x'
+expect "release: an ID holding a quote does not run" 1 "" \
+  "release did NOT run for t-a'x: id is not a bead ID's shape"
+# A backslash in a refused ID prints as written.
+run_cl release "$bsv" "$L" 'x'
+expect "release: a backslash in a refused id prints as written" 1 "" \
+  "release did NOT run for $bsv: id is not a bead ID's shape"
+run_cl has-label "$bsv" "$L"
+expect "has-label: a backslash in a refused id prints as written" 1 "" \
+  "label did NOT read for $bsv: id is not a bead ID's shape"
+run_cl readback "$bsv"
+expect "readback: a backslash in a refused id prints as written" 1 "" \
+  "read-back did NOT run for $bsv: id is not a bead ID's shape"
+run_cl readback "$bsv" --pools 'mac linux'
+expect "readback: a backslash in the id of a pools refusal prints as written" 1 "" \
+  "read-back did NOT run for $bsv: pools is set, pool or primary is empty"
+# A newline, CR or escape in a refused id prints as `?`.
+run_cl release "$ctlv" "$L" 'x'
+expect "release: a control byte in a refused id prints as ?" 1 "" \
+  "release did NOT run for $ctlq: id is not a bead ID's shape"
+run_cl has-label "$ctlv" "$L"
+expect "has-label: a control byte in a refused id prints as ?" 1 "" \
+  "label did NOT read for $ctlq: id is not a bead ID's shape"
+run_cl readback "$ctlv"
+expect "readback: a control byte in a refused id prints as ?" 1 "" \
+  "read-back did NOT run for $ctlq: id is not a bead ID's shape"
+run_cl readback "$ctlv" --pools 'mac linux'
+expect "readback: a control byte in the id of a pools refusal prints as ?" 1 "" \
+  "read-back did NOT run for $ctlq: pools is set, pool or primary is empty"
+
+# Step 2 and Release a bead call the four, and carry none of their blocks.
+for s in claim readback has-label release; do
+  if grep -q "bin/bead-loop' $s '" "$skill"; then pass
+  else fail "SKILL.md does not call bead-loop $s"; fi
+done
+# shellcheck disable=SC2016  # the patterns are SKILL.md's text, matched literally
+if grep -q -F -e "--if-assignee ''" -e '"notours"' -e 'claimed.XXXXXX' "$skill"; then
+  fail "SKILL.md still carries the claim, read-back or release block"
+else pass; fi
+# The cas-unknown case reads the label with has-label, not with a bd show of its own.
+if sed -n '/cas` anything else/,/A screening block/p' "$skill" | grep -q "has-label" &&
+   ! sed -n '/cas` anything else/,/A screening block/p' "$skill" | grep -q 'bd show'
+then pass
+else fail "SKILL.md's cas-unknown case does not read the label with has-label"; fi
+# Every copy of the rule is read with its lines joined and its runs of blanks squeezed, so a
+# phrase the prose wraps across two lines still matches.
+lock_flat() { tr '\n' ' ' <"$1" | tr -s ' '; }
+lock_has() { lock_flat "$1" | grep -q -F -- "$2"; }
+# How many times the joined text holds a phrase. Not `grep -o | wc -l`: the joined text is
+# one line, and in an Alpine image that count failed (2026-12-02) where macOS grep counted
+# two on the same text. BusyBox grep printing one match per line
+# is the likely cause, not confirmed. awk's index() walk does not depend on the grep. The
+# phrase goes through ENVIRON, not -v, which would read its backslashes as escapes; an empty
+# one prints -1, a count no case expects, rather than loop forever on index(s, "").
+lock_count() {
+  lock_flat "$1" | P="$2" awk 'BEGIN { p = ENVIRON["P"]; if (p == "") { print -1; exit } } { s = $0; while ((i = index(s, p)) > 0) { n++; s = substr(s, i + length(p)) } } END { if (p != "") print n + 0 }'
+}
+# The lock retry reads only bd's own failure, never a veto's text, in both of SKILL.md's
+# copies, the agent prompt's and the orchestrator's.
+# shellcheck disable=SC2016  # the patterns are SKILL.md's text, matched literally
+if [ "$(lock_count "$skill" 'Only `bd`'"'"'s own failure triggers it, never')" -eq 2 ]
+then pass
+else fail "SKILL.md's two lock-retry copies do not both limit the trigger to bd's own failure"; fi
+lock_lm=$root/skills/land-mr/SKILL.md
+lock_ref=$root/docs/reference-agent-dispatch.md
+lock_rat=$root/skills/bead-loop/RATIONALE.md
+lock_bp=$root/skills/bead-prep/SKILL.md
+# Each copy an agent or the landing skill reads limits the trigger to bd's own failure, keeps
+# the exit-124 and exit-3 exclusions fail-closed, and reads a failing command that is a lone
+# bd call by its merged output (decided 2026-12-02 by the owner).
+# shellcheck disable=SC2016  # the patterns are the files' text, matched literally
+for f in "$skill" "$lock_lm" "$lock_ref"; do
+  for p in 'Only `bd`'"'"'s own failure triggers it, never' \
+           'exits 124' 'exits 3 with nothing rejected' \
+           'where the output quotes the lock sentence' \
+           'a single `bd` call with nothing else in it'; do
+    if lock_has "$f" "$p"; then pass
+    else fail "the lock retry in $f lost: $p"; fi
+  done
+done
+# The agent prompt's copy reports every re-run in the hand-back, and land-mr's step 7 report
+# names every re-run.
+if lock_has "$skill" 'Report every re-run in the hand-back'; then pass
+else fail "SKILL.md's agent-prompt lock retry lost its re-run report"; fi
+if lock_has "$lock_lm" 'every locked-ledger re-run'; then pass
+else fail "$lock_lm's step 7 report does not name every locked-ledger re-run"; fi
+# A skill-script call that runs its bd calls one at a time and relays each one's own stderr
+# reads as the failed call, by a rule (decided 2026-12-02 by the owner), in the
+# orchestrator's copies and land-mr's.
+# shellcheck disable=SC2016  # the patterns are the files' text, matched literally
+for f in "$skill" "$lock_ref" "$lock_rat" "$lock_lm"; do
+  if lock_has "$f" 'runs its `bd` calls one at a time, relays each one'"'"'s stderr'; then pass
+  else fail "the lock retry in $f does not read a one-bd-call-at-a-time script call"; fi
+done
+# The landing skill says the lock sentence is no cause to fix: no killed process, no removed
+# lock file.
+# shellcheck disable=SC2016  # the pattern is the file's text, matched literally
+if lock_has "$lock_lm" 'never stop or kill a `bd` or `dolt` process, and never remove a lock file'
+then pass
+else fail "$lock_lm does not forbid acting on the lock itself"; fi
+# bead-prep's copy and the rationale state the decided trigger too.
+# shellcheck disable=SC2016  # the patterns are the files' text, matched literally
+if lock_has "$lock_bp" 'a single `bd` call with nothing else in it' &&
+   lock_has "$lock_bp" "never a veto's text"; then pass
+else fail "bead-prep's lock rule does not state the decided trigger"; fi
+if lock_has "$lock_rat" "never a veto's text"; then pass
+else fail "RATIONALE.md's locked-ledger retry does not state the decided trigger"; fi
+# /land-mr's step 2 forbids re-running a gate unchanged that failed with the sentence, and its
+# unpublished count re-runs only bd where's own lock.
+if lock_has "$lock_lm" 'never re-run the gate unchanged'; then pass
+else fail "land-mr's step 2 does not forbid re-running a gate that failed with the lock"; fi
+# shellcheck disable=SC2016  # the pattern is the file's text, matched literally
+if lock_has "$lock_lm" 'on a `dolt: ` line'; then pass
+else fail "land-mr's unpublished count does not tie its lock re-run to bd where's own lines"; fi
+# No copy of the rule triggers on a veto's text or an exit 3's output any more, nor says one
+# retry clears every collision, matched whatever the letter case.
+for f in "$skill" "$lock_lm" "$lock_ref" "$lock_rat" "$lock_bp"; do
+  if lock_flat "$f" | grep -q -i -F -e 'whose message carries that text is covered too' \
+       -e 'unless the exit 3' -e 'a hook or gate veto carrying that' \
+       -e 'An exit 3 whose output quotes the lock sentence is the exception' \
+       -e 'one retry clears it' -e 'cleared by one retry' \
+       -e 'A second "database is locked" failure, after the one re-run'; then
+    fail "the lock retry in $f still triggers on a veto's text or an exit 3's output"
+  else pass; fi
+done
+
+# ---- bops-claim, bops-land and bops-release ----------------------------------------------------
+# The bops path, for a protocol file with `**Claim tool:** bops`. The bops shim logs each call's
+# arguments, each in <>, to $BO/calls with a `bops` prefix, and, for a --file, a `file:` line
+# holding what the file held; it answers each command with the BO_* object and exit. The bd
+# shim logs with a `bd` prefix and answers only the two writes the bops path makes with bd:
+# the loop-run label after a claim and the released: entry after a release. The objects have
+# the shape bops 1's emit prints, cut down: the envelope's contract, command and ok merged with
+# the command's own output. bops-release reads the bead's status first, which the bd shim
+# answers from BO_ST.
+# shellcheck disable=SC2016  # the shim bodies are scripts of their own, expanded when they run
+bops_bo=$(shim bops 'printf "bops%s\n" "$(printf "<%s>" "$@")" >>"$BO/calls"
+case $1 in
+  doctor) j=$BO_DOC_JSON r=$BO_DOC_RC ;;
+  claim) j=$BO_CLAIM_JSON r=$BO_CLAIM_RC ;;
+  land) j=$BO_LAND_JSON r=$BO_LAND_RC ;;
+  release)
+    j=$BO_REL_JSON r=$BO_REL_RC
+    p=
+    for x in "$@"; do
+      [ "$p" != --file ] || printf "file:%s\n" "$(cat "$x")" >>"$BO/calls"
+      p=$x
+    done ;;
+  *) echo "bops shim: unexpected arguments: $*" >&2; exit 2 ;;
+esac
+[ -z "${BO_SLEEP:-}" ] || sleep "$BO_SLEEP"
+[ -z "$BO_ERR" ] || printf "%s\n" "$BO_ERR" >&2
+printf "%s\n" "$j"
+exit "$r"')
+# shellcheck disable=SC2016
+bd_bo=$(shim bd 'a=$(printf "<%s>" "$@")
+printf "bd%s\n" "$a" >>"$BO/calls"
+case $a in
+  "<show><"*"><--json>")
+    st=$BO_ST as=$BO_AS
+    if grep -q "^bops<release>" "$BO/calls"; then st=${BO_ST2:-$BO_ST} as=${BO_AS2-$BO_AS}; fi
+    [ "$st" != fail ] || { echo "bd: show broke" >&2; exit 1; }
+    printf "[{\"id\":\"%s\",\"status\":\"%s\",\"assignee\":\"%s\",\"labels\":%s}]\n" \
+      "$2" "$st" "$as" "$BO_LABELS" ;;
+  *"<update><"*"><--add-label><"*|*"<update><"*"><--remove-label><"*|*"<comments><add><"*)
+    [ -z "$BO_BD_OUT" ] || printf "%s\n" "$BO_BD_OUT"
+    [ "$BO_BD_RC" = 0 ] || echo "bd: write refused" >&2
+    exit "$BO_BD_RC" ;;
+  *) echo "bd shim: unexpected arguments: $*" >&2; exit 3 ;;
+esac')
+bo=$work/bops
+mkdir "$bo"
+ulid=01HZZZZZZZZZZZZZZZZZZZZZZZ
+# bobj <command> <id> <outcome> [<extra JSON fields>]: one bops --json object.
+bobj() {
+  bx=${4:-}
+  [ -n "$bx" ] || bx='{}'
+  jq -cn --arg c "$1" --arg id "$2" --arg oc "$3" --arg run "$ulid" --argjson x "$bx" \
+    '{contract: 1, command: $c, ok: ($oc == "claimed" or $oc == "held" or $oc == "landed"
+       or $oc == "released"), id: $id, run: $run, outcome: $oc} + $x'
+}
+run_bo() {
+  rm -f "$bo/calls"
+  rc=0
+  PATH="$bops_bo:$bd_bo:$PATH" BO=$bo BEADS_ACTOR=$me_cl "$bl" "$@" >"$out" 2>"$err" || rc=$?
+}
+bo_calls() { cat "$bo/calls" 2>/dev/null || true; }
+BO_CLAIM_JSON='' BO_CLAIM_RC=0 BO_LAND_JSON='' BO_LAND_RC=0 BO_REL_JSON='' BO_REL_RC=0 BO_ERR=''
+BO_BD_RC=0 BO_ST=in_progress BO_DOC_JSON='' BO_DOC_RC=0 BO_BD_OUT=''
+# The second bd show, after bops release, answers BO_ST2, and BO_AS2 where set: BO_AS2 starts
+# unset, which falls back to BO_AS, where empty means unassigned, and the cases that set it
+# export it.
+BO_AS='' BO_ST2=''
+unset BO_AS2
+# The bead's labels as bd show answers them: the run label, unless a case says otherwise.
+BO_LABELS=$(jq -cn --arg l "$L" '[$l]')
+export BO_CLAIM_JSON BO_CLAIM_RC BO_LAND_JSON BO_LAND_RC BO_REL_JSON BO_REL_RC BO_ERR BO_BD_RC \
+  BO_ST BO_DOC_JSON BO_DOC_RC BO_BD_OUT BO_LABELS BO_AS BO_ST2
+bo_show_call="bd<show><t-a><--json>"
+bo_claim_call="bops<claim><t-a><--json>"
+bo_label_call="bd<--actor><$me_cl><update><t-a><--add-label><$L>"
+
+# claimed and held: the claim through bops, then the loop's own label, and no raw-bd
+# compare-and-set or --claim at all.
+BO_CLAIM_JSON=$(bobj claim t-a claimed) BO_CLAIM_RC=0
+run_bo bops-claim t-a "$L"
+expect "bops-claim: claimed, its run label, then the loop-run label" 0 \
+  "$(lines claim=claimed "run=run:$ulid" label=0)" ""
+if [ "$(bo_calls)" = "$(lines "$bo_claim_call" "$bo_label_call")" ]; then pass
+else fail "bops-claim: want bops claim and then the label add, got $(bo_calls)"; fi
+if bo_calls | grep -q -e '<--claim>' -e '<--if-assignee>'; then
+  fail "bops-claim: a raw-bd --claim or compare-and-set ran"
+else pass; fi
+# held: this checkout's bops run holds it, which may be another orchestrator session's claim, so
+# no label and no run= line (decided 2026-11-15 by the owner).
+BO_CLAIM_JSON=$(bobj claim t-a held) BO_CLAIM_RC=0
+run_bo bops-claim t-a "$L"
+expect "bops-claim: held prints no run label and adds no label" 0 "claim=held" ""
+if [ "$(bo_calls)" = "$bo_claim_call" ]; then pass
+else fail "bops-claim: held must add no label, got $(bo_calls)"; fi
+# A claim bops took but did not finish showing: pending=, and no label.
+BO_CLAIM_JSON=$(bobj claim t-a claimed \
+  '{"ledger_pending":true,"warnings":["ledger display pending: bd broke"]}') BO_CLAIM_RC=0
+run_bo bops-claim t-a "$L"
+expect "bops-claim: a pending ledger write is pending=ledger, with its warning relayed" 0 \
+  "$(lines claim=claimed "run=run:$ulid" pending=ledger)" \
+  "bops claim: ledger display pending: bd broke"
+if [ "$(bo_calls)" = "$bo_claim_call" ]; then pass
+else fail "bops-claim: a pending claim must add no label, got $(bo_calls)"; fi
+BO_CLAIM_JSON=$(bobj claim t-a claimed '{"ledger_pending":true,"ref_pending":true}')
+run_bo bops-claim t-a "$L"
+expect "bops-claim: both pending" 0 "$(lines claim=claimed "run=run:$ulid" pending=ledger,ref)" ""
+# A refused claim whose give-back left its ref: pending=, and no label.
+BO_CLAIM_JSON=$(bobj claim t-a refused '{"ref_pending":true}') BO_CLAIM_RC=3
+run_bo bops-claim t-a "$L"
+expect "bops-claim: a refused claim with its ref pending is pending=ref" 0 \
+  "$(lines claim=refused pending=ref)" ""
+if [ "$(bo_calls)" = "$bo_claim_call" ]; then pass
+else fail "bops-claim: a refused pending claim must add no label, got $(bo_calls)"; fi
+BO_CLAIM_RC=0
+rm -f "$bo/calls"
+rc=0
+PATH="$bops_bo:$bd_bo:$git_nobody:$PATH" BO=$bo BEADS_ACTOR='' "$bl" bops-claim t-a "$L" \
+  >"$out" 2>"$err" || rc=$?
+expect "bops-claim: no actor does not run" 1 "" "bops-claim did NOT run: id, me or run is empty"
+if [ -z "$(bo_calls)" ]; then pass; else fail "bops-claim: no actor asked bops, got $(bo_calls)"; fi
+BO_CLAIM_JSON=$(bobj claim t-a claimed "$(jq -cn --arg w "lock.mode is none$rawv" '{warnings: [$w]}')")
+run_bo bops-claim t-a "$L"
+expect "bops-claim: a warning is relayed cleaned" 0 \
+  "$(lines claim=claimed "run=run:$ulid" label=0)" "bops claim: lock.mode is none$rawq"
+BO_BD_RC=1
+BO_CLAIM_JSON=$(bobj claim t-a claimed) BO_CLAIM_RC=0
+run_bo bops-claim t-a "$L"
+expect "bops-claim: a failed label add is label=<n>" 0 \
+  "$(lines claim=claimed "run=run:$ulid" label=1)" "bd: write refused"
+BO_BD_RC=0
+
+# lost and refused: exit 3, the answer no. No label, and bops's reason on stderr.
+BO_CLAIM_JSON=$(bobj claim t-a lost '{"holder":{"actor":"other","run":"X","age_minutes":3}}')
+BO_CLAIM_RC=3
+run_bo bops-claim t-a "$L"
+expect "bops-claim: lost is exit 3 and claim=lost, its holder relayed" 0 "claim=lost" \
+  "bops claim: held by other run=X age=3m"
+if [ "$(bo_calls)" = "$bo_claim_call" ]; then pass
+else fail "bops-claim: lost must add no label, got $(bo_calls)"; fi
+BO_CLAIM_JSON=$(bobj claim t-a refused "$(jq -cn --arg r "carries a run:$rawv label" '{reason: $r}')")
+BO_CLAIM_RC=3
+run_bo bops-claim t-a "$L"
+expect "bops-claim: refused, with its reason cleaned on stderr" 0 "claim=refused" \
+  "bops claim: carries a run:$rawq label"
+if [ "$(bo_calls)" = "$bo_claim_call" ]; then pass
+else fail "bops-claim: refused must add no label, got $(bo_calls)"; fi
+
+# An outcome and an exit that disagree, an error, or no object: unknown, with no label, and the
+# run label where the object gave one, for has-label.
+BO_CLAIM_JSON=$(bobj claim t-a claimed) BO_CLAIM_RC=3
+run_bo bops-claim t-a "$L"
+expect "bops-claim: claimed with exit 3 is unknown" 0 \
+  "$(lines 'claim=unknown rc=3' "run=run:$ulid")" ""
+BO_CLAIM_JSON=$(bobj claim t-a lost) BO_CLAIM_RC=0
+run_bo bops-claim t-a "$L"
+expect "bops-claim: lost with exit 0 is unknown" 0 "$(lines 'claim=unknown rc=0' "run=run:$ulid")" ""
+BO_CLAIM_JSON=$(bobj claim t-a error '{"error":"lock remote unreachable","code":"unreachable"}')
+BO_CLAIM_RC=1 BO_ERR='bops claim: lock remote unreachable (did NOT run to completion)'
+run_bo bops-claim t-a "$L"
+expect "bops-claim: exit 1 is unknown, bops's lines relayed" 0 \
+  "$(lines 'claim=unknown rc=1' "run=run:$ulid")" \
+  "$(lines "$BO_ERR" 'bops claim: lock remote unreachable')"
+if [ "$(bo_calls)" = "$bo_claim_call" ]; then pass
+else fail "bops-claim: unknown must add no label, got $(bo_calls)"; fi
+BO_ERR=''
+BO_CLAIM_JSON='not json' BO_CLAIM_RC=0
+run_bo bops-claim t-a "$L"
+expect "bops-claim: an answer that is not JSON is unknown, with no run" 0 "claim=unknown rc=0" ""
+BO_CLAIM_JSON=$(bobj claim t-b claimed) BO_CLAIM_RC=0
+run_bo bops-claim t-a "$L"
+expect "bops-claim: an object for another bead is unknown" 0 \
+  "$(lines 'claim=unknown rc=0' "run=run:$ulid")" ""
+BO_CLAIM_JSON=$(jq -cn '{id: "t-a", outcome: "error", run: "01hzzz"}') BO_CLAIM_RC=1
+run_bo bops-claim t-a "$L"
+expect "bops-claim: a malformed run is not printed" 0 "claim=unknown rc=1" ""
+
+# Arguments: bops is never asked.
+for c in "bops-claim" "bops-claim t-a" "bops-claim t-a $L x" "bops-land t-a" \
+         "bops-land t-a http://h/x 0123456" "bops-land t-a 'https://h/x y' 0123456" \
+         "bops-land t-a https://h/x 012345" "bops-land t-a https://h/x 0123456G" \
+         "bops-land t-a https://h/x $(printf '%041d' 0)" \
+         "bops-release t-a $L scope" "bops-release t-a $L done n" \
+         "bops-release t-a $L bogus n" "bops-release t-a $L scope ''"; do
+  eval "run_bo $c"
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && [ -z "$(bo_calls)" ] && grep -q '^bead-loop: ' "$err"
+  then pass
+  else fail "$c: want a usage error with bops never asked, got $rc"; fi
+done
+run_bo bops-claim '' "$L"
+expect "bops-claim: an empty id does not run" 1 "" "bops-claim did NOT run: id, me or run is empty"
+run_bo bops-claim t-a loop-run:bad
+expect "bops-claim: a malformed label does not run" 1 "" \
+  "$(lines 'run label is empty or malformed' 'bops-claim did NOT run: id, me or run is empty')"
+run_bo bops-claim -t-a "$L"
+expect "bops-claim: an id not of a bead ID's shape does not run" 1 "" \
+  "bops-claim did NOT run for -t-a: id is not a bead ID's shape"
+run_bo bops-release '' "$L" scope n
+expect "bops-release: an empty id does not run" 1 "" \
+  "bops-release did NOT run: id, me or run is empty"
+rm -f "$bo/calls"
+rc=0
+PATH="$bops_bo:$bd_bo:$git_nobody:$PATH" BO=$bo BEADS_ACTOR='' "$bl" bops-release t-a "$L" \
+  scope n >"$out" 2>"$err" || rc=$?
+expect "bops-release: no actor does not run" 1 "" \
+  "bops-release did NOT run: id, me or run is empty"
+if [ -z "$(bo_calls)" ]; then pass; else fail "bops: a did-NOT run asked bops, got $(bo_calls)"; fi
+run_bo bops-land '' https://h/x 0123456
+expect "bops-land: an empty id does not run" 1 "" "bops-land did NOT run: id is empty"
+if [ -z "$(bo_calls)" ]; then pass; else fail "bops-land: an empty id asked bops, got $(bo_calls)"; fi
+
+# bops-land: land, then release done only after landed.
+mr=https://gitlab.example.invalid/g/p/-/merge_requests/7
+bo_land_call="bops<land><t-a><--ref><$mr><--sha><0123abc><--verify><--json>"
+bo_done_call="bops<release><t-a><--reason><done><--json>"
+BO_LAND_JSON=$(bobj land t-a landed) BO_LAND_RC=0
+BO_REL_JSON=$(bobj release t-a released) BO_REL_RC=0
+run_bo bops-land t-a "$mr" 0123abc
+expect "bops-land: landed, then released done" 0 "$(lines land=landed done=released)" ""
+if [ "$(bo_calls)" = "$(lines "$bo_land_call" "$bo_done_call")" ]; then pass
+else fail "bops-land: want land --verify and then release done, got $(bo_calls)"; fi
+BO_REL_JSON=$(bobj release t-a refused '{"detail":"no landed record"}') BO_REL_RC=3
+run_bo bops-land t-a "$mr" 0123abc
+expect "bops-land: a refused release done" 0 "$(lines land=landed done=refused)" \
+  "bops release: no landed record"
+BO_REL_JSON=$(bobj release t-a lost) BO_REL_RC=3
+run_bo bops-land t-a "$mr" 0123abc
+expect "bops-land: landed, then a lost done release" 0 "$(lines land=landed done=lost)" ""
+BO_REL_JSON=$(bobj release t-a error) BO_REL_RC=1
+run_bo bops-land t-a "$mr" 0123abc
+expect "bops-land: landed, then a done release that did not run" 0 \
+  "$(lines land=landed 'done=unknown rc=1')" ""
+BO_REL_JSON=$(bobj release t-a refused '{"ref_pending":true}') BO_REL_RC=3
+run_bo bops-land t-a "$mr" 0123abc
+expect "bops-land: a refused done release with its ref pending is pending=ref" 0 \
+  "$(lines land=landed done=refused pending=ref)" ""
+BO_REL_JSON=$(bobj release t-a released '{"ref_pending":true}') BO_REL_RC=1
+run_bo bops-land t-a "$mr" 0123abc
+expect "bops-land: an unknown done release with its ref pending is pending=ref" 0 \
+  "$(lines land=landed 'done=unknown rc=1' pending=ref)" ""
+# bops answers landed with exit 1 when it landed locally and its push failed: unknown, no release.
+BO_LAND_JSON=$(bobj land t-a landed '{"error":"landed locally; push failed"}') BO_LAND_RC=1
+run_bo bops-land t-a "$mr" 0123abc
+expect "bops-land: landed with exit 1 is unknown, and no release" 0 "land=unknown rc=1" \
+  "bops land: landed locally; push failed"
+if [ "$(bo_calls)" = "$bo_land_call" ]; then pass
+else fail "bops-land: landed with exit 1 must not release, got $(bo_calls)"; fi
+BO_LAND_JSON=$(bobj land t-a lost) BO_LAND_RC=3
+run_bo bops-land t-a "$mr" 0123abc
+expect "bops-land: lost, and no release" 0 "land=lost" ""
+if [ "$(bo_calls)" = "$bo_land_call" ]; then pass
+else fail "bops-land: lost must not release, got $(bo_calls)"; fi
+BO_LAND_JSON=$(bobj land t-a error) BO_LAND_RC=1
+run_bo bops-land t-a "$mr" 0123abc
+expect "bops-land: exit 1 is unknown, and no release" 0 "land=unknown rc=1" ""
+BO_LAND_JSON=$(bobj land t-a refused '{"reason":"t-a is no longer held by this run"}') BO_LAND_RC=3
+run_bo bops-land t-a "$mr" 0123abc
+expect "bops-land: refused, with its reason, and no release" 0 "land=refused" \
+  "bops land: t-a is no longer held by this run"
+if [ "$(bo_calls)" = "$bo_land_call" ]; then pass
+else fail "bops-land: refused must not release, got $(bo_calls)"; fi
+# land needs no actor: it writes no entry.
+BO_LAND_JSON=$(bobj land t-a landed) BO_LAND_RC=0
+BO_REL_JSON=$(bobj release t-a released '{"ref_pending":true}') BO_REL_RC=0
+rm -f "$bo/calls"
+rc=0
+PATH="$bops_bo:$bd_bo:$git_nobody:$PATH" BO=$bo BEADS_ACTOR='' "$bl" bops-land t-a "$mr" \
+  0123abc >"$out" 2>"$err" || rc=$?
+expect "bops-land: runs with no actor, and a pending done release is pending=ref" 0 \
+  "$(lines land=landed done=released pending=ref)" ""
+
+# bops-release: a give-back, the note through --file, then the loop's released: entry.
+bo_entry_call="bd<--actor><$me_cl><comments><add><t-a><$L released: held, loop stopped: a b>"
+BO_REL_JSON=$(bobj release t-a released) BO_REL_RC=0
+run_bo bops-release t-a "$L" abandoned "$(printf 'held, loop stopped: a\nb')"
+expect "bops-release: released, then the entry" 0 "$(lines release=released entry=0)" ""
+if [ "$(bo_calls)" = "$(lines "$bo_show_call" \
+     "bops<release><t-a><--reason><abandoned><--file><$(sed -n 's/^bops<release><t-a><--reason><abandoned><--file><\(.*\)><--json>$/\1/p' "$bo/calls")><--json>" \
+     'file:held, loop stopped: a b' "$bo_entry_call")" ]; then pass
+else fail "bops-release: want the status read, bops release with the note's file, then the entry, got $(bo_calls)"; fi
+for r in blocked scope human; do
+  run_bo bops-release t-a "$L" "$r" n
+  if [ "$rc" = 0 ] && [ "$(cat "$out")" = "$(lines release=released entry=0)" ] &&
+     bo_calls | grep -q -F "bops<release><t-a><--reason><$r><--file>" &&
+     bo_calls | grep -q -F "bd<--actor><$me_cl><comments><add><t-a><$L released: n>"; then pass
+  else fail "bops-release: reason $r, got $rc, $(cat "$out") and $(bo_calls)"; fi
+done
+# A bead given back after a claim the loop did not finish lacks the run label: bops-release adds
+# it before bops is asked and says so, so Run state reads the release whatever bops answers.
+BO_REL_JSON=$(bobj release t-a released) BO_REL_RC=0 BO_LABELS='[]'
+run_bo bops-release t-a "$L" abandoned 'claim not confirmed: pending=ledger'
+expect "bops-release: a bead with no run label gets it, then the release and entry" 0 \
+  "$(lines label=added release=released entry=0)" ""
+if [ "$(bo_calls | sed -n 2p)" = "$bo_label_call" ] &&
+   bo_calls | sed -n 3p | grep -q '^bops<release>'; then pass
+else fail "bops-release: want the label add between the read and bops release, got $(bo_calls)"; fi
+# A failed label add gives nothing back: did NOT run, bops never asked.
+BO_BD_RC=1
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: a failed label add does not run" 1 "" \
+  "$(lines 'bd: write refused' 'bops-release did NOT run for t-a: run label not added')"
+if bo_calls | grep -q '^bops'; then fail "bops-release: a failed label add asked bops"; else pass; fi
+BO_BD_RC=0
+# A pending give-back of a bead with no run label: label, release, pending, entry.
+BO_REL_JSON=$(bobj release t-a released '{"ledger_pending":true}')
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: an unlabelled bead released with its ledger pending" 0 \
+  "$(lines label=added release=released pending=ledger entry=0)" ""
+BO_REL_JSON=$(bobj release t-a released)
+# bd's own stdout from the label add and the entry goes to stderr, never among the verdicts.
+BO_BD_OUT='release=0'
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: bd's stdout goes to stderr" 0 \
+  "$(lines label=added release=released entry=0)" "$(lines release=0 release=0)"
+BO_CLAIM_JSON=$(bobj claim t-a claimed) BO_CLAIM_RC=0
+run_bo bops-claim t-a "$L"
+expect "bops-claim: bd's stdout from the label add goes to stderr" 0 \
+  "$(lines claim=claimed "run=run:$ulid" label=0)" "release=0"
+BO_BD_OUT='' BO_LABELS=$(jq -cn --arg l "$L" '[$l]')
+# After lost, refused or unknown it reads the bead again. Only a bead the first
+# read showed in_progress and assigned to this actor, and the second shows unassigned in the
+# status the reason sets, after a lost naming no holder or an unknown, was given back: the
+# entry is written. A refused is answered before any ledger write, so never. Otherwise a run
+# label this call added comes back off after lost, and after refused unless the bead still
+# reads as this actor's; after unknown it stays.
+bo_unlabel_call="bd<--actor><$me_cl><update><t-a><--remove-label><$L>"
+BO_LABELS='[]' BO_REL_JSON=$(bobj release t-a lost) BO_REL_RC=3
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: an unlabelled bead lost and still held loses the label again" 0 \
+  "$(lines label=added release=lost unlabel=0)" ""
+if [ "$(bo_calls | grep -v '^file:' | tail -2)" = "$(lines "$bo_show_call" "$bo_unlabel_call")" ] &&
+   [ "$(bo_calls | sed -n 2p)" = "$bo_label_call" ]; then pass
+else fail "bops-release: want label, bops, re-read, unlabel, got $(bo_calls)"; fi
+BO_REL_JSON=$(bobj release t-a refused) BO_REL_RC=3
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: an unlabelled bead refused and held by nobody loses the label again" 0 \
+  "$(lines label=added release=refused unlabel=0)" ""
+BO_REL_JSON=$(bobj release t-a error) BO_REL_RC=1
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: after unknown the added label stays, this run may still hold it" 0 \
+  "$(lines label=added 'release=unknown rc=1')" ""
+if bo_calls | grep -q -e '<--remove-label>' -e '<comments>'; then
+  fail "bops-release: unknown on a held bead was written, got $(bo_calls)"
+else pass; fi
+BO_BD_RC=0
+# Held by this actor before, given back after a lost or an unknown: the entry, noting the
+# verdict.
+BO_AS=$me_cl BO_ST2=open BO_AS2=''
+export BO_AS2
+for v in "lost 3" "error 1"; do
+  vo=${v% *} vr=${v#* }
+  BO_REL_JSON=$(bobj release t-a "$vo") BO_REL_RC=$vr
+  run_bo bops-release t-a "$L" abandoned n
+  want=release=$vo
+  [ "$vo" != error ] || want='release=unknown rc=1'
+  shown=$vo
+  [ "$vo" != error ] || shown='unknown rc=1'
+  if [ "$(cat "$out")" = "$(lines label=added "$want" entry=0)" ] &&
+     bo_calls | grep -q -F "<$L released: n (bops answered $shown; the bead reads open)>"
+  then pass
+  else fail "bops-release: $vo on a held bead given back, got $(cat "$out") and $(bo_calls)"; fi
+done
+# A refused on that same bead is bops writing nothing: a free read is another writer's.
+BO_REL_JSON=$(bobj release t-a refused) BO_REL_RC=3
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: refused on a held bead that reads free writes no entry" 0 \
+  "$(lines label=added release=refused unlabel=0)" ""
+if bo_calls | grep -q '<comments>'; then fail "bops-release: a refused wrote an entry"; else pass; fi
+# The blocked reason gives a bead back as blocked, not open; a status the reason does not set
+# is not a give-back.
+BO_ST2=blocked BO_REL_JSON=$(bobj release t-a lost) BO_REL_RC=3
+run_bo bops-release t-a "$L" blocked n
+expect "bops-release: lost after a blocked give-back reads as given back" 0 \
+  "$(lines label=added release=lost entry=0)" ""
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: abandoned that reads blocked is not a give-back" 0 \
+  "$(lines label=added release=lost unlabel=0)" ""
+BO_ST2=open
+run_bo bops-release t-a "$L" blocked n
+expect "bops-release: blocked that reads open is not a give-back" 0 \
+  "$(lines label=added release=lost unlabel=0)" ""
+# A failed entry on that path is entry=<n>.
+BO_BD_RC=1 BO_LABELS=$(jq -cn --arg l "$L" '[$l]')
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: a failed entry after a give-back is entry=<n>" 0 \
+  "$(lines release=lost entry=1)" "bd: write refused"
+BO_BD_RC=0
+# A bead that already read open before bops proves nothing by reading open again: no entry.
+BO_ST=open BO_AS='' BO_ST2=open BO_LABELS=$(jq -cn --arg l "$L" '[$l]')
+BO_REL_JSON=$(bobj release t-a error) BO_REL_RC=1
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: unknown on a bead open before bops writes nothing" 0 \
+  "release=unknown rc=1" ""
+BO_REL_JSON=$(bobj release t-a refused) BO_REL_RC=3
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: refused on a labelled bead open before bops writes nothing" 0 \
+  "release=refused" ""
+if bo_calls | grep -q -e '<--remove-label>' -e '<comments>'; then
+  fail "bops-release: a bead open before bops was written, got $(bo_calls)"
+else pass; fi
+# Assigned to another actor after the call: not given back.
+BO_ST=in_progress BO_AS=$me_cl BO_ST2=open BO_AS2='someone else' BO_LABELS='[]'
+BO_REL_JSON=$(bobj release t-a lost) BO_REL_RC=3
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: open but assigned after the call is not given back" 0 \
+  "$(lines label=added release=lost unlabel=0)" ""
+# Still this actor's after the call. After lost, bops locks per run and one actor can run on
+# two machines, so the added label comes off all the same; after refused it stays.
+BO_ST2=in_progress BO_AS2=$me_cl BO_BD_RC=0
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: lost on a bead still assigned to this actor still takes the label off" 0 \
+  "$(lines label=added release=lost unlabel=0)" ""
+BO_REL_JSON=$(bobj release t-a refused) BO_REL_RC=3
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: refused on a bead still assigned to this actor keeps the label" 0 \
+  "$(lines label=added release=refused)" ""
+if bo_calls | grep -q '<--remove-label>'; then
+  fail "bops-release: a refused bead still this actor's lost its label, got $(bo_calls)"
+else pass; fi
+# A failed re-read prints neither line. (A failed unlabel alone cannot be stubbed here: the
+# shim fails every write at once, the label add first.)
+BO_ST2=fail BO_REL_JSON=$(bobj release t-a lost) BO_REL_RC=3
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: a failed re-read prints neither line" 0 \
+  "$(lines label=added release=lost)" "bd: show broke"
+for v in "refused 3 release=refused" "error 1 release=unknown rc=1"; do
+  vo=${v%% *} vr=${v#* } vr=${vr%% *} want=${v#* * }
+  BO_REL_JSON=$(bobj release t-a "$vo") BO_REL_RC=$vr
+  run_bo bops-release t-a "$L" abandoned n
+  if [ "$(cat "$out")" = "$(lines label=added "$want")" ] &&
+     ! bo_calls | grep -q -e '<--remove-label>' -e '<comments>'
+  then pass
+  else fail "bops-release: $vo then a failed re-read, want only $want, got $(cat "$out")"; fi
+done
+# A lost that names another holder: bops wrote the ledger and lost the ref, so the bead reads
+# free while another run holds the lock. No entry; the added label comes off.
+BO_ST2=open BO_AS2='' BO_REL_RC=3
+BO_REL_JSON=$(bobj release t-a lost '{"holder":{"actor":"other","run":"X","age_minutes":1}}')
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: a lost naming a holder is not a give-back" 0 \
+  "$(lines label=added release=lost unlabel=0)" "bops release: held by other run=X age=1m"
+if bo_calls | grep -q '<comments>'; then fail "bops-release: a lost with a holder wrote an entry"
+else pass; fi
+# The unlabelled shape on this path: open before the call with no run label, then lost or refused.
+BO_ST=open BO_AS='' BO_ST2=open BO_LABELS='[]'
+for vo in lost refused; do
+  BO_REL_JSON=$(bobj release t-a "$vo") BO_REL_RC=3
+  run_bo bops-release t-a "$L" abandoned n
+  if [ "$(cat "$out")" = "$(lines label=added "release=$vo" unlabel=0)" ] &&
+     [ "$(bo_calls | tail -1)" = "$bo_unlabel_call" ] && ! bo_calls | grep -q '<comments>'
+  then pass
+  else fail "bops-release: open before, unlabelled, $vo: want unlabel=0, got $(cat "$out")"; fi
+done
+# Assigned to another actor at the first read: no label added, nothing given back.
+BO_ST=in_progress BO_AS='someone else' BO_ST2=open
+BO_REL_JSON=$(bobj release t-a lost) BO_REL_RC=3
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: another actor's bead gets no label and no entry" 0 "release=lost" ""
+if bo_calls | grep -q -e '<--add-label>' -e '<comments>'; then
+  fail "bops-release: another actor's bead was written, got $(bo_calls)"
+else pass; fi
+BO_ST=in_progress BO_AS='' BO_ST2='' BO_LABELS=$(jq -cn --arg l "$L" '[$l]')
+unset BO_AS2
+BO_REL_JSON=$(bobj release t-a released) BO_REL_RC=0
+# A skipped status reads before any label add; labels left out of bd show read as none.
+BO_ST=closed BO_LABELS='[]'
+run_bo bops-release t-a "$L" abandoned n
+if [ "$(cat "$out")" = "release=skipped status=closed" ] && [ "$(bo_calls)" = "$bo_show_call" ]
+then pass
+else fail "bops-release: an unlabelled closed bead, want only the read, got $(bo_calls)"; fi
+BO_ST=in_progress BO_LABELS=null BO_REL_JSON=$(bobj release t-a released) BO_REL_RC=0
+run_bo bops-release t-a "$L" abandoned n
+if [ "$(cat "$out")" = "$(lines label=added release=released entry=0)" ] &&
+   [ "$(bo_calls | sed -n 2p)" = "$bo_label_call" ]; then pass
+else fail "bops-release: labels null, want the label added, got $(bo_calls)"; fi
+BO_LABELS=$(jq -cn --arg l "$L" '[$l]')
+
+# pending= after a lost or refused release too: a lost can follow a ledger write bops made.
+BO_REL_JSON=$(bobj release t-a lost '{"ledger_pending":true}') BO_REL_RC=3
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: a lost release with its ledger pending is pending=ledger, no entry" 0 \
+  "$(lines release=lost pending=ledger)" ""
+if bo_calls | grep -q '^bd<--actor>'; then fail "bops-release: lost wrote an entry"; else pass; fi
+BO_REL_JSON=$(bobj release t-a refused '{"ref_pending":true}') BO_REL_RC=3
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: a refused release with its ref pending is pending=ref, no entry" 0 \
+  "$(lines release=refused pending=ref)" ""
+BO_REL_JSON=$(bobj release t-a released '{"ledger_pending":true}') BO_REL_RC=1
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: an unknown release with its ledger pending is pending=ledger, no entry" 0 \
+  "$(lines 'release=unknown rc=1' pending=ledger)" ""
+if bo_calls | grep -q '^bd<--actor>'; then fail "bops-release: unknown wrote an entry"; else pass; fi
+BO_REL_JSON=$(bobj release t-a released) BO_REL_RC=0
+
+# release's reason field only names the reason given, so it is not relayed.
+BO_REL_JSON=$(bobj release t-a released '{"reason":"scope"}')
+run_bo bops-release t-a "$L" scope n
+expect "bops-release: the object's reason is not relayed" 0 "$(lines release=released entry=0)" ""
+BO_REL_JSON=$(bobj release t-a released '{"ledger_pending":true}')
+run_bo bops-release t-a "$L" scope n
+expect "bops-release: a pending ledger write is pending=ledger, then the entry" 0 \
+  "$(lines release=released pending=ledger entry=0)" ""
+# A status a human set after the claim is never handed to bops, which would reopen it (decided
+# 2026-11-15 by the owner); a failed status read does not run.
+BO_REL_JSON=$(bobj release t-a released)
+for st in closed deferred blocked; do
+  BO_ST=$st
+  run_bo bops-release t-a "$L" abandoned n
+  if [ "$rc" = 0 ] && [ "$(cat "$out")" = "release=skipped status=$st" ] &&
+     [ "$(bo_calls)" = "$bo_show_call" ]; then pass
+  else fail "bops-release: status $st, want skipped with only the read, got $rc, $(cat "$out"), $(bo_calls)"; fi
+done
+BO_ST=open
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: an open bead is released" 0 "$(lines release=released entry=0)" ""
+BO_ST=fail
+run_bo bops-release t-a "$L" abandoned n
+expect "bops-release: a failed status read does not run" 1 "" \
+  "$(lines 'bd: show broke' 'bops-release did NOT run for t-a')"
+if bo_calls | grep -q '^bops'; then fail "bops-release: a failed read asked bops"; else pass; fi
+BO_ST=in_progress
+# refused, and an outcome and exit that disagree, or exit 1: no entry.
+BO_REL_JSON=$(bobj release t-a refused '{"detail":"not held by this run"}') BO_REL_RC=3
+run_bo bops-release t-a "$L" scope n
+expect "bops-release: refused writes no entry" 0 "release=refused" \
+  "bops release: not held by this run"
+if bo_calls | grep -q '^bd<--actor>'; then fail "bops-release: refused wrote an entry"; else pass; fi
+BO_REL_JSON=$(bobj release t-a released) BO_REL_RC=3
+run_bo bops-release t-a "$L" scope n
+expect "bops-release: released with exit 3 is unknown" 0 "release=unknown rc=3" ""
+if bo_calls | grep -q '^bd<--actor>'; then fail "bops-release: unknown wrote an entry"; else pass; fi
+BO_REL_JSON=$(bobj release t-a error '{"error":"remote unreachable"}') BO_REL_RC=1
+run_bo bops-release t-a "$L" scope n
+expect "bops-release: exit 1 is unknown" 0 "release=unknown rc=1" "bops release: remote unreachable"
+if bo_calls | grep -q '^bd<--actor>'; then fail "bops-release: exit 1 wrote an entry"; else pass; fi
+BO_REL_RC=0
+BO_REL_JSON=$(bobj release t-a lost) BO_REL_RC=3
+run_bo bops-release t-a "$L" scope n
+expect "bops-release: lost writes no entry" 0 "release=lost" ""
+if bo_calls | grep -q '^bd<--actor>'; then fail "bops-release: lost wrote an entry"; else pass; fi
+BO_REL_JSON=$(bobj release t-a released) BO_REL_RC=0 BO_BD_RC=1
+run_bo bops-release t-a "$L" scope n
+expect "bops-release: a failed entry is entry=<n>" 0 "$(lines release=released entry=1)" \
+  "bd: write refused"
+BO_BD_RC=0
+
+# bops-doctor: ok only when every check is ok; lock.mode none (every check skip) is off.
+dchk() { jq -cn --arg s "$1" --arg t "$2" '[{id: "origin", status: $s}, {id: "push", status: $t}]'; }
+# doc_case <origin status> <push status> <exit> <want>
+doc_case() {
+  BO_DOC_RC=$3
+  BO_DOC_JSON=$(jq -cn --argjson c "$(dchk "$1" "$2")" \
+    '{contract: 1, command: "doctor", ok: true, checks: $c,
+      failed: [$c[] | select(.status == "fail") | .id]}')
+  run_bo bops-doctor
+  expect "bops-doctor: $4" 0 "$4" ""
+}
+doc_case ok ok 0 doctor=ok
+doc_case skip skip 0 doctor=off
+doc_case ok fail 1 'doctor=failed: push=fail'
+doc_case fail skip 1 'doctor=failed: origin=fail,push=skip'
+doc_case ok skip 0 'doctor=failed: push=skip'
+BO_DOC_JSON=$(jq -cn --argjson c "$(dchk ok ok)" '{checks: $c, failed: ["lock"]}') BO_DOC_RC=1
+run_bo bops-doctor
+expect "bops-doctor: every check ok but failed not empty names failed" 0 "doctor=failed: lock" ""
+BO_DOC_JSON=$(jq -cn '{contract: 1, command: "doctor", ok: true, failed: [],
+  checks: [{id: "origin", status: "skip"}], warnings: ["lock.mode is none"]}') BO_DOC_RC=0
+run_bo bops-doctor
+expect "bops-doctor: lock off, its warning relayed" 0 "doctor=off" "bops doctor: lock.mode is none"
+BO_DOC_JSON=$(jq -cn '{contract: 1, command: "doctor", ok: true, failed: [], checks: []}')
+run_bo bops-doctor
+expect "bops-doctor: no checks is unknown" 0 "doctor=unknown rc=0" ""
+BO_DOC_JSON='not json' BO_DOC_RC=0
+run_bo bops-doctor
+expect "bops-doctor: an answer that is not JSON is unknown" 0 "doctor=unknown rc=0" ""
+BO_DOC_JSON=$(jq -cn --argjson c "$(dchk ok ok)" '{checks: $c, failed: []}') BO_DOC_RC=1
+run_bo bops-doctor
+expect "bops-doctor: all ok but exit 1 is unknown" 0 "doctor=unknown rc=1" ""
+# A check that is not ok and says why goes to stderr with bops's fix, so a ledger whose Dolt
+# remote is not on the lock remote names lock.remote.
+BO_DOC_JSON=$(jq -cn '{contract: 1, command: "doctor", ok: false, failed: ["dolt_remote"],
+  checks: [{id: "origin", status: "ok", detail: "origin is reachable"},
+           {id: "dolt_remote", status: "fail", code: "remote_mismatch",
+            detail: "lock remote origin is not the Dolt remote",
+            next: "point it at the ledger repository or set lock.remote"}]}') BO_DOC_RC=1
+run_bo bops-doctor
+expect "bops-doctor: a failed check relays its detail and fix" 0 \
+  'doctor=failed: dolt_remote=fail' \
+  'bops doctor: dolt_remote: lock remote origin is not the Dolt remote; fix: point it at the ledger repository or set lock.remote'
+# The relayed detail and fix are each cut at 300 characters, and a failed check with a
+# detail but no fix ends at its detail, with no `; fix:`.
+long=$(printf '%400s' '' | tr ' ' x)
+longy=$(printf '%400s' '' | tr ' ' y)
+BO_DOC_JSON=$(jq -cn --arg l "$long" --arg y "$longy" '{contract: 1, command: "doctor",
+  ok: false, failed: ["lock"], checks: [{id: "lock", status: "fail", detail: $l, next: $y}]}')
+BO_DOC_RC=1
+run_bo bops-doctor
+cut300=$(printf '%s' "$long" | cut -c 1-300)
+cuty300=$(printf '%s' "$longy" | cut -c 1-300)
+expect "bops-doctor: a relayed detail and fix are each cut at 300 characters" 0 \
+  'doctor=failed: lock=fail' "bops doctor: lock: $cut300; fix: $cuty300"
+BO_DOC_JSON=$(jq -cn '{contract: 1, command: "doctor", ok: false, failed: ["lock"],
+  checks: [{id: "lock", status: "fail", detail: "push refused"}]}') BO_DOC_RC=1
+run_bo bops-doctor
+expect "bops-doctor: a failed check with no fix prints no fix" 0 \
+  'doctor=failed: lock=fail' 'bops doctor: lock: push refused'
+# Lock off: every check a skip, none relayed, however each reads.
+BO_DOC_JSON=$(jq -cn '{contract: 1, command: "doctor", ok: true, failed: [],
+  checks: [{id: "origin", status: "skip", detail: "lock.mode is none"}]}') BO_DOC_RC=0
+run_bo bops-doctor
+expect "bops-doctor: lock off relays no skipped check" 0 doctor=off ""
+# A bops call is capped: one that runs out exits 124, read as unknown.
+BO_DOC_JSON=$(jq -cn --argjson c "$(dchk ok ok)" '{checks: $c, failed: []}') BO_DOC_RC=0
+if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1; then
+  # 124 from GNU timeout, 143 from BusyBox's.
+  BO_SLEEP=5 BEAD_LOOP_BOPS_CAP=1 run_bo bops-doctor
+  case $rc:$(cat "$out") in
+    '0:doctor=unknown rc=124'|'0:doctor=unknown rc=143') pass ;;
+    *) fail "bops-doctor: a call past the cap should be unknown rc=124 or 143, got $rc $(cat "$out")" ;;
+  esac
+  # bops-claim goes through the same cap: no answer, so no run= line and no label added.
+  BO_CLAIM_JSON=$(bobj claim t-a claimed) BO_CLAIM_RC=0
+  BO_SLEEP=5 BEAD_LOOP_BOPS_CAP=1 run_bo bops-claim t-a "$L"
+  case $(sed -n 1p "$out") in
+    'claim=unknown rc=124'|'claim=unknown rc=143')
+      if grep -q '^run=' "$out" || bo_calls | grep -q '<--add-label>'; then
+        fail "bops-claim: a capped claim printed a run= line or added a label: $(cat "$out")"
+      elif [ "$(sed -n '$p' "$err")" != 'bead-loop: bops claim capped: no answer within 1s' ]
+      then
+        fail "bops-claim: a capped claim's last stderr line should be the cap's, got $(cat "$err")"
+      else pass; fi ;;
+    *) fail "bops-claim: a call past the cap should be unknown rc=124 or 143, got $(cat "$out")" ;;
+  esac
+  # A quick 124 from bops itself is not the cap's: no cap line. The default cap,
+  # since the prefix assignments above persist in POSIX sh.
+  unset BO_SLEEP BEAD_LOOP_BOPS_CAP
+  BO_DOC_JSON=$(jq -cn --argjson c "$(dchk ok ok)" '{checks: $c, failed: []}') BO_DOC_RC=124
+  run_bo bops-doctor
+  if [ "$(cat "$out")" = 'doctor=unknown rc=124' ] && ! grep -q 'capped' "$err"; then pass
+  else fail "bops-doctor: a quick 124 should print no cap line, got $(cat "$out" "$err")"; fi
+  # The elapsed guard and both date guards, with a date shim that answers BO_DATES's words in
+  # turn, one per call, or fails where the word is `fail`. bops
+  # itself exits 124 at once, so the elapsed time is the shim's alone and no case races a
+  # second boundary.
+  # shellcheck disable=SC2016  # the shim body is a script of its own
+  date_bo=$(shim date 'n=$(cat "$BO/dn" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" >"$BO/dn"
+v=$(printf "%s\n" $BO_DATES | sed -n "${n}p")
+[ "$v" != fail ] || exit 1
+printf "%s\n" "$v"')
+  run_bo_date() {
+    rm -f "$bo/calls" "$bo/dn"
+    rc=0
+    PATH="$date_bo:$bops_bo:$bd_bo:$PATH" BO=$bo BEADS_ACTOR=$me_cl BO_DATES=$1 \
+      BEAD_LOOP_BOPS_CAP=$2 "$bl" bops-doctor >"$out" 2>"$err" || rc=$?
+  }
+  BO_DOC_RC=124
+  # bo_date_case <name> <dates> <cap> <cap line: yes or no>
+  bo_date_case() {
+    run_bo_date "$2" "$3"
+    if [ "$rc:$(cat "$out")" != '0:doctor=unknown rc=124' ]; then
+      fail "bops-doctor: $1: want doctor=unknown rc=124, got $rc $(cat "$out")"
+    elif [ "$4" = yes ] &&
+         [ "$(cat "$err")" != "bead-loop: bops doctor capped: no answer within ${3}s" ]; then
+      fail "bops-doctor: $1: want only the cap line on stderr, got $(cat "$err")"
+    elif [ "$4" = no ] && [ -s "$err" ]; then
+      fail "bops-doctor: $1: want nothing on stderr, got $(cat "$err")"
+    else pass; fi
+  }
+  bo_date_case 'a cap-3 call that ran 2s is capped' '1000 1002' 3 yes
+  bo_date_case 'a cap-3 call that ran 1s is not' '1000 1001' 3 no
+  bo_date_case 'a cap-1 call that ran 0s is not, the floor' '1000 1000' 1 no
+  bo_date_case 'a cap-1 call that ran 1s is capped' '1000 1001' 1 yes
+  bo_date_case 'a start time date could not print' 'fail 1100' 3 no
+  bo_date_case 'a start time that is not a number' '%s 1100' 3 no
+  bo_date_case 'an end time date could not print' '1000 fail' 3 no
+  bo_date_case 'an end time that is not a number' '1000 %s' 3 no
+  bo_date_case 'a start time with a leading zero' '0999 1100' 3 no
+  bo_date_case 'an end time with a leading zero' '1000 0999' 3 no
+  # An end time of 16 digits becomes the start, so no end time can sit just above a 16-digit
+  # start. This start is 2^64 - 1, which macOS's /bin/sh wraps to -1 (read 2026-11-27): there,
+  # without the 16-digit guard, 1100 less it is 1101 and the cap line prints. A shell that
+  # rejects the number instead fails the case on its arithmetic error, and one that clamps
+  # it prints no line either way.
+  bo_date_case 'a start time of 16 digits or more' '18446744073709551615 1100' 3 no
+  bo_date_case 'a start time of 15 digits' '100000000000000 100000000000005' 3 yes
+  bo_date_case 'an end time of 16 digits' '1000 1000000000000000' 3 no
+  bo_date_case 'an end time before the start' '1002 1000' 3 no
+  unset BEAD_LOOP_BOPS_CAP
+  BO_DOC_RC=0
+  # A cap that is not a whole number from 1 to 99999 is 120, so a short call still answers;
+  # each of these would make timeout itself fail. 0, a leading zero and seven digits are not
+  # here: GNU timeout reads 0 as no limit and takes the others, so none would show the guard,
+  # and an empty value takes the default before the guard runs.
+  for c in abc -5 1.5x; do
+    BO_SLEEP='' BEAD_LOOP_BOPS_CAP=$c run_bo bops-doctor
+    if [ "$(cat "$out")" = doctor=ok ]; then pass
+    else fail "bops-doctor: BEAD_LOOP_BOPS_CAP='$c' should fall back to 120, got $(cat "$out")"; fi
+  done
+else
+  skipped=$((skipped + 1))
+  printf '%s\n' "  SKIPPED: neither timeout nor gtimeout is on PATH — the bops cap is untested"
+fi
+# A prefix assignment on a function call persists in POSIX sh, so both are cleared here.
+unset BO_SLEEP BEAD_LOOP_BOPS_CAP
+run_bo bops-doctor extra
+if [ "$rc" = 2 ] && [ -z "$(bo_calls)" ]; then pass
+else fail "bops-doctor with an argument: want a usage error with bops never asked, got $rc"; fi
+
+# has-label reads a bops run label as it reads a loop-run label; one of neither shape does not.
+cbead t-hb '' in_progress task "$(jq -cn --arg l "run:$ulid" '[$l]')"
+run_cl has-label t-hb "run:$ulid"
+expect "has-label: a bops run label present" 0 "label=present" ""
+run_cl has-label t-hb "run:01HZZZZZZZZZZZZZZZZZZZZZZY"
+expect "has-label: a bops run label absent" 0 "label=absent" ""
+run_cl has-label t-hb "run:01hzzzzzzzzzzzzzzzzzzzzzzz"
+expect "has-label: a bops run label not of the ULID shape does not read" 1 "" \
+  "$(lines 'run label is empty or malformed' 'label did NOT read for t-hb')"
+
+# readback --run-label: on a bops ledger the run label decides taken, not the assignee.
+cbead t-rl 'someone else' in_progress task "$(jq -cn --arg l "run:$ulid" '[$l]')"
+run_cl readback t-rl --run-label "run:$ulid"
+expect "readback --run-label: the label present is ours, whoever bd names" 0 "readback=ok" ""
+cbead t-rl2 "$me_cl" in_progress task '["loop-run:20261015T120000Z-4242"]'
+run_cl readback t-rl2 --run-label "run:$ulid"
+expect "readback --run-label: the label gone is taken, the assignee ours" 0 "readback=taken" ""
+for c in "readback t-rl --run-label loop-run:20261015T120000Z-4242" \
+         "readback t-rl --run-label run:abc" "readback t-rl --run-label"; do
+  eval "run_cl $c"
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && no_calls; then pass
+  else fail "$c: want a usage error with bd never asked, got $rc"; fi
+done
+
+# ---- handback ----------------------------------------------------------------------------------
+# Step 5's hand-back in one call: report-line, the handed back: entry, handback-mrs, each mr:
+# entry, then, with --bops and one MR, bops-land and its bops: entry, each step's lines as the
+# single call prints them and a handback= line last. It reuses the handback-mrs glab shim and
+# the bops and bd shims above, so $BO/calls logs every bd entry and bops call in order.
+run_hb() {
+  rm -f "$bo/calls"
+  rc=0
+  PATH="$glab_hm:$bops_bo:$bd_bo:$PATH" HM=$hm BO=$bo BEADS_ACTOR=$me_cl "$bl" handback "$@" \
+    >"$out" 2>"$err" || rc=$?
+}
+hb_line='dc-x1 | MR 11 opened | n | n | /land-work | 2 | none'
+printf '%s\n' 'Did the work.' '' "$hb_line" >"$work/hb-ok.txt"
+printf '%s\n' 'Did the work.' 'dc-x1 | MR 11 opened | n | n | /land-work | 2' >"$work/hb-six.txt"
+printf '%s\n' 'Did the work.' 'dc-x1 | MR 11 opened | n | y | /land-work | 2 | none' \
+  >"$work/hb-auto.txt"
+hb_entry() { printf '%s\n' "bd<comments><add><t-a><$L $1>"; }
+hb_ok_report=$(lines 'report=ok carve=n auto=n status=MR 11 opened' "line=$hb_line")
+BO_BD_RC=0 BO_BD_OUT='' BO_ERR=''
+BO_LAND_JSON=$(bobj land t-a landed) BO_LAND_RC=0
+BO_REL_JSON=$(bobj release t-a released) BO_REL_RC=0
+hb_mr=$url/-/merge_requests/11
+hb_land_call="bops<land><t-a><--ref><$hb_mr><--sha><0123abc><--verify><--json>"
+# The MR URL and short sha bops-land takes come from the hand-back file, never the command
+# line: the landing skill's `MR: <url> (<short sha>)`, anywhere in it.
+printf '%s\n' 'Did the work.' "Recorded \`MR: $hb_mr (0123abc)\` on the bead." '' "$hb_line" \
+  >"$work/hb-mr.txt"
+# hbfile <name> <line>...: a hand-back file with those lines, then the clean report line.
+hbfile() {
+  _hn=$1
+  shift
+  printf '%s\n' 'Did the work.' "$@" '' "$hb_line" >"$work/$_hn"
+}
+# A bd that fails only its BO_BD_FAIL_AT-th `comments add`, and with BO_BD_NONL prints its own
+# output with no newline after it, logging as the bd shim above does.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+bd_hbf=$(shim bd 'printf "bd%s\n" "$(printf "<%s>" "$@")" >>"$BO/calls"
+n=$(grep -c "^bd<comments><add>" "$BO/calls")
+[ -z "${BO_BD_NONL:-}" ] || printf "%s" "Comment added"
+if [ "$n" = "${BO_BD_FAIL_AT:-0}" ]; then echo "bd: write refused" >&2; exit 1; fi')
+run_hbf() {
+  rm -f "$bo/calls"
+  rc=0
+  PATH="$glab_hm:$bops_bo:$bd_hbf:$PATH" HM=$hm BO=$bo "$bl" handback "$@" >"$out" 2>"$err" ||
+    rc=$?
+}
+printf '[{"iid":31,"state":"opened","merge_when_pipeline_succeeds":false,"web_url":"http://gitlab.example.invalid/group/proj/-/merge_requests/31"}]\n' \
+  >"$hm/b-http.json"
+
+# A clean hand-back, not on bops: both entries, and no bops call.
+run_hb t-a "$L" b-open --file "$work/hb-ok.txt"
+expect "handback: a clean hand-back writes the handed back: and mr: entries" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 handback=ok)" ""
+if [ "$(bo_calls)" = "$(lines "$(hb_entry "handed back: $hb_line")" \
+     "$(hb_entry "mr: $hb_mr")")" ]; then pass
+else fail "handback: want the handed back: entry, then the mr: entry, got $(bo_calls)"; fi
+# The same on bops, with the sha: bops-land, then its bops: entry.
+run_hb t-a "$L" b-open --file "$work/hb-mr.txt" --bops
+expect "handback --bops: a clean hand-back lands through bops and writes the bops: entry" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 land=landed done=released \
+     entry=0 handback=ok)" ""
+if [ "$(bo_calls)" = "$(lines "$(hb_entry "handed back: $hb_line")" \
+     "$(hb_entry "mr: $hb_mr")" "$hb_land_call" "$bo_done_call" \
+     "$(hb_entry 'bops: land=landed done=released')")" ]; then pass
+else fail "handback --bops: want the two entries, bops land and release, then the bops: entry, got $(bo_calls)"; fi
+# On bops with no MR on the branch there is nothing to land: no bops call, and a pass.
+run_hb t-a "$L" b-none --file "$work/hb-mr.txt" --bops
+expect "handback --bops: no MR on the branch asks bops nothing" 0 \
+  "$(lines "$hb_ok_report" entry=0 mrs=ok handback=ok)" ""
+if bo_calls | grep -q '^bops'; then fail "handback --bops: no MR asked bops, got $(bo_calls)"
+else pass; fi
+# bd's own output from an entry goes to stderr, so no line of it reads as a verdict.
+BO_BD_OUT='handback=ok'
+run_hb t-a "$L" b-none --file "$work/hb-ok.txt"
+expect "handback: bd's output from an entry goes to stderr" 0 \
+  "$(lines "$hb_ok_report" entry=0 mrs=ok handback=ok)" "handback=ok"
+BO_BD_OUT=''
+
+# A malformed report line: the handed back: entry says so, and nothing after it runs.
+run_hb t-a "$L" b-open --file "$work/hb-six.txt" --bops
+expect "handback: a malformed report line stops after its entry" 0 \
+  "$(lines 'report=malformed: 6 fields, want 7' entry=0 'handback=stopped at report-line')" ""
+if [ "$(bo_calls)" = "$(hb_entry 'handed back: <no report line>')" ]; then pass
+else fail "handback: a malformed line wants only the no-report-line entry, got $(bo_calls)"; fi
+# A hand-back file it cannot read is the orchestrator's slip: nothing written.
+run_hb t-a "$L" b-open --file "$work/no-such-hb.txt"
+expect "handback: an unreadable hand-back file does not run" 1 "" \
+  "handback did NOT run: cannot read $work/no-such-hb.txt"
+if [ -z "$(bo_calls)" ]; then pass
+else fail "handback: an unreadable hand-back file wrote, got $(bo_calls)"; fi
+# auto=y is never a pass: its entry is the line, and the MR check does not run.
+run_hb t-a "$L" b-open --file "$work/hb-auto.txt"
+expect "handback: auto=y stops after the handed back: entry" 0 \
+  "$(lines 'report=ok carve=n auto=y status=MR 11 opened' \
+     'line=dc-x1 | MR 11 opened | n | y | /land-work | 2 | none' entry=0 \
+     'handback=stopped at report-line')" ""
+# A failed entry stops the call there.
+BO_BD_RC=1
+run_hb t-a "$L" b-open --file "$work/hb-ok.txt"
+expect "handback: a failed handed back: entry stops the call" 0 \
+  "$(lines "$hb_ok_report" entry=1 'handback=stopped at handed back entry')" "bd: write refused"
+BO_BD_RC=0
+# A failed mr: entry stops at mr entry, the next mr: line unwritten and bops never asked.
+BO_BD_FAIL_AT=2 BO_BD_NONL=''
+export BO_BD_FAIL_AT BO_BD_NONL
+run_hbf t-a "$L" b-two --file "$work/hb-mr.txt" --bops
+expect "handback: a failed mr: entry stops at mr entry" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/9 merged before hand-back" \
+     "mr: $url/-/merge_requests/10" mrs=ok entry=1 'handback=stopped at mr entry')" \
+  "bd: write refused"
+if [ "$(bo_calls | grep -c '^bd')" = 2 ] && ! bo_calls | grep -q '^bops'; then pass
+else fail "handback: a failed mr: entry wants two writes and no bops call, got $(bo_calls)"; fi
+# A failed bops: entry, after a land that passed, stops at bops entry.
+BO_BD_FAIL_AT=3
+run_hbf t-a "$L" b-open --file "$work/hb-mr.txt" --bops
+expect "handback --bops: a failed bops: entry stops at bops entry" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 land=landed done=released \
+     entry=1 'handback=stopped at bops entry')" "bd: write refused"
+# bd's output with no newline after it still reads entry=0, its text on stderr.
+BO_BD_FAIL_AT=0 BO_BD_NONL=1
+run_hbf t-a "$L" b-none --file "$work/hb-ok.txt"
+expect "handback: bd's output with no newline still reads entry=0" 0 \
+  "$(lines "$hb_ok_report" entry=0 mrs=ok handback=ok)" "Comment added"
+BO_BD_NONL=''
+
+# mrs=bad: each mr: line is still an entry, then the call stops, bops never asked.
+run_hb t-a "$L" b-closed --file "$work/hb-mr.txt" --bops
+expect "handback: mrs=bad stops after the mr: entries" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/13" 'mrs=bad: !13 is closed' \
+     entry=0 'handback=stopped at handback-mrs')" ""
+if bo_calls | grep -q '^bops'; then fail "handback: mrs=bad asked bops, got $(bo_calls)"
+else pass; fi
+run_hb t-a "$L" b-fail --file "$work/hb-ok.txt"
+expect "handback: an MR check that did not run stops the call" 0 \
+  "$(lines "$hb_ok_report" entry=0 'mrs=bad: glab mr list did NOT run, exit 1' \
+     'handback=stopped at handback-mrs')" "glab mr list: glab: 401 Unauthorized"
+
+# A bops-land failure: its lines are the bops: entry, then the call stops.
+BO_LAND_JSON=$(bobj land t-a refused '{"reason":"head moved"}') BO_LAND_RC=3
+run_hb t-a "$L" b-open --file "$work/hb-mr.txt" --bops
+expect "handback --bops: a refused bops land is its entry, then a stop" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 land=refused entry=0 \
+     'handback=stopped at bops-land')" "bops land: head moved"
+if [ "$(bo_calls)" = "$(lines "$(hb_entry "handed back: $hb_line")" \
+     "$(hb_entry "mr: $hb_mr")" "$hb_land_call" "$(hb_entry 'bops: land=refused')")" ]; then pass
+else fail "handback --bops: a refused land wants no release done, got $(bo_calls)"; fi
+BO_LAND_JSON=$(bobj land t-a landed) BO_LAND_RC=0
+BO_REL_JSON=$(bobj release t-a released '{"ref_pending":true}') BO_REL_RC=0
+run_hb t-a "$L" b-open --file "$work/hb-mr.txt" --bops
+expect "handback --bops: a pending done release is not a pass" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 land=landed done=released \
+     pending=ref entry=0 'handback=stopped at bops-land')" ""
+BO_REL_JSON=$(bobj release t-a released) BO_REL_RC=0
+# Two MRs, or one with no sha: bops-land does not run, and the call stops there.
+run_hb t-a "$L" b-two --file "$work/hb-mr.txt" --bops
+expect "handback --bops: two MRs do not land" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/9 merged before hand-back" \
+     "mr: $url/-/merge_requests/10" mrs=ok entry=0 entry=0 \
+     'bops-land=not run: 2 MRs on the branch' 'handback=stopped at bops-land')" ""
+# land=lost and land=unknown are stops too, each its own bops: entry and no release.
+BO_LAND_JSON=$(bobj land t-a lost) BO_LAND_RC=3
+run_hb t-a "$L" b-open --file "$work/hb-mr.txt" --bops
+expect "handback --bops: a lost bops land is a stop" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 land=lost entry=0 \
+     'handback=stopped at bops-land')" ""
+BO_LAND_JSON=$(bobj land t-a landed) BO_LAND_RC=1
+run_hb t-a "$L" b-open --file "$work/hb-mr.txt" --bops
+expect "handback --bops: an unknown bops land is a stop" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 'land=unknown rc=1' entry=0 \
+     'handback=stopped at bops-land')" ""
+BO_LAND_JSON=$(bobj land t-a landed) BO_LAND_RC=0
+# One MR but a hand-back that names no `MR: <url> (<sha>)` of that shape (none, a sha that is
+# short, long, upper case or not hex, no space before the parenthesis, a lower-case `mr:`, or an
+# http:// URL): bops-land does not run, nothing is written for it, and the call stops there.
+hbfile hb-nosha.txt "MR: $hb_mr"
+hbfile hb-short.txt "MR: $hb_mr (0123ab)"
+hbfile hb-long.txt "MR: $hb_mr ($(printf '%041d' 0))"
+hbfile hb-upper.txt "MR: $hb_mr (0123ABC)"
+hbfile hb-nothex.txt "MR: $hb_mr (0123abg)"
+hbfile hb-nospace.txt "MR: $hb_mr(0123abc)"
+hbfile hb-lower.txt "mr: $hb_mr (0123abc)"
+hbfile hb-http.txt "MR: http://${hb_mr#https://} (0123abc)"
+hbfile hb-xmr.txt "XMR: $hb_mr (0123abc)"
+for hb_f in hb-ok hb-nosha hb-short hb-long hb-upper hb-nothex hb-nospace hb-lower hb-http \
+            hb-xmr; do
+  run_hb t-a "$L" b-open --file "$work/$hb_f.txt" --bops
+  expect "handback --bops, $hb_f: one MR does not land" 0 \
+    "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 \
+       'bops-land=not run: the hand-back names no MR with a sha' \
+       'handback=stopped at bops-land')" ""
+  if bo_calls | grep -q '^bops'; then fail "handback --bops, $hb_f: asked bops, got $(bo_calls)"
+  else pass; fi
+done
+# A hand-back naming another MR, or the branch's beside another, or the branch's URL with text
+# after it that would close a shell quote, does not land.
+hbfile hb-other.txt "MR: $url/-/merge_requests/12 (0123abc)"
+hbfile hb-both.txt "MR: $hb_mr (0123abc)" "MR: $url/-/merge_requests/12 (0123abd)"
+hbfile hb-quote.txt "MR: $hb_mr';id;' (0123abc)"
+# A NUL or a control byte after the branch's URL is mapped to ?, so it cannot end the URL there.
+printf 'Did the work.\nMR: %s\000x (0123abc)\n\n%s\n' "$hb_mr" "$hb_line" >"$work/hb-nul.txt"
+printf 'Did the work.\nMR: %s\001x (0123abc)\n\n%s\n' "$hb_mr" "$hb_line" >"$work/hb-ctl.txt"
+for hb_f in hb-other hb-both hb-quote hb-nul hb-ctl; do
+  run_hb t-a "$L" b-open --file "$work/$hb_f.txt" --bops
+  expect "handback --bops, $hb_f: an MR the hand-back names that is not the branch's" 0 \
+    "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 \
+       "bops-land=not run: the branch's MR is not the one the hand-back names" \
+       'handback=stopped at bops-land')" ""
+  if bo_calls | grep -q '^bops'; then fail "handback --bops, $hb_f: asked bops, got $(bo_calls)"
+  else pass; fi
+done
+# Two shas for the one MR do not land; the same pair named twice is one, and lands.
+hbfile hb-twosha.txt "MR: $hb_mr (0123abc)" "MR: $hb_mr (0123abd)"
+run_hb t-a "$L" b-open --file "$work/hb-twosha.txt" --bops
+expect "handback --bops: two shas for the MR do not land" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 \
+     'bops-land=not run: the hand-back names more than one sha for the MR' \
+     'handback=stopped at bops-land')" ""
+if bo_calls | grep -q '^bops'; then fail "handback --bops: two shas asked bops, got $(bo_calls)"
+else pass; fi
+hbfile hb-twice.txt "MR: $hb_mr (0123abc)" "again: MR: $hb_mr (0123abc), MR: $hb_mr (0123abc)"
+run_hb t-a "$L" b-open --file "$work/hb-twice.txt" --bops
+expect "handback --bops: one MR and sha named three times lands" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 land=landed done=released \
+     entry=0 handback=ok)" ""
+if bo_calls | grep -qxF "$hb_land_call"; then pass
+else fail "handback --bops: want bops land with the file's sha, got $(bo_calls)"; fi
+# A 40-digit sha is read whole.
+hb_sha40=0123abc0123abc0123abc0123abc0123abc0123
+hbfile hb-sha40.txt "MR: $hb_mr ($hb_sha40)"
+run_hb t-a "$L" b-open --file "$work/hb-sha40.txt" --bops
+if [ "$(sed -n '$p' "$out")" = handback=ok ] &&
+   bo_calls | grep -qxF "bops<land><t-a><--ref><$hb_mr><--sha><$hb_sha40><--verify><--json>"
+then pass
+else fail "handback --bops: a 40-digit sha, got $rc: $(cat "$out") $(bo_calls)"; fi
+# A full sha beside its short form is one sha, and the short one lands; three shas that are not
+# all prefixes of the longest are more than one, though each extends the shortest.
+hbfile hb-prefix.txt "MR: $hb_mr (0123abc0123abc)" "MR: $hb_mr (0123abc)"
+run_hb t-a "$L" b-open --file "$work/hb-prefix.txt" --bops
+if [ "$(sed -n '$p' "$out")" = handback=ok ] && bo_calls | grep -qxF "$hb_land_call"; then pass
+else fail "handback --bops: a full sha beside its short form, got $rc: $(cat "$out") $(bo_calls)"; fi
+hbfile hb-fork.txt "MR: $hb_mr (0123abc)" "MR: $hb_mr (0123abcd)" "MR: $hb_mr (0123abce)"
+run_hb t-a "$L" b-open --file "$work/hb-fork.txt" --bops
+expect "handback --bops: shas off one prefix that differ do not land" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 \
+     'bops-land=not run: the hand-back names more than one sha for the MR' \
+     'handback=stopped at bops-land')" ""
+if bo_calls | grep -q '^bops'; then fail "handback --bops: differing shas asked bops, got $(bo_calls)"
+else pass; fi
+# A tr, awk or sort that fails reading the hand-back's MR comments is that, not a hand-back
+# naming no MR. The tr shim fails only the second call with the byte map's arguments, since
+# report-line's is the first; the awk and sort shims fail only on hb_named's capture files.
+hb_real_awk=$(command -v awk)
+hb_real_tr=$(command -v tr)
+hb_real_sort=$(command -v sort)
+awk_hb=$(shim awk "case \"\$*\" in *named-bytes*) exit 2 ;; esac
+exec '$hb_real_awk' \"\$@\"")
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+tr_hb=$(shim tr 'case $2 in "\\011-\\015 -~")
+  n=$(cat "$BO/trn" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$BO/trn"
+  [ "$n" != 2 ] || exit 2 ;; esac
+exec '"'$hb_real_tr'"' "$@"')
+sort_hb=$(shim sort "case \"\$*\" in *named-pairs*) exit 2 ;; esac
+exec '$hb_real_sort' \"\$@\"")
+for hb_t in awk tr sort; do
+  case $hb_t in awk) hb_sd=$awk_hb ;; tr) hb_sd=$tr_hb ;; *) hb_sd=$sort_hb ;; esac
+  rm -f "$bo/calls" "$bo/trn"
+  rc=0
+  PATH="$hb_sd:$glab_hm:$bops_bo:$bd_bo:$PATH" HM=$hm BO=$bo BEADS_ACTOR=$me_cl "$bl" handback \
+    t-a "$L" b-open --file "$work/hb-mr.txt" --bops >"$out" 2>"$err" || rc=$?
+  expect "handback --bops: a failed $hb_t of the MR comments does not land" 0 \
+    "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 \
+       "bops-land=not run: the hand-back's MR comments could not be read" \
+       'handback=stopped at bops-land')" ""
+  if bo_calls | grep -q '^bops'; then fail "handback --bops: a failed $hb_t asked bops, got $(bo_calls)"
+  else pass; fi
+done
+hb_http=http://gitlab.example.invalid/group/proj/-/merge_requests/31
+hbfile hb-http31.txt "MR: $hb_http (0123abc)"
+run_hb t-a "$L" b-http --file "$work/hb-http31.txt" --bops
+expect "handback --bops: an MR URL that is not https:// does not land" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_http" mrs=ok entry=0 \
+     'bops-land=not run: the MR URL is not https:// with no white space' \
+     'handback=stopped at bops-land')" ""
+if [ "$(bo_calls | grep -c '^bd')" = 2 ] && ! bo_calls | grep -q '^bops'; then pass
+else fail "handback --bops: a refused URL wants no bops call and no bops: entry, got $(bo_calls)"; fi
+
+# The carve-out flag computed from the MR's diff, with --carve and --target: after the MR
+# check, carve=computed <y|n> beside the agent's field, and an agent n on a diff that touches a
+# Carve-out path is a `carve-out disagreement:` entry naming the first such path. A clone with a bare remote; each branch is pushed, and the glab shim
+# answers one opened MR for it. The diff is read against refs/remotes/origin/<branch>.
+hc=$work/handback-carve
+gx init -q --bare "$work/handback-carve-remote.git"
+gx init -q -b master "$hc"
+printf 'x\n' >"$hc/README.md"
+gx -C "$hc" add README.md
+gx -C "$hc" commit -q -m init
+gx -C "$hc" remote add origin "$work/handback-carve-remote.git"
+gx -C "$hc" push -q origin master
+# hccase <branch> <file>...: a branch off master adding each file, pushed; none for an empty diff.
+hccase() {
+  _hb=$1
+  shift
+  gx -C "$hc" checkout -q -b "$_hb" master
+  for _hf in "$@"; do
+    mkdir -p "$hc/${_hf%/*}"
+    printf '%s\n' "$_hb" >>"$hc/$_hf"
+    gx -C "$hc" add -- "$_hf"
+  done
+  [ "$#" = 0 ] || gx -C "$hc" commit -q -m "$_hb"
+  gx -C "$hc" push -q origin "$_hb"
+  gx -C "$hc" checkout -q master
+}
+hccase c-route docs/a.md
+hccase c-carve docs/a.md skills/bead-loop/bin/bead-loop skills/x/tests/t
+hccase c-empty
+# A path git quotes (non-ASCII) alone, then beside a carve-out file, and a carve-out file whose
+# name holds a space, a `;` and a quote.
+hccase c-quoted "docs/$(printf '\303\251').md"
+hccase c-quotedcarve "docs/$(printf '\303\251').md" skills/x/tests/t
+hccase c-meta "skills/x/tests/a b;c'd"
+# A case variant of a carved path: is_carve folds ASCII case.
+hccase c-case docs/a.md docs/Agent-Protocol.md
+# A file named as a case variant of a carved file's ancestor directory, `skills/X` beside
+# `skills/x/tests/t`, which no glob matches: carved through carve_dirs. Built
+# in the index, since a file skills/X and a directory skills/x cannot share a case-insensitive
+# checkout.
+gx -C "$hc" checkout -q -b c-anc master
+hcblob=$(printf 'x\n' | gx -C "$hc" hash-object -w --stdin)
+gx -C "$hc" update-index --add --cacheinfo "100644,$hcblob,docs/a.md"
+gx -C "$hc" update-index --add --cacheinfo "100644,$hcblob,skills/X"
+gx -C "$hc" update-index --add --cacheinfo "100644,$hcblob,skills/x/tests/t"
+gx -C "$hc" commit -q -m c-anc
+gx -C "$hc" push -q origin c-anc
+gx -C "$hc" checkout -q -f master
+printf '[%s]\n' "$(mrj 49 opened false)" >"$hm/c-anc.json"
+printf '[%s]\n' "$(mrj 48 opened false)" >"$hm/c-case.json"
+printf '[%s]\n' "$(mrj 41 opened false)" >"$hm/c-route.json"
+printf '[%s]\n' "$(mrj 42 opened false)" >"$hm/c-carve.json"
+printf '[%s]\n' "$(mrj 43 opened false)" >"$hm/c-empty.json"
+printf '[%s]\n' "$(mrj 45 opened false)" >"$hm/c-quoted.json"
+printf '[%s]\n' "$(mrj 46 opened false)" >"$hm/c-quotedcarve.json"
+printf '[%s]\n' "$(mrj 47 opened false)" >"$hm/c-meta.json"
+hc_globs='skills/*/tests/* skills/bead-loop/bin/* docs/agent-protocol.md'
+printf '%s\n' 'Did the work.' 'dc-x1 | MR 11 opened | y | n | /land-work | 2 | none' \
+  >"$work/hb-y.txt"
+hb_y_report=$(lines 'report=ok carve=y auto=n status=MR 11 opened' \
+  'line=dc-x1 | MR 11 opened | y | n | /land-work | 2 | none')
+# run_hbc <bd shim dir> <arguments...>: handback from the clone, --carve "$hc_g" and --target
+# "$hc_t" added after the arguments, global and system config cut off.
+hc_g=$hc_globs
+hc_t=master
+run_hbc() {
+  _hs=$1
+  shift
+  rm -f "$bo/calls"
+  rc=0
+  (cd "$hc" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+    PATH="$glab_hm:$bops_bo:$_hs:$PATH" HM=$hm BO=$bo BEADS_ACTOR=$me_cl \
+    "$bl" handback "$@" --carve "$hc_g" --target "$hc_t") >"$out" 2>"$err" || rc=$?
+}
+hc_dis='carve-out disagreement: report n, diff y at skills/bead-loop/bin/bead-loop'
+# Agreement: agent n on a routine diff, and agent y on a carve-out diff. No entry for either.
+run_hbc "$bd_bo" t-a "$L" c-route --file "$work/hb-ok.txt"
+expect "handback --carve: agent n on a routine diff agrees" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/41" mrs=ok entry=0 \
+     'carve=computed n agent=n' handback=ok)" ""
+if [ "$(bo_calls | grep -c '^bd')" = 2 ]; then pass
+else fail "handback --carve: agreement wants no carve entry, got $(bo_calls)"; fi
+run_hbc "$bd_bo" t-a "$L" c-carve --file "$work/hb-y.txt"
+expect "handback --carve: agent y on a carve-out diff agrees" 0 \
+  "$(lines "$hb_y_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 \
+     'carve=computed y agent=y first=skills/bead-loop/bin/bead-loop' handback=ok)" ""
+if [ "$(bo_calls | grep -c '^bd')" = 2 ]; then pass
+else fail "handback --carve: agent y on a carve-out diff wants no carve entry, got $(bo_calls)"; fi
+# An agent n on a carve-out diff: the disagreement is an entry, with the first carve-out path.
+run_hbc "$bd_bo" t-a "$L" c-carve --file "$work/hb-ok.txt"
+expect "handback --carve: agent n on a carve-out diff is a disagreement entry" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 \
+     'carve=computed y agent=n first=skills/bead-loop/bin/bead-loop' entry=0 handback=ok)" ""
+if [ "$(bo_calls)" = "$(lines "$(hb_entry "handed back: $hb_line")" \
+     "$(hb_entry "mr: $url/-/merge_requests/42")" "$(hb_entry "$hc_dis")")" ]; then pass
+else fail "handback --carve: want the disagreement entry after the mr: entry, got $(bo_calls)"; fi
+# Agent y on a routine diff is not a disagreement: the paths cannot see a section of a file, so
+# a gap's status in the README is a carve-out by the agent's field alone.
+run_hbc "$bd_bo" t-a "$L" c-route --file "$work/hb-y.txt"
+expect "handback --carve: agent y on a routine diff writes no entry" 0 \
+  "$(lines "$hb_y_report" entry=0 "mr: $url/-/merge_requests/41" mrs=ok entry=0 \
+     'carve=computed n agent=y' handback=ok)" ""
+# An empty diff, and a branch with no MR: not computed, nothing written, and still a pass.
+run_hbc "$bd_bo" t-a "$L" c-empty --file "$work/hb-ok.txt"
+expect "handback --carve: an empty diff is not computed" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/43" mrs=ok entry=0 \
+     'carve=not computed: the diff lists no files' handback=ok)" ""
+if [ "$(bo_calls | grep -c '^bd')" = 2 ]; then pass
+else fail "handback --carve: an empty diff wants no carve entry, got $(bo_calls)"; fi
+run_hbc "$bd_bo" t-a "$L" b-none --file "$work/hb-ok.txt"
+expect "handback --carve: no MR on the branch is not computed" 0 \
+  "$(lines "$hb_ok_report" entry=0 mrs=ok 'carve=not computed: no MR on the branch' \
+     handback=ok)" ""
+# A branch the remote does not hold: the diff fails, not computed, and still a pass.
+printf '[%s]\n' "$(mrj 44 opened false)" >"$hm/c-gone.json"
+run_hbc "$bd_bo" t-a "$L" c-gone --file "$work/hb-ok.txt"
+if [ "$rc" = 0 ] && [ "$(sed -n '$p' "$out")" = handback=ok ] &&
+   grep -qx 'carve=not computed: git diff failed' "$out"; then pass
+else fail "handback --carve: a branch origin lacks, got $rc: $(cat "$out")"; fi
+# The carve line comes before the bops land, and a failed disagreement entry stops there.
+hbfile hb-mr42.txt "MR: $url/-/merge_requests/42 (0123abc)"
+run_hbc "$bd_bo" t-a "$L" c-carve --file "$work/hb-mr42.txt" --bops
+expect "handback --carve --bops: the carve check runs before the land" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 \
+     'carve=computed y agent=n first=skills/bead-loop/bin/bead-loop' entry=0 \
+     land=landed done=released entry=0 handback=ok)" ""
+BO_BD_FAIL_AT=3
+run_hbc "$bd_hbf" t-a "$L" c-carve --file "$work/hb-ok.txt"
+expect "handback --carve: a failed disagreement entry stops at carve entry" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 \
+     'carve=computed y agent=n first=skills/bead-loop/bin/bead-loop' entry=1 \
+     'handback=stopped at carve entry')" "bd: write refused"
+# On bops, that stop comes before the land: bops is never asked.
+run_hbc "$bd_hbf" t-a "$L" c-carve --file "$work/hb-mr42.txt" --bops
+if [ "$(sed -n '$p' "$out")" = 'handback=stopped at carve entry' ] &&
+   ! bo_calls | grep -q '^bops'; then pass
+else fail "handback --carve --bops: a failed carve entry still asked bops, got $(bo_calls)"; fi
+BO_BD_FAIL_AT=0
+# A diff with no carve-out match that holds a path git quotes is not read as n; beside a
+# carve-out file it is still y. A carve-out path prints each byte outside [A-Za-z0-9._/-] as ?,
+# in the line and in the entry, so the text cannot reach a shell as quotes or a `;`.
+run_hbc "$bd_bo" t-a "$L" c-quoted --file "$work/hb-ok.txt"
+expect "handback --carve: a quoted path with no carve-out match is not computed" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/45" mrs=ok entry=0 \
+     'carve=not computed: the diff holds a path git quotes' handback=ok)" ""
+run_hbc "$bd_bo" t-a "$L" c-quotedcarve --file "$work/hb-ok.txt"
+expect "handback --carve: a quoted path beside a carve-out file is still y" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/46" mrs=ok entry=0 \
+     'carve=computed y agent=n first=skills/x/tests/t' entry=0 handback=ok)" ""
+run_hbc "$bd_bo" t-a "$L" c-meta --file "$work/hb-ok.txt"
+expect "handback --carve: a carve-out path's shell characters print as ?" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/47" mrs=ok entry=0 \
+     'carve=computed y agent=n first=skills/x/tests/a?b?c?d' entry=0 handback=ok)" ""
+if bo_calls | grep -qF 'diff y at skills/x/tests/a?b?c?d>'; then pass
+else fail "handback --carve: the entry wants the cleaned path, got $(bo_calls)"; fi
+run_hbc "$bd_bo" t-a "$L" c-case --file "$work/hb-ok.txt"
+expect "handback --carve: a case variant of a carved path is y" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/48" mrs=ok entry=0 \
+     'carve=computed y agent=n first=docs/Agent-Protocol.md' entry=0 handback=ok)" ""
+run_hbc "$bd_bo" t-a "$L" c-anc --file "$work/hb-y.txt"
+expect "handback --carve: a case variant of a carved file's ancestor directory is y" 0 \
+  "$(lines "$hb_y_report" entry=0 "mr: $url/-/merge_requests/49" mrs=ok entry=0 \
+     'carve=computed y agent=y first=skills/X' handback=ok)" ""
+# A tr that fails on carve_dirs' fold, whose input lines start `f ` or `d `, and works for
+# every other call, on a diff that holds carved files: not computed.
+mkdir -p "$work/hbtrfail"
+# shellcheck disable=SC2016  # the stub's text is written as is; its own shell expands it
+printf '#!/bin/sh\nt=$(mktemp) || exit 1\ncat >"$t"\ncase $(head -c 2 "$t") in "f "|"d ") rm -f "$t"; exit 1 ;; esac\n"%s" "$@" <"$t"\nr=$?\nrm -f "$t"\nexit "$r"\n' \
+  "$(command -v tr)" >"$work/hbtrfail/tr"
+chmod +x "$work/hbtrfail/tr"
+_hp=$PATH
+PATH="$work/hbtrfail:$_hp"
+run_hbc "$bd_bo" t-a "$L" c-carve --file "$work/hb-y.txt"
+PATH=$_hp
+if [ "$rc" = 0 ] && [ "$(sed -n '$p' "$out")" = handback=ok ] &&
+   grep -qx 'carve=not computed: the directory fold failed' "$out"; then pass
+else fail "handback --carve: a failing tr in carve_dirs wants not computed, got $(cat "$out")"; fi
+# Empty carve globs, and a target that is not a branch name: not computed, nothing written.
+hc_g=''
+run_hbc "$bd_bo" t-a "$L" c-carve --file "$work/hb-ok.txt"
+expect "handback --carve: empty carve globs are not computed" 0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 \
+     'carve=not computed: the carve globs are empty' handback=ok)" ""
+hc_g='  '
+run_hbc "$bd_bo" t-a "$L" c-carve --file "$work/hb-ok.txt"
+if grep -qx 'carve=not computed: the carve globs are empty' "$out"; then pass
+else fail "handback --carve: blank carve globs, got $(cat "$out")"; fi
+hc_g=$hc_globs
+# core.quotePath off in the checkout does not unquote the path: the verdict is the same.
+gx -C "$hc" config core.quotePath false
+run_hbc "$bd_bo" t-a "$L" c-quoted --file "$work/hb-ok.txt"
+if grep -qx 'carve=not computed: the diff holds a path git quotes' "$out"; then pass
+else fail "handback --carve: core.quotePath false changed the verdict, got $(cat "$out")"; fi
+gx -C "$hc" config --unset core.quotePath
+for hc_t in 'a..b' -x; do
+  run_hbc "$bd_bo" t-a "$L" c-carve --file "$work/hb-ok.txt"
+  if [ "$rc" = 0 ] && grep -qx 'carve=not computed: the target is not a branch name' "$out" &&
+     [ "$(bo_calls | grep -c '^bd')" = 2 ]; then pass
+  else fail "handback --carve: target '$hc_t', got $rc: $(cat "$out")"; fi
+done
+hc_t=master
+# --carve and --target come together, once each, and a malformed glob is a usage error.
+# shellcheck disable=SC2016  # the backtick is the character under test
+for c in "--carve x" "--target master" "--carve x --carve y --target master" \
+         "--carve x --target master --target main" "--carve '\`x\`' --target master" \
+         "--carve x --target"; do
+  eval "run_hb t-a \"\$L\" b-open --file \"\$work/hb-ok.txt\" $c"
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && grep -q '^bead-loop: ' "$err" && [ -z "$(bo_calls)" ]
+  then pass
+  else fail "handback $c: want a usage error with nothing written, got $rc"; fi
+done
+if grep -q "bin/bead-loop' handback '<id>' '<run label>' '<branch>' --file '<that path>' --carve '<carve globs>' --target '<target>'" "$skill"
+then pass; else fail "SKILL.md step 5 does not pass --carve and --target to handback"; fi
+# Nothing copied from the hand-back goes on handback's command line: SKILL.md names no
+# --mr or --sha for it, and says the call reads them from the file.
+if grep -qE -- "--mr '<|--sha '<" "$skill"
+then fail "SKILL.md still passes an --mr or --sha copied from the hand-back"; else pass; fi
+# shellcheck disable=SC2016  # the backticks are SKILL.md's text, matched literally
+if grep -qF 'reads the MR URL and short sha from `--file`' "$skill"
+then pass; else fail "SKILL.md step 5 does not say handback reads the MR and sha from --file"; fi
+# shellcheck disable=SC2016  # the backticks are SKILL.md's text, matched literally
+if grep -qF 'with `bd show`); each bead Run state tags `carve-disagree`, with the first carve-out path' "$skill"
+then pass; else fail "SKILL.md step 6 does not list carve-disagree beads with the first path"; fi
+
+# Arguments: a usage error, or a did-NOT-run line, writes nothing.
+for c in "handback" "handback t-a $L b-open" "handback t-a $L b-open --file" \
+         "handback t-a $L b-open --file x --sha 0123abc" \
+         "handback t-a $L b-open --file x --mr https://h/x" \
+         "handback t-a $L b-open --file x --bops --sha 0123abc" \
+         "handback t-a $L b-open --file x --bops --mr https://h/x" \
+         "handback t-a $L b-open --file x --bops --mr https://h/x --sha 0123abc" \
+         "handback t-a $L b-open --file x --file y" \
+         "handback t-a $L b-open --file x --bogus"; do
+  eval "run_hb ${c#handback}"
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && grep -q '^bead-loop: ' "$err" && [ -z "$(bo_calls)" ]
+  then pass
+  else fail "$c: want a usage error with nothing written, got $rc"; fi
+done
+run_hb t-a loop-run:bad b-open --file "$work/hb-ok.txt"
+expect "handback: a malformed run label does not run" 1 "" \
+  "handback did NOT run: run label is empty or malformed"
+if [ -z "$(bo_calls)" ]; then pass; else fail "handback: a bad label wrote, got $(bo_calls)"; fi
+run_hb -t-a "$L" b-open --file "$work/hb-ok.txt"
+expect "handback: an id not of a bead ID's shape does not run" 1 "" \
+  "handback did NOT run for -t-a: id is not a bead ID's shape"
+if [ -z "$(bo_calls)" ]; then pass; else fail "handback: a bad id wrote, got $(bo_calls)"; fi
+run_hb t-a "$L" '' --file "$work/hb-ok.txt"
+expect "handback: an empty branch does not run" 1 "" "handback did NOT run: the branch is empty"
+if [ -z "$(bo_calls)" ]; then pass; else fail "handback: an empty branch wrote, got $(bo_calls)"; fi
+run_hb t-a "$L" --bops --file "$work/hb-ok.txt"
+expect "handback: a branch starting with - does not run" 1 "" \
+  "handback did NOT run: the branch starts with -"
+if [ -z "$(bo_calls)" ]; then pass; else fail "handback: a - branch wrote, got $(bo_calls)"; fi
+if grep -q "bin/bead-loop' handback '<id>' '<run label>' '<branch>' --file '<that path>'" "$skill"
+then pass; else fail "SKILL.md step 5 does not call handback"; fi
+
+# SKILL.md: the bops path is keyed on the Claim tool line, and the raw-bd claim stays.
+if grep -q "bin/bead-loop' bops-doctor" "$skill" &&
+   grep -q "bin/bead-loop' bops-claim '<id>' '<run label>'" "$skill" &&
+   grep -q "bin/bead-loop' bops-land '<id>' '<mr-url>' '<sha>'" "$skill" &&
+   grep -q "bin/bead-loop' bops-release '<id>' '<run label>' '<reason>' '<note>'" "$skill" &&
+   grep -q "bin/bead-loop' claim '<id>' '<run label>'" "$skill" &&
+   grep -q '\*\*Claim tool:\*\*' "$skill"; then pass
+else fail "SKILL.md does not call bops-claim, bops-land and bops-release beside claim"; fi
+if grep -q -F "| \`Claim tool\` |" "$root/docs/reference-protocol-file.md"; then pass
+else fail "reference-protocol-file.md does not document Claim tool"; fi
+
+# The last line: the entry checks it, so a part that stops early fails rather than losing
+# its remaining cases.
+# shellcheck disable=SC2034  # read by the entry
+bl_part_end=3-handback-and-claims

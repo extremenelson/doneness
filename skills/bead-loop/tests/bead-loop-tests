@@ -1,0 +1,233 @@
+#!/bin/sh
+# bead-loop-tests — regression cases for skills/bead-loop/bin/bead-loop.
+#
+# Run it by hand, from any directory; it finds the skill from its own path:
+#
+#   skills/bead-loop/tests/bead-loop-tests
+#
+# Exit: 0 all cases passed, 1 at least one failed. The summary line ends the output, in the
+# same form as skills/bead-prep/tests/bead-prep-tests. Every case here is hermetic: no real
+# `bd`, `bops`, `glab`, `gh` or `dolt`, and no network. A group that cannot run prints a SKIPPED
+# notice and is counted in the summary rather than passing.
+#
+# Shims: `shim <name> <body>` writes an executable named <name> into a directory of its own
+# and prints that directory, so a case puts exactly one shim ahead of the real tools on PATH.
+#
+# The ports that read `bd` and `glab` output use JSON fixtures cut down from captured output,
+# with IDs and URLs replaced by placeholders (merge-read and other-runs, below). The step 0
+# subcommands need none.
+set -eu
+
+# The tree this suite sits in, whatever directory it is run from.
+root=$(CDPATH='' cd -P -- "$(dirname -- "$0")/../../.." && pwd -P)
+# Overridable by hand, to point the suite at an older copy and see a case fail without its fix:
+#   git show main:skills/bead-loop/bin/bead-loop >/tmp/old && chmod +x /tmp/old &&
+#   BEAD_LOOP=/tmp/old skills/bead-loop/tests/bead-loop-tests
+bl=${BEAD_LOOP:-$root/skills/bead-loop/bin/bead-loop}
+# Absolute, since the suite changes directory before it runs the script.
+case $bl in /*) ;; *) bl=$PWD/$bl ;; esac
+# shellcheck disable=SC2034  # read by the parts this file sources
+skill=$root/skills/bead-loop/SKILL.md
+[ -x "$bl" ] || { printf '%s\n' "not executable: $bl" >&2; exit 1; }
+
+work=''
+cleanup() { [ -z "$work" ] || rm -rf "$work"; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+work=$(mktemp -d "${TMPDIR:-/tmp}/bead-loop-tests.XXXXXX")
+# Shim directories go on PATH, where a colon would split them and a call would reach the real tool.
+# The stubs below hold this path in double quotes, where the other four would change it.
+case $work in
+  *:* | *\$* | *\`* | *\"* | *\\*)
+    printf '%s\n' "TMPDIR must hold no colon, \$, backtick, double quote or backslash: $work" >&2
+    exit 1 ;;
+  /*) ;;
+  *) printf '%s\n' "TMPDIR must be absolute: $work" >&2; exit 1 ;;
+esac
+
+# Stubs for the tools that reach a ledger or a host, first on PATH under every case's own shims,
+# so a case that forgets a shim meets a stub and not the real tool. Each fails and leaves a mark,
+# which the check after the last part reads.
+stubs=$work/stubs
+mkdir "$stubs"
+marks=$work/marks
+for t in bd bops glab gh dolt; do
+  printf '#!/bin/sh\necho "%s $*" >>"%s"\nexit 99\n' "$t" "$marks" >"$stubs/$t"
+  chmod +x "$stubs/$t"
+done
+PATH=$stubs:$PATH
+export PATH
+# A scratch directory mounted noexec would send each call on to the real tool, so the suite stops
+# unless a stub is what PATH finds and can run. The cases' shims are under $work too.
+for t in bd bops glab gh dolt; do
+  t_rc=0
+  if [ "$(command -v "$t" || :)" = "$stubs/$t" ]; then "$stubs/$t" 2>/dev/null || t_rc=$?; fi
+  if [ "$t_rc" != 99 ]; then
+    printf '%s\n' "the $t stub cannot run from $stubs, so the real $t could be called; set TMPDIR" >&2
+    exit 1
+  fi
+done
+rm -f "$marks"
+
+# The script reads the current directory's origin to choose glab or gh, so a case that does not
+# change directory must not see the checkout the suite was started from: it runs in a scratch
+# repository with no origin, which reads as GitLab. A git hook's GIT_DIR would point every git
+# call below back at the real checkout, so the variables that name one are dropped. So are those
+# that carry the caller's git config or template, whose hooks or signing would run in the fixtures.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_PREFIX
+unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR
+# The script's own setting, and a shim's: the cases that need one set it.
+unset BEAD_LOOP_BOPS_CAP BO_SLEEP
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git init -q "$work/cwd"
+cd "$work/cwd"
+
+passed=0
+failed=0
+skipped=0
+pass() { passed=$((passed + 1)); }
+fail() {
+  failed=$((failed + 1))
+  printf '%s\n' "FAIL  $1" >&2
+}
+
+# The cases that set LC_ALL=en_US.UTF-8 still run where that locale is missing, but in the C
+# locale, so they no longer show that a UTF-8 one changes nothing.
+if ! locale -a 2>/dev/null | grep -i -E '^en_US\.utf-?8$' >/dev/null; then
+  skipped=$((skipped + 1))
+  printf '%s\n' "SKIPPED  no en_US.UTF-8 locale here: the UTF-8 cases run in the C locale" >&2
+fi
+
+# Run the script with the given arguments, keeping stdout, stderr and the exit status.
+out=$work/out
+err=$work/err
+run_bl() {
+  rc=0
+  "$bl" "$@" >"$out" 2>"$err" || rc=$?
+}
+# run_utf8 <arguments...>: run_bl in a UTF-8 locale, where one exists; where none does, the
+# script sees the C locale and the verdict must be the same.
+run_utf8() {
+  rc=0
+  LC_ALL=en_US.UTF-8 "$bl" "$@" >"$out" 2>"$err" || rc=$?
+}
+# expect <name> <status> <stdout> <stderr>: the last run's three results, compared exactly.
+expect() {
+  if [ "$rc" = "$2" ] && [ "$(cat "$out")" = "$3" ] && [ "$(cat "$err")" = "$4" ]; then
+    pass
+  else
+    fail "$1"
+    printf '%s\n' "      status $rc (want $2)" "      stdout: $(cat "$out")" \
+      "      stderr: $(cat "$err")" >&2
+  fi
+}
+
+# A fresh directory per shim from mktemp, not a counter: `d=$(shim …)` runs in a subshell, so
+# a counter bumped there never reaches the next call.
+shim() {
+  d=$(mktemp -d "$work/shim.XXXXXX")
+  printf '#!/bin/sh\n%s\n' "$2" >"$d/$1"
+  chmod +x "$d/$1"
+  printf '%s\n' "$d"
+}
+
+# A value holding backslash sequences, for the did-NOT-run lines that print an argument back:
+# an echo there turns `\\` into `\` under dash and macOS /bin/sh, and `\n` into a newline, so
+# the line would misreport what it was given. The cases tell printf from echo only where
+# /bin/sh's echo reads backslashes: busybox ash prints them as written, so a green run under
+# it does not show the switch matters.
+# shellcheck disable=SC1003  # the backslashes are the text under test
+# shellcheck disable=SC2034  # read by the parts this file sources
+bsv='a\\b\nc'
+# A value holding a raw newline, a CR and an escape, for the same lines: printed raw, its newline
+# would start a line reading `labels=ok`, and its CR and escape could overwrite a line on a
+# terminal. Each prints as `?`, as ctlq has it.
+# shellcheck disable=SC2034  # read by the parts this file sources
+ctlv=$(printf 'a\nlabels=ok\rarm=0\033[2Kz')
+# shellcheck disable=SC2034  # read by the parts this file sources
+ctlq='a?labels=ok?arm=0?[2Kz'
+
+# THE CASES ARE IN SIX PARTS, sourced here in order into this one shell, so they share the
+# counters, the helpers, the scratch directory and the trap above exactly as they did when they
+# were one file. Split 2026-11-19 because shellcheck's memory grows faster than the file: as one
+# 6,372-line file `shellcheck -s sh` peaked at 3.48 GB, enough to get a CI job killed. Each part
+# is a whole run of sections, cut between them, and none was rewritten:
+#   1-step0-and-runstate        usage, label-check, version, new-label, scratch, stale and
+#                               branch-matches, runstate and entry
+#   2-reads                     census, default-cap and max-agents, merge-read and other-runs,
+#                               closed-mrs, ready
+#   3-handback-and-claims       report-line and handback-mrs, claim, readback, has-label and
+#                               release, bops-claim, bops-land and bops-release, handback
+#   4-refresh-find-run-and-arm  bops-refresh, find-run, arm-labels, arm-mr, arm-paths and arm
+#   5-ledger-sweep-and-branch   pull, heartbeat, publish, elapsed and unpublished, sweep-plan,
+#                               branch-release
+#   6-host                      the host adapter, `host` and its ops on GitLab and GitHub, added
+#                               2026-12-01
+# A part is a fragment, not a script: it is not executable and refuses to run on its own. Its
+# shebang is there so shellcheck knows its shell. A new section goes into the part
+# it belongs with, or into a seventh part listed here; keep each part well under 1 GB when linted.
+# Each part's last line sets bl_part_end to its own name, and the entry checks it after the part,
+# so a part that stops early fails. The check after the last part fails for any file in the
+# directory not sourced, so a part left out of the list below, or added without a line in it,
+# cannot lose its cases behind a green summary. Each part may use helpers and values an earlier
+# part sets (part 1 defines gx, list_of, lines and L, part 3 sets me_cl and git_nobody, and so on;
+# each part's declaration line names them), so keep all six in this order. A part linted on its
+# own hides from the linter any value or helper another part sets, so a clean lint of each part is
+# not a check of the data flow between them.
+bl_parts=$root/skills/bead-loop/tests/bead-loop-tests.d
+# shellcheck disable=SC2034  # read by each part's run-on-its-own guard
+bl_in_suite=1
+bl_parts_ran=''
+bl_part_end=''
+# shellcheck source=/dev/null
+. "$bl_parts/1-step0-and-runstate"
+[ "$bl_part_end" = 1-step0-and-runstate ] ||
+  fail "bead-loop-tests.d/1-step0-and-runstate stopped before its last line"
+bl_parts_ran="$bl_parts_ran 1-step0-and-runstate"
+bl_part_end=''
+# shellcheck source=/dev/null
+. "$bl_parts/2-reads"
+[ "$bl_part_end" = 2-reads ] ||
+  fail "bead-loop-tests.d/2-reads stopped before its last line"
+bl_parts_ran="$bl_parts_ran 2-reads"
+bl_part_end=''
+# shellcheck source=/dev/null
+. "$bl_parts/3-handback-and-claims"
+[ "$bl_part_end" = 3-handback-and-claims ] ||
+  fail "bead-loop-tests.d/3-handback-and-claims stopped before its last line"
+bl_parts_ran="$bl_parts_ran 3-handback-and-claims"
+bl_part_end=''
+# shellcheck source=/dev/null
+. "$bl_parts/4-refresh-find-run-and-arm"
+[ "$bl_part_end" = 4-refresh-find-run-and-arm ] ||
+  fail "bead-loop-tests.d/4-refresh-find-run-and-arm stopped before its last line"
+bl_parts_ran="$bl_parts_ran 4-refresh-find-run-and-arm"
+bl_part_end=''
+# shellcheck source=/dev/null
+. "$bl_parts/5-ledger-sweep-and-branch"
+[ "$bl_part_end" = 5-ledger-sweep-and-branch ] ||
+  fail "bead-loop-tests.d/5-ledger-sweep-and-branch stopped before its last line"
+bl_parts_ran="$bl_parts_ran 5-ledger-sweep-and-branch"
+bl_part_end=''
+# shellcheck source=/dev/null
+. "$bl_parts/6-host"
+[ "$bl_part_end" = 6-host ] ||
+  fail "bead-loop-tests.d/6-host stopped before its last line"
+bl_parts_ran="$bl_parts_ran 6-host"
+for _bl_part in "$bl_parts"/*; do
+  case " $bl_parts_ran " in
+    *" ${_bl_part##*/} "*) ;;
+    *) fail "bead-loop-tests.d/${_bl_part##*/} did not run: source it from bead-loop-tests" ;;
+  esac
+done
+if [ ! -e "$marks" ]; then pass
+else fail "a case reached a stub, so it had no shim of its own: $(sort "$marks" | uniq -c)"; fi
+
+[ -z "${BEAD_LOOP:-}" ] || printf '\n%s\n' "tested the script BEAD_LOOP names: $bl"
+if [ "$skipped" = 0 ]; then
+  printf '\n%s\n' "$passed passed, $failed failed"
+else
+  printf '\n%s\n' "$passed passed, $failed failed, $skipped group(s) SKIPPED (see notices above)"
+fi
+[ "$failed" = 0 ]

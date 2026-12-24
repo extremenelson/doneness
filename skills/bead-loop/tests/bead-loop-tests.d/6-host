@@ -1,0 +1,803 @@
+#!/bin/sh
+# Part 6 of skills/bead-loop/tests/bead-loop-tests: the host adapter's cases, `bead-loop host`
+# and its eight ops on GitLab and on GitHub, and the loop's
+# own reads on GitHub, stale, merge-read, closed-mrs, handback-mrs and arm-mr.
+# That file sources it and holds the setup, the common helpers and the summary. A part may read
+# helpers and values that any earlier part sets, as its declaration line below shows, so the six
+# run in a fixed order. See the entry's note on the parts.
+[ "${bl_in_suite:-}" = 1 ] || {
+  printf '%s\n' "run skills/bead-loop/tests/bead-loop-tests, which sources this part" >&2
+  exit 2
+}
+# The names this part reads but the entry or an earlier part sets. Linted on its own, this part
+# cannot see those assignments, and naming them here keeps SC2154 on for every other lower-case
+# name, so a mistyped one is still caught; shellcheck never reports an upper-case name such as L.
+# A no-op at run time. Add a name here when a new case reads one set elsewhere.
+: "${bl-}" "${ctlq-}" "${ctlv-}" "${err-}" "${out-}" "${work-}" "${bd_fix-}" "${mr_list_args-}" \
+  "${cm_list_args-}" "${CR-}" "${skill-}"
+
+# ---- host ---------------------------------------------------------------------------------------
+# glab and gh are one shim body under two names: each call logs `<name>` and its arguments, each
+# in <>, one call a line, copies its stdin to $HS/stdin, prints $HS/out and $HS/errout, and exits
+# $HS_RC. So no case reaches GitLab or GitHub. The fixtures are cut down from what glab and gh
+# answered (gh's from gh 2.106.0 against a public repo, 2026-12-01), with every name, URL
+# and sha a placeholder. The repo is a scratch clone whose origin URL each case sets;
+# every git call runs with global and system config cut off, as gx does.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+host_shim_body='printf "<%s>" "${0##*/}" "$@" >>"$HS/calls"; echo >>"$HS/calls"
+cat >>"$HS/stdin"
+[ ! -f "$HS/out" ] || cat "$HS/out"
+[ ! -f "$HS/errout" ] || cat "$HS/errout" >&2
+exit "${HS_RC:-0}"'
+host_glab=$(shim glab "$host_shim_body")
+host_gh=$(shim gh "$host_shim_body")
+hs=$work/host-shim
+mkdir "$hs"
+hrepo=$work/host-repo
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git init -q "$hrepo"
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_AUTHOR_NAME=T \
+  GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=T \
+  GIT_COMMITTER_EMAIL=t@example.invalid git -C "$hrepo" commit -q --allow-empty -m init
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$hrepo" checkout -q -b feat/x-a1
+# host_origin <url or none>: set the scratch clone's origin.
+host_origin() {
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$hrepo" remote remove origin \
+    >/dev/null 2>&1 || true
+  [ "$1" = none ] ||
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$hrepo" remote add origin "$1"
+}
+host_feed=/dev/null
+# run_host <shim status> <shim stdout or ''> <shim stderr or ''> <host arguments...>, from the
+# scratch clone, stdin from $host_feed.
+run_host() {
+  rm -f "$hs/calls" "$hs/stdin" "$hs/out" "$hs/errout"
+  [ -z "$2" ] || printf '%s\n' "$2" >"$hs/out"
+  [ -z "$3" ] || printf '%s\n' "$3" >"$hs/errout"
+  _h_rc=$1
+  shift 3
+  rc=0
+  (cd "$hrepo" && PATH="$host_glab:$host_gh:$PATH" HS=$hs HS_RC=$_h_rc TMPDIR=$htmp \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+    "$bl" host "$@" <"$host_feed" >"$out" 2>"$err") || rc=$?
+  # The scratch directory holds the note's body and the host's answer: none is left behind,
+  # whatever the op printed.
+  for _h_left in "$htmp"/bead-loop-host.*; do
+    [ -e "$_h_left" ] || continue
+    fail "host $*: left its scratch directory ${_h_left##*/} behind"
+    rm -rf "$_h_left"
+  done
+}
+htmp=$work/host-tmp
+mkdir "$htmp"
+hcalls() { cat "$hs/calls" 2>/dev/null || true; }
+# expect_calls <name> <want>: the shims' log, exactly.
+expect_calls() {
+  if [ "$(hcalls)" = "$2" ]; then pass
+  else fail "$1: want the calls $2, got $(hcalls)"; fi
+}
+
+gl_origin=https://gitlab.com/example-group/example-proj.git
+# Every GitLab op names the project as gitlab.com/<path>, read off origin's URL, so glab picks
+# neither another remote nor GITLAB_HOST's host.
+gl_r=gitlab.com/example-group/example-proj
+gh_origin=git@github.com:example-org/example-repo.git
+gh_r=github.com/example-org/example-repo
+gh_fields=number,state,headRefName,headRefOid,mergeCommit,isDraft,mergeable,autoMergeRequest,baseRefName,url
+a40=$(printf '%040d' 0 | tr 0 a)
+b40=$(printf '%040d' 0 | tr 0 b)
+c40=$(printf '%040d' 0 | tr 0 c)
+d40=$(printf '%040d' 0 | tr 0 d)
+gl_url=https://gitlab.com/example-group/example-proj/-/merge_requests
+gh_url=https://github.com/example-org/example-repo/pull
+
+# GitLab MRs, as glab mr view and mr list answer them, cut down to the fields read.
+gl7='{"iid":7,"state":"merged","source_branch":"feat/x-a1","sha":"'$a40'","merge_commit_sha":"'$b40'","squash_commit_sha":null,"draft":false,"has_conflicts":false,"merge_when_pipeline_succeeds":false,"target_branch":"master","web_url":"'$gl_url'/7"}'
+gl9='{"iid":9,"state":"opened","source_branch":"feat/x-a1","sha":"'$c40'","merge_commit_sha":null,"squash_commit_sha":null,"draft":true,"has_conflicts":true,"merge_when_pipeline_succeeds":true,"target_branch":"master","web_url":"'$gl_url'/9"}'
+gl_line7="mr=7 state=merged branch=feat/x-a1 head=$a40 landed=$b40 draft=n conflicts=n armed=n target=master url=$gl_url/7"
+gl_line9="mr=9 state=opened branch=feat/x-a1 head=$c40 landed=- draft=y conflicts=y armed=y target=master url=$gl_url/9"
+# GitHub pull requests, as gh pr view and pr list answer them with --json and the fields above.
+gh12='{"autoMergeRequest":{"mergeMethod":"MERGE"},"baseRefName":"main","headRefName":"feat/x-a1","headRefOid":"'$a40'","isDraft":false,"mergeCommit":{"oid":"'$b40'"},"mergeable":"UNKNOWN","number":12,"state":"MERGED","url":"'$gh_url'/12"}'
+gh15='{"autoMergeRequest":null,"baseRefName":"main","headRefName":"feat/x-a1","headRefOid":"'$c40'","isDraft":true,"mergeCommit":null,"mergeable":"CONFLICTING","number":15,"state":"OPEN","url":"'$gh_url'/15"}'
+gh14='{"autoMergeRequest":null,"baseRefName":"main","headRefName":"feat/x-a1","headRefOid":"'$d40'","isDraft":false,"mergeCommit":null,"mergeable":"MERGEABLE","number":14,"state":"CLOSED","url":"'$gh_url'/14"}'
+gh_line12="mr=12 state=merged branch=feat/x-a1 head=$a40 landed=$b40 draft=n conflicts=? armed=y target=main url=$gh_url/12"
+gh_line15="mr=15 state=opened branch=feat/x-a1 head=$c40 landed=- draft=y conflicts=y armed=n target=main url=$gh_url/15"
+gh_line14="mr=14 state=closed branch=feat/x-a1 head=$d40 landed=- draft=n conflicts=n armed=n target=main url=$gh_url/14"
+
+# Usage errors ask no host: exit 2, nothing on stdout, no call.
+host_origin "$gl_origin"
+for c in "" "frob" "--protocol" "--protocol ''" "detect x" "auth x" "list-for-branch" \
+         "list-for-branch ''" "list-for-branch -x" "list-for-branch 'a b'" "list-for-branch a..b" \
+         "list-for-branch a b" "view" "view '#5'" "view 0" "view 07" "view abc" "view 5 6" \
+         "landed-sha" "landed-sha '#5'" "note" "note x" "search" "search ''" "search a b" \
+         "open" "open --target master --title t" \
+         "open --target master --title '' --body-file /dev/null" \
+         "open --target '' --title t --body-file /dev/null" \
+         "open --title t --target master --body-file /dev/null" \
+         "open --target master --title t --body-file $work/no-such-body"; do
+  eval "run_host 0 '' '' $c"
+  if [ "$rc" = 2 ] && [ ! -s "$out" ] && [ -z "$(hcalls)" ] && grep -q '^bead-loop: ' "$err"
+  then pass
+  else fail "host $c: want a usage error with no host asked, got $rc: $(head -1 "$err")"; fi
+done
+# A usage error prints the argument cleaned, as every other one does.
+run_host 0 '' '' view "5$ctlv"
+if [ "$rc" = 2 ] && [ "$(head -1 "$err")" = "bead-loop: host view: <n> is not a whole number above 0 (a bare #<n> is not taken): 5$ctlq" ]
+then pass
+else fail "host view with a control byte: want it printed as ?, got $(head -1 "$err")"; fi
+
+# detect: origin's host, in any case and any URL form; nothing else is a host.
+for u in "$gl_origin" git@gitlab.com:example-group/example-proj.git \
+         ssh://git@GitLab.com/example-group/example-proj.git \
+         https://user@gitlab.com/example-group/sub/example-proj; do
+  host_origin "$u"
+  run_host 0 '' '' detect
+  expect "host detect: $u is gitlab" 0 "host=gitlab" ""
+done
+for u in "$gh_origin" https://github.com/example-org/example-repo \
+         ssh://git@GitHub.com:22/example-org/example-repo.git; do
+  host_origin "$u"
+  run_host 0 '' '' detect
+  expect "host detect: $u is github" 0 "host=github" ""
+done
+expect_calls "host detect asks no host" ""
+# An SSH host alias, as an ssh config Host block names one, is refused: its real host lives in
+# ssh config, which the adapter does not read, so pinning glab or gh to gitlab.com or
+# github.com could send it to another host than git's.
+host_origin git@gitlab-work:example-group/example-proj.git
+run_host 0 '' '' detect
+expect "host detect: an SSH host alias does not run" 1 "" \
+  "host did NOT run: origin's host is gitlab-work, not gitlab.com or github.com"
+run_host 0 '' '' view 7
+expect "host view: an SSH host alias asks no host" 1 "" \
+  "host did NOT run: origin's host is gitlab-work, not gitlab.com or github.com"
+expect_calls "host view with an SSH host alias" ""
+host_origin https://gitlab.example.com/example-group/example-proj.git
+run_host 0 '' '' detect
+expect "host detect: another host does not run" 1 "" \
+  "host did NOT run: origin's host is gitlab.example.com, not gitlab.com or github.com"
+host_origin ssh.github.com:example-org/example-repo.git
+run_host 0 '' '' detect
+expect "host detect: ssh.github.com is not github.com" 1 "" \
+  "host did NOT run: origin's host is ssh.github.com, not gitlab.com or github.com"
+host_origin "$work/host-remote.git"
+run_host 0 '' '' detect
+expect "host detect: a local path names no host" 1 "" \
+  "host did NOT run: origin's URL $work/host-remote.git names no host"
+host_origin none
+run_host 0 '' '' detect
+expect "host detect: no origin does not run" 1 "" "host did NOT run: origin has no URL"
+# The same refusal stops every op before it asks a host.
+run_host 0 '' '' view 7
+expect "host view: no origin asks no host" 1 "" "host did NOT run: origin has no URL"
+expect_calls "host view with no origin" ""
+
+# The protocol's Host line wins over origin; with no line, origin decides.
+hp=$work/host-protocol.md
+host_origin "$gl_origin"
+printf '%s\n' '# Agent protocol' '- **Gate:** none' '- **Host:** github' >"$hp"
+run_host 0 '' '' --protocol "$hp" detect
+expect "host detect: the Host line wins over origin" 0 "host=github" ""
+# shellcheck disable=SC2016  # the backticks are markdown, written literally
+printf '%s\n' '* **Host:** `gitlab`. Decided by the owner.' >"$hp"
+host_origin "$gh_origin"
+run_host 0 '' '' --protocol "$hp" detect
+expect "host detect: a backticked Host value with prose after it" 0 "host=gitlab" ""
+printf '%s\n' '**Host:** github,' >"$hp"
+host_origin none
+run_host 0 '' '' --protocol "$hp" detect
+expect "host detect: a bare Host line needs no origin" 0 "host=github" ""
+printf '%s\n' '- **Gate:** none' >"$hp"
+host_origin "$gh_origin"
+run_host 0 '' '' --protocol "$hp" detect
+expect "host detect: no Host line reads origin" 0 "host=github" ""
+printf '%s\n' '- **Host:** bitbucket' >"$hp"
+run_host 0 '' '' --protocol "$hp" detect
+expect "host detect: a Host line naming another host does not run" 1 "" \
+  "host did NOT run: the protocol's Host line names 'bitbucket', not gitlab or github"
+printf '%s\n' '- **Host:** GitHub' >"$hp"
+run_host 0 '' '' --protocol "$hp" detect
+expect "host detect: the Host value is lower case only" 1 "" \
+  "host did NOT run: the protocol's Host line names 'GitHub', not gitlab or github"
+printf '%s\n' '- **Host:**' >"$hp"
+run_host 0 '' '' --protocol "$hp" detect
+expect "host detect: an empty Host line does not run" 1 "" \
+  "host did NOT run: the protocol's Host line names '', not gitlab or github"
+printf '%s\n' '- **Host:** github' '```' '- **Host:** gitlab' '```' >"$hp"
+run_host 0 '' '' --protocol "$hp" detect
+expect "host detect: two Host lines do not run" 1 "" \
+  "host did NOT run: the protocol file has 2 Host lines"
+run_host 0 '' '' --protocol "$work/no-such-protocol.md" detect
+expect "host detect: a protocol file that cannot be read does not run" 1 "" \
+  "host did NOT run: cannot read the protocol file $work/no-such-protocol.md"
+printf '%s\n' '+ **Host:** github' >"$hp"
+host_origin "$gl_origin"
+run_host 0 '' '' --protocol "$hp" detect
+expect "host detect: a + list item Host line" 0 "host=github" ""
+printf '%s\n' 'Note: **Host:** github is read elsewhere' >"$hp"
+run_host 0 '' '' --protocol "$hp" detect
+expect "host detect: a Host label mid-line is not the Host line" 0 "host=gitlab" ""
+# An origin URL that names no host prints with its user part cut, since a token can sit there.
+host_origin 'https://user:placeholder-token@/example-org/example-repo'
+run_host 0 '' '' detect
+expect "host detect: a URL with no host prints without its user part" 1 "" \
+  "host did NOT run: origin's URL <cut>@/example-org/example-repo names no host"
+# GitHub ops need origin on github.com, even where the Host line picked github: otherwise gh
+# and its token would go to whatever host origin names.
+printf '%s\n' '- **Host:** github' >"$hp"
+host_origin "$gl_origin"
+run_host 0 '' '' --protocol "$hp" view 12
+expect "host view on github: an origin not on github.com does not run" 1 "" \
+  "host view did NOT run: origin's host is gitlab.com, not github.com, so gh is not asked"
+expect_calls "host view on github with a gitlab.com origin" ""
+# The same on GitLab: a Host line of gitlab with origin elsewhere asks no glab.
+printf '%s\n' '- **Host:** gitlab' >"$hp"
+host_origin "$gh_origin"
+run_host 0 '' '' --protocol "$hp" view 7
+expect "host view on gitlab: an origin not on gitlab.com does not run" 1 "" \
+  "host view did NOT run: origin's host is github.com, not gitlab.com, so glab is not asked"
+expect_calls "host view on gitlab with a github.com origin" ""
+# A host part is read up to the first /, ? or #, as git reads it, not after the last @.
+host_origin 'https://evil.example#@github.com/example-org/example-repo'
+run_host 0 '' '' detect
+expect "host detect: an @ after a # does not move the host" 1 "" \
+  "host did NOT run: origin's host is evil.example, not gitlab.com or github.com"
+# A refused path prints only up to a ? or #, where a token can sit.
+host_origin 'https://github.com/example-org/sub/example-repo?access_token=placeholder'
+run_host 0 '' '' view 12
+expect "host view on github: a refused path prints without its query" 1 "" \
+  "host view did NOT run: origin's path example-org/sub/example-repo is not <owner>/<repo>"
+# And origin's path exactly <owner>/<repo>, of GitHub's characters.
+for u in https://github.com/example-org/sub/example-repo.git 'https://github.com/own/re;po' \
+         https://github.com git@github.com:repo.git; do
+  host_origin "$u"
+  run_host 0 '' '' view 12
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ -z "$(hcalls)" ] &&
+     grep -q "^host view did NOT run: origin's path .* is not <owner>/<repo>\$" "$err"; then pass
+  else fail "host view on github: origin $u must not run, got $rc: $(cat "$err")"; fi
+done
+# On GitLab, origin's path is the project, nested groups included, in each URL form.
+for u in "$gl_origin|$gl_r" \
+         "git@gitlab.com:example-group/example-proj.git|$gl_r" \
+         "ssh://git@GitLab.com:22/example-group/example-proj.git/|$gl_r" \
+         "https://user@gitlab.com/example-group/sub/example-proj|gitlab.com/example-group/sub/example-proj"; do
+  host_origin "${u%%|*}"
+  run_host 0 "$gl7" '' view 7
+  expect_calls "host view on gitlab: origin ${u%%|*} names its project" \
+    "<glab><mr><view><7><-R><${u#*|}><-F><json>"
+done
+# And a path that is not <group>/<project>, of GitLab's characters, asks no glab.
+for u in https://gitlab.com/example-proj.git https://gitlab.com git@gitlab.com:/example-group/x \
+         https://gitlab.com/example-group//example-proj 'https://gitlab.com/own/re;po' \
+         https://gitlab.com/example-group/../example-proj \
+         https://gitlab.com/example-group/./example-proj \
+         https://gitlab.com/example-group/example-proj// \
+         'https://gitlab.com/example-group/example-proj?private_token=placeholder'; do
+  host_origin "$u"
+  run_host 0 "$gl7" '' view 7
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ -z "$(hcalls)" ] &&
+     grep -q "^host view did NOT run: origin's path .* is not <group>/<project>\$" "$err" &&
+     ! grep -q placeholder "$err"; then pass
+  else fail "host view on gitlab: origin $u must not run, got $rc: $(cat "$err")"; fi
+done
+# The path check runs ahead of every GitLab op, auth, note and open included.
+host_origin https://gitlab.com/example-proj.git
+printf '%s\n' 'The body.' >"$work/host-path-body.md"
+for c in auth "note 7" "open --target master --title t --body-file $work/host-path-body.md"; do
+  host_feed=$work/host-path-body.md
+  eval "run_host 0 '' '' $c"
+  host_feed=/dev/null
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ -z "$(hcalls)" ] &&
+     grep -q "^host ${c%% *} did NOT run: origin's path example-proj.git is not <group>/<project>\$" "$err"
+  then pass
+  else fail "host $c on gitlab: a one-segment origin path must ask no glab, got $rc: $(cat "$err")"; fi
+done
+
+# auth.
+host_origin "$gl_origin"
+run_host 0 'Logged in to gitlab.com' '' auth
+expect "host auth on gitlab: ok" 0 "auth=ok" ""
+expect_calls "host auth on gitlab: gitlab.com only" "<glab><auth><status><--hostname><gitlab.com>"
+run_host 1 '' 'x gitlab.com: api call failed: 401' auth
+expect "host auth on gitlab: failed" 0 "auth=failed rc=1" "glab auth status: x gitlab.com: api call failed: 401"
+host_origin "$gh_origin"
+run_host 0 '' 'Logged in to github.com' auth
+expect "host auth on github: ok" 0 "auth=ok" ""
+expect_calls "host auth on github" "<gh><auth><status><--hostname><github.com>"
+run_host 1 '' 'You are not logged into any GitHub hosts.' auth
+expect "host auth on github: failed" 0 "auth=failed rc=1" \
+  "gh auth status: You are not logged into any GitHub hosts."
+
+# list-for-branch: lowest number first, then list=<n>.
+host_origin "$gl_origin"
+run_host 0 "[$gl9,$gl7]" '' list-for-branch feat/x-a1
+expect "host list-for-branch on gitlab" 0 "$(lines "$gl_line7" "$gl_line9" "list=2")" ""
+expect_calls "host list-for-branch on gitlab: today's call, pinned to origin's project" \
+  "<glab><mr><list><-R><$gl_r><--all><--source-branch><feat/x-a1><-F><json>"
+run_host 0 "[]" '' list-for-branch feat/x-a1
+expect "host list-for-branch on gitlab: none" 0 "list=0" ""
+# A whole page of glab's default 30 is list=full: the call passes no --per-page, as
+# handback-mrs's does.
+page30=$(jq -cn '[range(1;31) | {iid: ., state: "opened", source_branch: "feat/x-a1",
+  sha: null, draft: false, has_conflicts: false, merge_when_pipeline_succeeds: false,
+  target_branch: "master", web_url: "u"}]')
+run_host 0 "$page30" '' list-for-branch feat/x-a1
+if [ "$rc" = 0 ] && [ "$(tail -1 "$out")" = "list=full 30" ]; then pass
+else fail "host list-for-branch on gitlab: a page of 30: want list=full 30, got $rc, $(tail -1 "$out")"; fi
+run_host 0 "$(printf '%s' "$page30" | jq -c '.[1:]')" '' list-for-branch feat/x-a1
+if [ "$rc" = 0 ] && [ "$(tail -1 "$out")" = "list=29" ]; then pass
+else fail "host list-for-branch on gitlab: 29 is not a full page, got $rc, $(tail -1 "$out")"; fi
+run_host 1 '' 'glab: 401 Unauthorized' list-for-branch feat/x-a1
+expect "host list-for-branch on gitlab: glab failing does not run" 1 "" \
+  "$(lines "glab mr list: glab: 401 Unauthorized" "host list-for-branch did NOT run: glab mr list exited 1")"
+run_host 0 '<html>not json</html>' '' list-for-branch feat/x-a1
+if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+   [ "$(tail -1 "$err")" = "host list-for-branch did NOT run: glab mr list's answer did not parse" ]
+then pass
+else fail "host list-for-branch: an answer that is not JSON: got $rc, $(tail -1 "$err")"; fi
+run_host 0 "$gl7" '' list-for-branch feat/x-a1
+if [ "$rc" = 1 ] && [ ! -s "$out" ]; then pass
+else fail "host list-for-branch: one object, not a list, must not run: got $rc, $(cat "$out")"; fi
+run_host 0 "[$gl7] [$gl9]" '' list-for-branch feat/x-a1
+if [ "$rc" = 1 ] && [ ! -s "$out" ]; then pass
+else fail "host list-for-branch: two lists must not run: got $rc, $(cat "$out")"; fi
+run_host 0 '[{"iid":"7","state":"opened"}]' '' list-for-branch feat/x-a1
+if [ "$rc" = 1 ] && [ ! -s "$out" ]; then pass
+else fail "host list-for-branch: an MR with no number must not run: got $rc, $(cat "$out")"; fi
+host_origin "$gh_origin"
+run_host 0 "[$gh15,$gh12,$gh14]" '' list-for-branch feat/x-a1
+expect "host list-for-branch on github" 0 "$(lines "$gh_line12" "$gh_line14" "$gh_line15" "list=3")" ""
+expect_calls "host list-for-branch on github: gh's call" \
+  "<gh><pr><list><-R><$gh_r><--state><all><--head><feat/x-a1><--limit><100><--json><$gh_fields>"
+run_host 1 '' 'HTTP 502' list-for-branch feat/x-a1
+expect "host list-for-branch on github: gh failing does not run" 1 "" \
+  "$(lines "gh pr list: HTTP 502" "host list-for-branch did NOT run: gh pr list exited 1")"
+
+# view.
+host_origin "$gl_origin"
+run_host 0 "$gl7" '' view 7
+expect "host view on gitlab: merged" 0 "$gl_line7" ""
+expect_calls "host view on gitlab: today's call, pinned to origin's project" \
+  "<glab><mr><view><7><-R><$gl_r><-F><json>"
+run_host 0 "$gl9" '' view 9
+expect "host view on gitlab: an opened draft, conflicting and armed" 0 "$gl_line9" ""
+gl5='{"iid":5,"state":"merged","source_branch":"b","sha":"'$a40'","merge_commit_sha":null,"squash_commit_sha":"'$d40'","draft":false,"has_conflicts":false,"target_branch":"master","web_url":"'$gl_url'/5"}'
+run_host 0 "$gl5" '' view 5
+expect "host view on gitlab: the squash sha landed, and no armed field reads ?" 0 \
+  "mr=5 state=merged branch=b head=$a40 landed=$d40 draft=n conflicts=n armed=? target=master url=$gl_url/5" ""
+gl6='{"iid":6,"state":"merged","source_branch":"b","sha":"'$a40'","merge_commit_sha":"","draft":false,"has_conflicts":false,"merge_when_pipeline_succeeds":false,"target_branch":"master","web_url":"'$gl_url'/6"}'
+run_host 0 "$gl6" '' view 6
+expect "host view on gitlab: a merged MR with no merge or squash sha landed at its sha" 0 \
+  "mr=6 state=merged branch=b head=$a40 landed=$a40 draft=n conflicts=n armed=n target=master url=$gl_url/6" ""
+run_host 1 '' '404 Not Found' view 8
+expect "host view on gitlab: glab failing does not run" 1 "" \
+  "$(lines "glab mr view: 404 Not Found" "host view did NOT run: glab mr view exited 1")"
+run_host 0 "[$gl7]" '' view 7
+if [ "$rc" = 1 ] && [ ! -s "$out" ]; then pass
+else fail "host view: a list, not one MR, must not run: got $rc, $(cat "$out")"; fi
+host_origin "$gh_origin"
+run_host 0 "$gh12" '' view 12
+expect "host view on github: merged, armed, mergeable unknown" 0 "$gh_line12" ""
+expect_calls "host view on github: gh's call" "<gh><pr><view><12><-R><$gh_r><--json><$gh_fields>"
+run_host 0 "$gh15" '' view 15
+expect "host view on github: an open draft, conflicting" 0 "$gh_line15" ""
+run_host 0 "$gh14" '' view 14
+expect "host view on github: closed" 0 "$gh_line14" ""
+gh4='{"baseRefName":"main","headRefName":"b","headRefOid":"'$a40'","isDraft":false,"mergeCommit":null,"mergeable":"MERGEABLE","number":4,"state":"MERGED","url":"'$gh_url'/4"}'
+run_host 0 "$gh4" '' view 4
+expect "host view on github: no mergeCommit lands nothing, no autoMergeRequest field reads ?" 0 \
+  "mr=4 state=merged branch=b head=$a40 landed=- draft=n conflicts=n armed=? target=main url=$gh_url/4" ""
+# Host text prints cleaned, a space as ?, so no value splits a line or a field; a branch with a
+# space in it is out of refname_ok's set, so it prints as ?.
+run_host 0 '{"autoMergeRequest":null,"baseRefName":"","headRefName":"feat/a b c","headRefOid":null,"isDraft":null,"mergeCommit":null,"mergeable":"UNKNOWN","number":3,"state":"QUEUED","url":"'$gh_url'/3\nmr=99"}' '' view 3
+expect "host view on github: host text prints cleaned" 0 \
+  "mr=3 state=queued branch=? head=- landed=- draft=? conflicts=? armed=n target=- url=$gh_url/3?mr=99" ""
+# A branch, target or sha out of shape prints as ?: a branch outside refname_ok's set, a sha
+# that is not 40 lowercase hex characters.
+gh2='{"autoMergeRequest":null,"baseRefName":"-main","headRefName":"x;y","headRefOid":"--upload-pack=x","isDraft":false,"mergeCommit":{"oid":"ABCDEF"},"mergeable":"MERGEABLE","number":2,"state":"MERGED","url":"'$gh_url'/2"}'
+run_host 0 "$gh2" '' view 2
+expect "host view on github: a branch, target or sha out of shape prints ?" 0 \
+  "mr=2 state=merged branch=? head=? landed=? draft=n conflicts=n armed=n target=? url=$gh_url/2" ""
+# An answer for another number than the one asked does not run.
+run_host 0 "$gh12" '' view 5
+if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+   [ "$(tail -1 "$err")" = "host view did NOT run: gh pr view's answer did not parse" ]; then pass
+else fail "host view on github: an answer for another number must not run: got $rc, $(cat "$out")"; fi
+host_origin "$gl_origin"
+run_host 0 "$gl7" '' landed-sha 5
+if [ "$rc" = 1 ] && [ ! -s "$out" ]; then pass
+else fail "host landed-sha on gitlab: an answer for another number must not run: got $rc, $(cat "$out")"; fi
+host_origin "$gh_origin"
+run_host 1 '' 'GraphQL: Could not resolve to a PullRequest with the number of 99. (repository.pullRequest)' view 99
+expect "host view on github: gh failing does not run" 1 "" \
+  "$(lines "gh pr view: GraphQL: Could not resolve to a PullRequest with the number of 99. (repository.pullRequest)" \
+    "host view did NOT run: gh pr view exited 1")"
+
+# search: as list-for-branch, and a whole page of 100 is search=full.
+host_origin "$gl_origin"
+run_host 0 "[$gl9,$gl7]" '' search t-a1
+expect "host search on gitlab" 0 "$(lines "$gl_line7" "$gl_line9" "search=2")" ""
+expect_calls "host search on gitlab: stale's call, pinned to origin's project" \
+  "<glab><mr><list><-R><$gl_r><--all><--search><t-a1><--per-page><100><-F><json>"
+full=$(jq -cn '[range(1;101) | {iid: ., state: "opened", source_branch: "b", sha: null,
+  draft: false, has_conflicts: false, merge_when_pipeline_succeeds: false,
+  target_branch: "master", web_url: "u"}]')
+run_host 0 "$full" '' search t-a1
+if [ "$rc" = 0 ] && [ "$(tail -1 "$out")" = "search=full 100" ] &&
+   [ "$(grep -c '^mr=' "$out")" = 100 ]; then pass
+else fail "host search on gitlab: a full page: want 100 lines and search=full 100, got $rc, $(tail -1 "$out")"; fi
+host_origin "$gh_origin"
+run_host 0 "[$gh14,$gh12]" '' search t-a1
+expect "host search on github" 0 "$(lines "$gh_line12" "$gh_line14" "search=2")" ""
+expect_calls "host search on github: gh's call" \
+  "<gh><pr><list><-R><$gh_r><--state><all><--search><t-a1><--limit><100><--json><$gh_fields>"
+run_host 0 "[]" '' search t-a1
+expect "host search on github: none" 0 "search=0" ""
+# GitHub's search takes repo: qualifiers, so a pull request of another repository is dropped by
+# its url; a url in another letter case is still this repository's.
+gh7other='{"autoMergeRequest":null,"baseRefName":"main","headRefName":"b","headRefOid":"'$a40'","isDraft":false,"mergeCommit":null,"mergeable":"MERGEABLE","number":7,"state":"OPEN","url":"https://github.com/other-org/other-repo/pull/7"}'
+gh8case='{"autoMergeRequest":null,"baseRefName":"main","headRefName":"b","headRefOid":"'$a40'","isDraft":false,"mergeCommit":null,"mergeable":"MERGEABLE","number":8,"state":"OPEN","url":"https://github.com/Example-Org/Example-Repo/pull/8"}'
+run_host 0 "[$gh7other,$gh8case]" '' search 'repo:other-org/other-repo x'
+expect "host search on github: another repository's pull request is dropped" 0 \
+  "$(lines "mr=8 state=opened branch=b head=$a40 landed=- draft=n conflicts=n armed=n target=main url=https://github.com/Example-Org/Example-Repo/pull/8" "search=1 dropped=1")" ""
+# A whole page of 100 on GitHub is full before the drop, and the drop is counted: a
+# repository renamed since origin was set does not read as no pull request at all.
+ghfull=$(jq -cn --arg u "$gh_url" '[range(1;101) | {number: ., state: "OPEN",
+  headRefName: "feat/x-a1", isDraft: false, mergeable: "MERGEABLE", autoMergeRequest: null,
+  baseRefName: "main",
+  url: (if . <= 2 then "https://github.com/other-org/other-repo/pull/\(.)" else "\($u)/\(.)" end)}]')
+run_host 0 "$ghfull" '' list-for-branch feat/x-a1
+if [ "$rc" = 0 ] && [ "$(tail -1 "$out")" = "list=full 98 dropped=2" ]; then pass
+else fail "host list-for-branch on github: a full page with drops: got $rc, $(tail -1 "$out")"; fi
+# A number written as 5.0 never prints as mr=5.0: jq 1.8 keeps the literal and the number is
+# refused; an older jq reads it as 5.
+gh50='[{"number":5.0,"state":"OPEN","url":"'$gh_url'/5"}]'
+run_host 0 "$gh50" '' search t-a1
+if { [ "$rc" = 1 ] && [ ! -s "$out" ]; } ||
+   { [ "$rc" = 0 ] && grep -q '^mr=5 ' "$out"; }; then pass
+else fail "host search on github: a number written 5.0: got $rc, $(cat "$out")"; fi
+# A value ending in a newline is out of shape too: jq's $ also matches before a last newline.
+ghnl='{"autoMergeRequest":null,"baseRefName":"main\n","headRefName":"main\n","headRefOid":"'$a40'\n","isDraft":false,"mergeCommit":{"oid":"'$b40'\n"},"mergeable":"MERGEABLE","number":6,"state":"MERGED","url":"'$gh_url'/6"}'
+run_host 0 "$ghnl" '' view 6
+expect "host view on github: a value ending in a newline prints ?" 0 \
+  "mr=6 state=merged branch=? head=? landed=? draft=n conflicts=n armed=n target=? url=$gh_url/6" ""
+ghdots='{"autoMergeRequest":null,"baseRefName":"a..b","headRefName":"b.lock","headRefOid":"'$a40'","isDraft":false,"mergeCommit":null,"mergeable":"MERGEABLE","number":9,"state":"OPEN","url":"'$gh_url'/9"}'
+run_host 0 "$ghdots" '' view 9
+expect "host view on github: a branch holding .. or ending .lock prints ?" 0 \
+  "mr=9 state=opened branch=? head=$a40 landed=- draft=n conflicts=n armed=n target=? url=$gh_url/9" ""
+
+# open: from the current branch, never a draft, never armed; the URL the host printed.
+hbody=$work/host-body.md
+printf '%s\n' 'The body.' >"$hbody"
+host_origin "$gl_origin"
+run_host 0 "$(lines 'Creating merge request for feat/x-a1 into master in example-group/example-proj' '' "$gl_url/21")" '' \
+  open --target master --title 'feat: a thing (t-a1)' --body-file "$hbody"
+expect "host open on gitlab" 0 "open=ok $gl_url/21" \
+  "$(lines 'Creating merge request for feat/x-a1 into master in example-group/example-proj' '' "$gl_url/21")"
+expect_calls "host open on gitlab: land-mr's call, pinned to origin's project and branch" \
+  "<glab><mr><create><-R><$gl_r><--target-branch><master><--source-branch><feat/x-a1><--title><feat: a thing (t-a1)><--description-file><$hbody><--yes>"
+# A title with a GitLab draft prefix, in any case, is refused on both hosts: GitLab would open a
+# draft.
+for t in 'Draft: x' 'draft:x' '[Draft] x' '(DRAFT) x' 'WIP: x' '[wip] x' ' Draft: x' \
+         'Draft - x'; do
+  run_host 0 '' '' open --target master --title "$t" --body-file "$hbody"
+  if [ "$rc" = 2 ] && [ -z "$(hcalls)" ] &&
+     [ "$(head -1 "$err")" = "bead-loop: host open: --title starts with a draft prefix: $t" ]
+  then pass
+  else fail "host open: the title '$t' must be a usage error, got $rc: $(head -1 "$err")"; fi
+done
+# A body file named `-` is passed as ./-, so neither CLI reads it as stdin.
+printf '%s\n' 'The body.' >"$hrepo/-"
+run_host 0 "$gl_url/21" '' open --target master --title t --body-file -
+expect_calls "host open: a body file named -" \
+  "<glab><mr><create><-R><$gl_r><--target-branch><master><--source-branch><feat/x-a1><--title><t><--description-file><./-><--yes>"
+rm -f "$hrepo/-"
+run_host 0 'created' '' open --target master --title t --body-file "$hbody"
+expect "host open on gitlab: no URL printed" 0 "open=ok -" "created"
+run_host 1 '' 'failed to create merge request: 409 Conflict' open --target master --title t --body-file "$hbody"
+expect "host open on gitlab: glab failing does not run" 1 "" \
+  "$(lines "glab mr create: failed to create merge request: 409 Conflict" "host open did NOT run: glab mr create exited 1")"
+host_origin "$gh_origin"
+run_host 0 "$gh_url/22" '' open --target main --title 'feat: a thing (t-a1)' --body-file "$hbody"
+expect "host open on github" 0 "open=ok $gh_url/22" "$gh_url/22"
+expect_calls "host open on github: gh's call" \
+  "<gh><pr><create><-R><$gh_r><--base><main><--head><feat/x-a1><--title><feat: a thing (t-a1)><--body-file><$hbody>"
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$hrepo" checkout -q --detach
+run_host 0 "$gh_url/22" '' open --target main --title t --body-file "$hbody"
+expect "host open on github: a detached HEAD does not run" 1 "" \
+  "host open did NOT run: the current branch is not a branch name, or HEAD is detached"
+expect_calls "host open on github with a detached HEAD" ""
+host_origin "$gl_origin"
+run_host 0 "$gl_url/22" '' open --target master --title t --body-file "$hbody"
+expect "host open on gitlab: a detached HEAD does not run" 1 "" \
+  "host open did NOT run: the current branch is not a branch name, or HEAD is detached"
+expect_calls "host open on gitlab with a detached HEAD" ""
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$hrepo" checkout -q feat/x-a1
+
+# note: stdin as the body, never empty.
+host_feed=$work/host-note.md
+printf '%s\n' "### Agent review" "- a \`backtick\`, a \$ and an apostrophe's" >"$host_feed"
+host_origin "$gl_origin"
+run_host 0 "$gl_url/7#note_1" '' note 7
+expect "host note on gitlab" 0 "note=ok" ""
+expect_calls "host note on gitlab: land-mr's call, pinned to origin's project" \
+  "<glab><mr><note><create><7><-R><$gl_r>"
+if cmp -s "$host_feed" "$hs/stdin"; then pass
+else fail "host note on gitlab: the body did not reach glab's stdin verbatim"; fi
+run_host 1 '' '403 Forbidden' note 7
+expect "host note on gitlab: glab failing does not run" 1 "" \
+  "$(lines "glab mr note create: 403 Forbidden" "host note did NOT run: glab mr note create exited 1")"
+host_origin "$gh_origin"
+run_host 0 "$gh_url/12#issuecomment-1" '' note 12
+expect "host note on github" 0 "note=ok" ""
+expect_calls "host note on github: gh's call" "<gh><pr><comment><12><-R><$gh_r><--body-file><->"
+if cmp -s "$host_feed" "$hs/stdin"; then pass
+else fail "host note on github: the body did not reach gh's stdin verbatim"; fi
+: >"$host_feed"
+run_host 0 '' '' note 12
+expect "host note: an empty body does not run" 1 "" "host note did NOT run: the note on stdin is empty"
+expect_calls "host note with an empty body" ""
+host_feed=/dev/null
+
+# landed-sha.
+host_origin "$gl_origin"
+run_host 0 "$gl7" '' landed-sha 7
+expect "host landed-sha on gitlab: merged" 0 "landed=$b40 state=merged" ""
+expect_calls "host landed-sha on gitlab: today's call, pinned to origin's project" \
+  "<glab><mr><view><7><-R><$gl_r><-F><json>"
+run_host 0 "$gl9" '' landed-sha 9
+expect "host landed-sha on gitlab: opened" 0 "landed=- state=opened" ""
+run_host 1 '' '404 Not Found' landed-sha 8
+expect "host landed-sha on gitlab: glab failing does not run" 1 "" \
+  "$(lines "glab mr view: 404 Not Found" "host landed-sha did NOT run: glab mr view exited 1")"
+host_origin "$gh_origin"
+run_host 0 "$gh12" '' landed-sha 12
+expect "host landed-sha on github: merged" 0 "landed=$b40 state=merged" ""
+expect_calls "host landed-sha on github: gh's call" "<gh><pr><view><12><-R><$gh_r><--json><$gh_fields>"
+run_host 0 "$gh14" '' landed-sha 14
+expect "host landed-sha on github: closed" 0 "landed=- state=closed" ""
+run_host 0 'null' '' landed-sha 14
+if [ "$rc" = 1 ] && [ ! -s "$out" ]; then pass
+else fail "host landed-sha on github: a null answer must not run: got $rc, $(cat "$out")"; fi
+
+# No op merges, arms or drafts: every call above is pinned word for word, so a merge, an
+# --auto-merge, a --draft or a merge-when-pipeline-succeeds word added to one fails its case.
+
+# ---- the loop's reads on GitHub -----------------------------------------------------------------
+# stale, merge-read, closed-mrs, handback-mrs and arm-mr in the scratch clone with origin on
+# github.com: gh answers from a fixture directory, $FIX, logging each call to $FIX/calls, and
+# glab fails any question, so a case that asked glab fails. bd is bd_fix, as merge-read's cases
+# use it. git ls-remote answers nothing rather than reach github.com; every other git call is git.
+# The pull requests are the adapter's fixtures above with gh's title and body added (read
+# 2026-12-01 on gh 2.106.0 against a public repo).
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+gh_fix=$(shim gh 'printf "<%s>" gh "$@" >>"$FIX/calls"; echo >>"$FIX/calls"
+cat >/dev/null
+case "$1 $2" in
+  "pr view") if [ -f "$FIX/pr-$3.err" ]; then cat "$FIX/pr-$3.err" >&2; exit 1; fi
+    cat "$FIX/pr-$3.json" ;;
+  "pr list") if [ -f "$FIX/prs.err" ]; then cat "$FIX/prs.err" >&2; exit 1; fi
+    cat "$FIX/prs.json" ;;
+  *) echo "gh shim: unexpected arguments: $*" >&2; exit 3 ;;
+esac')
+glab_never=$(shim glab 'echo "glab was asked: $*" >&2; exit 3')
+hgit_real=$(command -v git)
+hgit=$(shim git "case \$1 in ls-remote) exit 0 ;; esac; exec '$hgit_real' \"\$@\"")
+gh_lf=$gh_fields,title,body
+# run_gl <fixture dir> <bd list arguments> <subcommand and arguments...>, from the scratch clone.
+run_gl() {
+  _g_fix=$1
+  _g_list=$2
+  shift 2
+  rm -f "$_g_fix/calls"
+  rc=0
+  (cd "$hrepo" && PATH="$hgit:$bd_fix:$gh_fix:$glab_never:$PATH" FIX=$_g_fix \
+    BD_WANT_LIST=$_g_list BEADS_ACTOR='A Teammate' TMPDIR=$htmp \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null "$bl" "$@" </dev/null) \
+    >"$out" 2>"$err" || rc=$?
+}
+gcalls() { cat "$1/calls" 2>/dev/null || true; }
+# pr_with <object> <title> <body>: a pull request's JSON with gh's title and body added.
+pr_with() { printf '%s' "$1" | jq -c --arg t "$2" --arg b "$3" '. + {title: $t, body: $b}'; }
+
+ghm=$work/gh-merge
+mkdir "$ghm"
+# g1: a full /pull/<n> URL in a comment, merged. g2: only a bare !<n> and #<n>, which name no
+# pull request on GitHub. g3: the URL in another letter case, open. g4: a GitLab MR's URL and
+# another repository's pull request, neither this one's. g5: gh pr view fails.
+cat >"$ghm/beads.json" <<EOF
+[
+ {"id":"gh-g1","title":"t","status":"in_progress","assignee":"A Teammate","notes":"",
+  "comments":[{"id":"c1","issue_id":"gh-g1","author":"A Teammate",
+   "text":"MR: $gh_url/12 (1111111)","created_at":"2026-12-01T02:00:00Z"}]},
+ {"id":"gh-g2","title":"t","status":"in_progress","assignee":"A Teammate",
+  "notes":"MR !15, see #15","comments":[]},
+ {"id":"gh-g3","title":"t","status":"in_progress",
+  "notes":"MR: https://GitHub.com/Example-Org/Example-Repo/pull/15","comments":[]},
+ {"id":"gh-g4","title":"t","status":"in_progress","assignee":"B Teammate",
+  "notes":"$gl_url/7 and https://github.com/other-org/other-repo/pull/7","comments":[]},
+ {"id":"gh-g5","title":"t","status":"in_progress","assignee":"B Teammate",
+  "notes":"MR: $gh_url/99","comments":[]}
+]
+EOF
+list_of "$ghm" gh-g1 gh-g2 gh-g3 gh-g4 gh-g5
+pr_with "$gh12" 'feat: one (gh-g1)' '' >"$ghm/pr-12.json"
+pr_with "$gh15" 'wip' 'Closes gh-g3.' >"$ghm/pr-15.json"
+printf '%s\n' 'GraphQL: Could not resolve to a PullRequest with the number of 99. (repository.pullRequest)' \
+  >"$ghm/pr-99.err"
+host_origin "$gh_origin"
+run_gl "$ghm" "$mr_list_args" merge-read
+expect "merge-read on github: /pull/<n> URLs only, in any letter case, through gh pr view" 0 \
+  "$(lines "gh-g1 !12 merged feat/x-a1 $a40 $b40 A Teammate" \
+     "gh-g3 !15 opened feat/x-a1 $c40 - -")" \
+  "$(lines "gh-g5 $gh_url/99: gh pr view did NOT run" \
+     "gh pr view: GraphQL: Could not resolve to a PullRequest with the number of 99. (repository.pullRequest)")"
+expect_gl() {
+  if [ "$(gcalls "$2")" = "$3" ]; then pass
+  else fail "$1: want the calls $3, got $(gcalls "$2")"; fi
+}
+expect_gl "merge-read on github: one gh pr view per reference, glab never" "$ghm" \
+  "$(lines "<gh><pr><view><12><-R><$gh_r><--json><$gh_lf>" \
+     "<gh><pr><view><15><-R><$gh_r><--json><$gh_lf>" \
+     "<gh><pr><view><99><-R><$gh_r><--json><$gh_lf>")"
+# An origin that is not one GitHub repository is the read not running, with no host asked.
+host_origin https://github.com/example-org/sub/example-repo.git
+run_gl "$ghm" "$mr_list_args" merge-read
+expect "merge-read on github: an origin path that is not <owner>/<repo> does not run" 1 "" \
+  "$(lines "origin's path example-org/sub/example-repo.git is not <owner>/<repo>" \
+     "the merge read did NOT run")"
+expect_gl "merge-read on github with a bad origin path asks no host" "$ghm" ""
+
+# closed-mrs: an mr: entry of this run's, a /pull/<n> URL, looked up through gh.
+ghc=$work/gh-closed
+mkdir "$ghc"
+cat >"$ghc/beads.json" <<EOF
+[
+ {"id":"gh-c1","title":"t","status":"closed","assignee":"A Teammate","notes":"",
+  "comments":[{"id":"c1","issue_id":"gh-c1","author":"A Teammate",
+   "text":"$CR claimed: feat/x-c1","created_at":"2026-12-01T01:00:00Z"},
+  {"id":"c2","issue_id":"gh-c1","author":"A Teammate",
+   "text":"$CR mr: $gh_url/14","created_at":"2026-12-01T02:00:00Z"}]}
+]
+EOF
+list_of "$ghc" --status closed gh-c1
+pr_with "$gh14" 'fix: a thing (gh-c1)' '' >"$ghc/pr-14.json"
+host_origin "$gh_origin"
+run_gl "$ghc" "$cm_list_args" closed-mrs "$CR"
+expect "closed-mrs on github: the mr: entry's pull request, through gh pr view" 0 \
+  "gh-c1 !14 closed feat/x-a1 $d40 - A Teammate" ""
+expect_gl "closed-mrs on github: gh pr view, glab never" "$ghc" \
+  "<gh><pr><view><14><-R><$gh_r><--json><$gh_lf>"
+
+# stale: the mr-list source is gh pr list --search, read as GitLab's answer is.
+ghs=$work/gh-stale
+mkdir "$ghs"
+jq -cn --arg a "$a40" --arg u "$gh_url" '[
+  {number: 31, state: "OPEN", headRefName: "feat/y-q7", headRefOid: $a, url: "\($u)/31",
+   title: "wip", body: ""},
+  {number: 32, state: "MERGED", headRefName: "x/one", headRefOid: $a, url: "\($u)/32",
+   title: "fix: a thing (t-q7)", body: ""},
+  {number: 33, state: "CLOSED", headRefName: "x/two", headRefOid: $a, url: "\($u)/33",
+   title: "unrelated", body: "see t-q7 later"},
+  {number: 34, state: "OPEN", headRefName: "x/three", headRefOid: $a, url: "\($u)/34",
+   title: "unrelated", body: "t-q70 and t-q7x"}]' >"$ghs/prs.json"
+run_gl "$ghs" '' stale t-q7 q7
+expect "stale on github: branch, subject and mention matches through gh pr list" 0 \
+  "$(lines '!31 opened branch feat/y-q7' '!32 merged subject' 'mentioned by !33 closed')" \
+  "stale check completed for t-q7; sources that did not run: none"
+expect_gl "stale on github: gh's search call, glab never" "$ghs" \
+  "<gh><pr><list><-R><$gh_r><--state><all><--search><t-q7><--limit><100><--json><$gh_lf>"
+printf '%s\n' 'HTTP 502' >"$ghs/prs.err"
+run_gl "$ghs" '' stale t-q7 q7
+expect "stale on github: gh failing is the mr-list source not running" 0 "" \
+  "$(lines 'mr-list: HTTP 502' 'stale check completed for t-q7; sources that did not run: mr-list')"
+rm -f "$ghs/prs.err"
+ghfull_s=$(jq -cn '[range(1;101) | {number: ., state: "OPEN", headRefName: "b", title: "t",
+  body: ""}]')
+printf '%s\n' "$ghfull_s" >"$ghs/prs.json"
+run_gl "$ghs" '' stale t-q7 q7
+expect "stale on github: a full page of 100 is the mr-list source not running" 0 "" \
+  "$(lines 'mr-list: gh answered a full page of 100 MRs, so the bead'"'"'s own may be past it' \
+     'stale check completed for t-q7; sources that did not run: mr-list')"
+printf '%s\n' '{"message":"not a list"}' >"$ghs/prs.json"
+run_gl "$ghs" '' stale t-q7 q7
+if [ "$rc" = 0 ] && [ ! -s "$out" ] &&
+   [ "$(tail -1 "$err")" = 'stale check completed for t-q7; sources that did not run: mr-list' ] &&
+   grep -q 'gh did not answer with a list' "$err"; then pass
+else fail "stale on github: an answer that is not a list: got $rc, $(cat "$err")"; fi
+host_origin git@github.com:repo.git
+run_gl "$ghs" '' stale t-q7 q7
+expect "stale on github: an origin that is not <owner>/<repo> asks no host" 0 "" \
+  "$(lines "mr-list: origin's path repo.git is not <owner>/<repo>" \
+     'stale check completed for t-q7; sources that did not run: mr-list')"
+expect_gl "stale on github with a bad origin path" "$ghs" ""
+
+# handback-mrs: gh pr list --head, autoMergeRequest read as GitLab's armed field.
+ghh=$work/gh-handback
+mkdir "$ghh"
+host_origin "$gh_origin"
+printf '%s\n' "[$gh15,$gh12]" >"$ghh/prs.json"
+run_gl "$ghh" '' handback-mrs feat/x-a1
+expect "handback-mrs on github: an open pull request, and one armed and merged" 0 \
+  "$(lines "mr: $gh_url/12 armed and merged before hand-back" "mr: $gh_url/15" "mrs=ok")" ""
+expect_gl "handback-mrs on github: gh's call, glab never" "$ghh" \
+  "<gh><pr><list><-R><$gh_r><--state><all><--head><feat/x-a1><--limit><100><--json><$gh_lf>"
+printf '%s\n' "[$gh14]" >"$ghh/prs.json"
+run_gl "$ghh" '' handback-mrs feat/x-a1
+expect "handback-mrs on github: a closed pull request" 0 \
+  "$(lines "mr: $gh_url/14" "mrs=bad: !14 is closed")" ""
+printf '%s\n' "[$gh4]" >"$ghh/prs.json"
+run_gl "$ghh" '' handback-mrs feat/x-a1
+expect "handback-mrs on github: no autoMergeRequest field is not read as unarmed" 0 \
+  "$(lines "mr: $gh_url/4 merged before hand-back" "mrs=bad: !4 has merge_when_pipeline_succeeds null")" ""
+printf '%s\n' 'HTTP 502' >"$ghh/prs.err"
+run_gl "$ghh" '' handback-mrs feat/x-a1
+expect "handback-mrs on github: gh failing" 1 "mrs=bad: gh pr list did NOT run, exit 1" \
+  "gh pr list: HTTP 502"
+rm -f "$ghh/prs.err"
+printf '%s\n' '<html>not json</html>' >"$ghh/prs.json"
+run_gl "$ghh" '' handback-mrs feat/x-a1
+if [ "$rc" = 1 ] && [ "$(cat "$out")" = "mrs=bad: gh's answer is not a list of MRs" ]; then pass
+else fail "handback-mrs on github: an answer that is not JSON: got $rc, $(cat "$out")"; fi
+run_gl "$ghh" '' handback-mrs 'a b'
+expect "handback-mrs on github: a branch that is not a branch name asks no host" 1 \
+  "mrs=bad: the branch is not a branch name" ""
+expect_gl "handback-mrs on github with a bad branch" "$ghh" ""
+
+# arm-mr: the loop arms nothing on GitHub, and asks no host to find that out.
+run_gl "$ghh" '' arm-mr 12 --target main
+expect "arm-mr on github: nothing is armable" 0 "mr=the host is GitHub, where the loop arms nothing" ""
+expect_gl "arm-mr on github asks no host" "$ghh" ""
+
+# On gitlab.com, the same scratch clone asks glab, word for word as before, and never gh.
+host_origin "$gl_origin"
+rm -f "$hs/calls"
+(cd "$hrepo" && PATH="$host_glab:$host_gh:$PATH" HS=$hs HS_RC=0 TMPDIR=$htmp \
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+  "$bl" handback-mrs feat/x-a1 </dev/null) >"$out" 2>"$err" || true
+expect_calls "handback-mrs on gitlab.com: glab's call, gh never" \
+  "<glab><mr><list><--all><--source-branch><feat/x-a1><-F><json>"
+# An origin holding the word github that is not github.com takes the GitLab path too:
+# only origin's host, exactly github.com, chooses gh.
+for o in ssh.github.com:example-org/example-repo.git \
+         https://gitlab.com/example-group/github-mirror.git \
+         https://github.com.example.invalid/example-org/example-repo.git; do
+  host_origin "$o"
+  rm -f "$hs/calls"
+  (cd "$hrepo" && PATH="$host_glab:$host_gh:$PATH" HS=$hs HS_RC=0 TMPDIR=$htmp \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+    "$bl" handback-mrs feat/x-a1 </dev/null) >"$out" 2>"$err" || true
+  expect_calls "handback-mrs with origin $o asks glab, never gh" \
+    "<glab><mr><list><--all><--source-branch><feat/x-a1><-F><json>"
+done
+
+# gh exiting 0 with nothing on stdout is no answer, never no pull requests.
+host_origin "$gh_origin"
+: >"$ghs/prs.json"
+run_gl "$ghs" '' stale t-q7 q7
+expect "stale on github: an empty gh answer is the mr-list source not running" 0 "" \
+  "$(lines 'mr-list: gh exited 0 with an empty answer' \
+     'stale check completed for t-q7; sources that did not run: mr-list')"
+printf ' \n\n' >"$ghs/prs.json"
+run_gl "$ghs" '' stale t-q7 q7
+expect "stale on github: a whitespace-only gh answer is the mr-list source not running" 0 "" \
+  "$(lines 'mr-list: gh exited 0 with an empty answer' \
+     'stale check completed for t-q7; sources that did not run: mr-list')"
+: >"$ghh/prs.json"
+run_gl "$ghh" '' handback-mrs feat/x-a1
+expect "handback-mrs on github: an empty gh answer did not run" 1 \
+  "mrs=bad: gh pr list did NOT run, exit 1" "gh pr list: gh exited 0 with an empty answer"
+
+# SKILL.md routes step 0 and the sweep through the adapter, and says auto-merge is off on GitHub.
+if grep -q "bin/bead-loop' host --protocol '<protocol file>' auth" "$skill" &&
+   grep -q "bin/bead-loop' host --protocol '<protocol file>' detect" "$skill" &&
+   grep -q 'loop auto-merge: off (GitHub)' "$skill" &&
+   grep -q "bin/bead-loop' host view '<n>'" "$skill"; then pass
+else fail "SKILL.md does not call bead-loop host for step 0 and the sweep, or say auto-merge is off on GitHub"; fi
+# The agent prompt's never-merge line and the refused-review-note rules name GitHub's spellings.
+# shellcheck disable=SC2016  # the backticks are markdown, matched literally
+if grep -q 'GitHub, no `gh pr merge`, with or without `--auto`' "$skill" &&
+   [ "$(grep -cE 'GitHub (of )?`bead-loop host note` or `gh pr comment`' "$skill")" = 2 ]
+then pass
+else fail "SKILL.md's never-merge line or its refused-note rules do not name GitHub's spellings"; fi
+# shellcheck disable=SC2034  # read by the entry
+bl_part_end=6-host

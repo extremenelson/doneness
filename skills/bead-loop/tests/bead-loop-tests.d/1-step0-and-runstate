@@ -1,0 +1,1565 @@
+#!/bin/sh
+# Part 1 of skills/bead-loop/tests/bead-loop-tests: the usage, label-check, version, new-label,
+# scratch, stale and branch-matches, runstate and entry cases.
+# That file sources it and holds the setup, the common helpers and the summary. A part may read
+# helpers and values that any earlier part sets, as its declaration line below shows, so the six
+# run in a fixed order. See the entry's note on the parts.
+[ "${bl_in_suite:-}" = 1 ] || {
+  printf '%s\n' "run skills/bead-loop/tests/bead-loop-tests, which sources this part" >&2
+  exit 2
+}
+# The names this part reads but the entry or an earlier part sets. Linted on its own, this part
+# cannot see those assignments, and naming them here keeps SC2154 on for every other lower-case
+# name, so a mistyped one is still caught; shellcheck never reports an upper-case name such as L.
+# A no-op at run time. Add a name here when a new case reads one set elsewhere.
+: "${bl-}" "${bsv-}" "${ctlq-}" "${ctlv-}" "${err-}" "${out-}" "${root-}" "${skill-}" \
+  "${work-}"
+
+# ---- usage ------------------------------------------------------------------------------------
+run_bl
+if [ "$rc" = 2 ] && [ ! -s "$out" ] && grep -q '^usage: bead-loop' "$err"; then pass
+else fail "no subcommand: want exit 2 and usage on stderr, got $rc"; fi
+run_bl frobnicate
+if [ "$rc" = 2 ] && grep -q 'unknown subcommand: frobnicate' "$err"; then pass
+else fail "unknown subcommand: want exit 2 naming it, got $rc"; fi
+# The usage error prints the argument cleaned, so a newline in it starts no line of its own.
+run_bl "frob$ctlv"
+if [ "$rc" = 2 ] && [ "$(head -1 "$err")" = "bead-loop: unknown subcommand: frob$ctlq" ]; then pass
+else fail "unknown subcommand holding a control byte: want it printed as ?, got $(head -1 "$err")"; fi
+run_bl help
+if [ "$rc" = 0 ] && [ ! -s "$err" ] && grep -q '^usage: bead-loop' "$out"; then pass
+else fail "help: want exit 0 and usage on stdout, got $rc"; fi
+run_bl label-check
+if [ "$rc" = 2 ]; then pass; else fail "label-check with no argument: want exit 2, got $rc"; fi
+run_bl label-check a b
+if [ "$rc" = 2 ]; then pass; else fail "label-check with two arguments: want exit 2, got $rc"; fi
+run_bl new-label extra
+if [ "$rc" = 2 ]; then pass; else fail "new-label with an argument: want exit 2, got $rc"; fi
+run_bl scratch
+if [ "$rc" = 2 ]; then pass; else fail "scratch with no argument: want exit 2, got $rc"; fi
+
+# ---- label-check, and parity with SKILL.md's inline copy ---------------------------------------
+good=loop-run:20261013T155738Z-735781
+run_bl label-check "$good"
+expect "label-check accepts a well-formed label" 0 "label=ok" ""
+for bad in '' 'loop-run:20261013T155738Z-' 'loop-run:20261013T155738-735781' \
+           'loop-run:20261013T155738Z-73578x' 'loop-run:20261013T155738Z-735781 x' \
+           'loop-run:2026101T155738Z-1' 'run:20261013T155738Z-1' 'loop-run:20261013T15573Z-1' \
+           'xloop-run:20261013T155738Z-1'; do
+  run_bl label-check "$bad"
+  expect "label-check rejects '$bad'" 1 "" "run label is empty or malformed"
+done
+
+# The blocks SKILL.md still carries copy the label test inline, five times on 2026-10-13. Every
+# copy is cut out of SKILL.md and compared byte for byte with the block pinned here, so a copy
+# edited apart from the others shows as a failure, not as definitions that quietly differ. Then
+# the PINNED block, never SKILL.md's text, is run against label-check: a SKILL.md edit cannot
+# get shell run by this suite.
+pinned=$work/pinned-case
+# The `$run` and `${run#*Z-}` are the block's own text, written as SKILL.md holds them.
+# shellcheck disable=SC2016
+printf '%s\n' \
+  'case $run in' \
+  '  loop-run:[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z-[0-9]*)' \
+  '    case ${run#*Z-} in *[!0-9]*) run= ;; esac ;;' \
+  '  *) run= ;;' \
+  'esac' >"$pinned"
+mkdir "$work/copies"
+# shellcheck disable=SC2016  # the pattern matches SKILL.md's literal `case $run in`
+awk -v dir="$work/copies" '
+  /^case \$run in$/ { n++; f = dir "/case-" n; p = 1 }
+  p { print > f }
+  /^esac$/ { if (p) close(f); p = 0 }
+' "$skill"
+n_copies=$(find "$work/copies" -type f | wc -l | tr -d ' ')
+# The count is pinned, so a copy reworded until awk no longer cuts it out (`case "$run" in`, an
+# indent) fails here instead of dropping out of the comparison. Lower it in the same change that
+# ports a copy into the script. 0 since the claim and release blocks, the last two, were ported,
+# so it now guards against an inline label block coming back, and the cmp loop below compares
+# nothing until one does.
+want_copies=0
+if [ "$n_copies" = "$want_copies" ]; then pass
+else fail "SKILL.md holds $n_copies 'case \$run in' label blocks, want $want_copies"; fi
+# No line in SKILL.md carries the label's pattern. The last, the `case $p in` variant in the
+# wait's elapsed block, went into the script's `elapsed`, which tests the label with label_ok, so a pattern line coming back is a copy outside the script.
+n_pat=$(grep -c -E '^ *loop-run:\[0-9\]' "$skill" || true)
+if [ "$n_pat" = 0 ]; then pass
+else fail "SKILL.md holds $n_pat label pattern lines, want 0"; fi
+for c in "$work"/copies/case-*; do
+  [ -e "$c" ] || continue
+  if cmp -s "$pinned" "$c"; then pass
+  else fail "SKILL.md's label block ${c##*/} differs from the pinned one: $(head -2 "$c" | tail -1)"; fi
+done
+# The pinned block is the inline test as the blocks carried it; label-check must agree with it
+# whether or not SKILL.md still holds a copy.
+for v in "$good" '' 'loop-run:20261013T155738Z-' 'loop-run:20261013T155738Z-73578x' \
+         'loop-run:20261013T155738Z-735781 x' 'loop-run:20261013T155738-735781' \
+         'loop-run:20261013T155738Z-1Z-2' 'loop-run:99999999T999999Z-0'; do
+  # shellcheck source=/dev/null  # the pinned block written above
+  want=$(run=$v; . "$pinned"; [ -n "$run" ] && echo ok || echo bad)
+  run_bl label-check "$v"
+  if [ "$rc" = 0 ]; then got=ok; else got=bad; fi
+  if [ "$got" = "$want" ]; then pass
+  else fail "label-check says $got for '$v' where SKILL.md's inline case says $want"; fi
+done
+
+# ---- version -----------------------------------------------------------------------------------
+# SKILL.md names the contract it was written for, in step 0, the after-pull re-check and the
+# --cleanup sweep; this keeps all of them and the script in one change. Every mention must agree.
+# shellcheck disable=SC2016  # the backticks are SKILL.md's markdown, matched literally
+contracts=$(grep -o '`contract=[0-9][0-9]*`' "$skill" | tr -d '`' | sort -u)
+# shellcheck disable=SC2016  # as above
+n_mentions=$(grep -o '`contract=[0-9][0-9]*`' "$skill" | wc -l | tr -d ' ')
+if [ "$n_mentions" -ge 2 ] && [ "$(printf '%s\n' "$contracts" | wc -l | tr -d ' ')" = 1 ]; then pass
+else fail "SKILL.md names the contract $n_mentions times as: $(printf '%s ' "$contracts")"; fi
+want_contract=$(printf '%s\n' "$contracts" | head -1 | sed 's/^contract=//')
+# /bead-prep checks the same contract before its merge read, so a bump changes it in the same
+# change. bead-prep has a contract of its own, named in the same file on the line that runs
+# bin/bead-prep, so only the lines naming bin/bead-loop are read, and bead-prep's own number
+# never enters the check.
+prep=$root/skills/bead-prep/SKILL.md
+# prep_loop_contracts <file>: every `contract=N` on a line of <file> naming bin/bead-loop.
+prep_loop_contracts() {
+  # shellcheck disable=SC2016  # as above
+  grep -F 'bin/bead-loop' "$1" 2>/dev/null | grep -o '`contract=[0-9][0-9]*`' | tr -d '`' |
+    sort -u
+}
+# prep_contract_ok <file>: those lines name bead-loop's contract, and only it.
+prep_contract_ok() {
+  pc=$(prep_loop_contracts "$1" || true)
+  [ -n "$pc" ] && [ "$pc" = "$contracts" ]
+}
+if prep_contract_ok "$prep"; then pass
+else fail "bead-prep's SKILL.md names bead-loop's contract as: $(printf '%s ' "$pc")where bead-loop's names $contracts"; fi
+# The check is pinned against fixtures shaped like bead-prep's SKILL.md: bead-prep's own
+# contract moving leaves it passing, and the bin/bead-loop line naming another number, or
+# gone, fails it.
+prep_copy=$work/prep-SKILL.md
+printf '%s\n' "and \`'<bl>/bin/bead-loop' version\` must print \`$contracts\`, the output" \
+  "and \`'<bp>/bin/bead-prep' version\` must print \`contract=999\`." >"$prep_copy"
+if prep_contract_ok "$prep_copy"; then pass
+else fail "bead-prep's own contract moved to 999: want the bead-loop contract check to pass"; fi
+printf '%s\n' "and \`'<bp>/bin/bead-prep' version\` must print \`$contracts\`." >"$prep_copy"
+if prep_contract_ok "$prep_copy"; then fail "bead-loop's contract on the bin/bead-prep line only: want the check to fail"
+else pass; fi
+printf '%s\n' "and \`'<bl>/bin/bead-loop' version\` must print \`contract=0\`, the output" \
+  "and \`'<bp>/bin/bead-prep' version\` must print \`contract=1\`." >"$prep_copy"
+if prep_contract_ok "$prep_copy"; then fail "the bin/bead-loop line names contract=0: want the check to fail"
+else pass; fi
+printf '%s\n' "and \`'<bl>/bin/bead-loop' version\` must print \`$contracts\` or \`contract=0\`" \
+  >"$prep_copy"
+if prep_contract_ok "$prep_copy"; then fail "the bin/bead-loop line names two contracts: want the check to fail"
+else pass; fi
+if prep_contract_ok "$work/no-such-SKILL.md"; then fail "bead-prep's SKILL.md missing: want the check to fail"
+else pass; fi
+run_bl version
+expect "version prints the contract" 0 "contract=${want_contract:-missing}" ""
+run_bl version extra
+if [ "$rc" = 2 ]; then pass; else fail "version with an argument: want exit 2, got $rc"; fi
+
+# ---- new-label ---------------------------------------------------------------------------------
+# one_run_line <file>: the file is one line, run=<label>, and label-check accepts the label.
+# The count is `grep -c ''`, which counts lines, a last one with no newline included. `wc -l`
+# counts newlines, so a junk line then run=<label> with no final newline counted 1 and passed.
+# grep prints no padding, unlike BSD wc, and exits 1 on an empty file, hence the `|| true`.
+one_run_line() {
+  n_lines=$(grep -c '' "$1" || true)
+  label=$(sed -n 's/^run=//p' "$1")
+  [ "$n_lines" = 1 ] && "$bl" label-check "$label" >/dev/null 2>&1
+}
+# Set before the case, because a failing exit or stderr skips one_run_line, and the fail
+# message reads n_lines under set -u.
+n_lines=unchecked
+run_bl new-label
+if [ "$rc" = 0 ] && [ ! -s "$err" ] && one_run_line "$out"; then pass
+else fail "new-label: want exit 0, no stderr and one run= line that label-check accepts, got exit $rc and $n_lines line(s): $(cat "$out")"; fi
+# The shape the check must refuse: a junk line, then a valid run= line with no final newline.
+printf 'junk\nrun=%s' "$good" >"$work/two-lines"
+if one_run_line "$work/two-lines"; then
+  fail "new-label's one-line check accepts a junk line then run=<label> with no final newline"
+else pass; fi
+
+# The shim answers the UTC stamp only for exactly `-u +%Y%m%dT%H%M%SZ`, and an older stamp for
+# anything else, so a dropped -u or a changed format fails here instead of passing label_ok.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+d=$(shim date '[ "$#" = 2 ] && [ "$1" = -u ] && [ "$2" = +%Y%m%dT%H%M%SZ ] &&
+echo 20260101T000000Z || echo 19990101T000000Z')
+rc=0; PATH="$d:$PATH" "$bl" new-label >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 0 ] && grep -qE '^run=loop-run:20260101T000000Z-[0-9]+$' "$out"; then pass
+else fail "new-label: want the stamp from date -u +%Y%m%dT%H%M%SZ, got $rc: $(cat "$out")"; fi
+# The pid is what keeps two labels stamped in one second apart: same stamp, two calls, two labels.
+first=$(cat "$out")
+rc=0; PATH="$d:$PATH" "$bl" new-label >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 0 ] && grep -qE '^run=loop-run:20260101T000000Z-[0-9]+$' "$out" &&
+   [ "$(cat "$out")" != "$first" ]; then pass
+else fail "new-label twice in one stamp: want two labels, got $first and $(cat "$out")"; fi
+
+d=$(shim date 'exit 1')
+rc=0; PATH="$d:$PATH" "$bl" new-label >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && grep -q '^new-label did NOT run' "$err"; then pass
+else fail "new-label with a failing date: want exit 1 and did NOT run, got $rc: $(cat "$err")"; fi
+
+d=$(shim date 'echo 2026-01-01')
+rc=0; PATH="$d:$PATH" "$bl" new-label >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && grep -q '^new-label did NOT run' "$err"; then pass
+else fail "new-label with a misshapen stamp: want exit 1, got $rc: $(cat "$out")"; fi
+
+# ---- scratch -----------------------------------------------------------------------------------
+tmp=$work/tmp
+mkdir "$tmp"
+rc=0; TMPDIR=$tmp "$bl" scratch "$good" >"$out" 2>"$err" || rc=$?
+expect "scratch makes the directory and prints it" 0 \
+  "scratch=$tmp/bead-loop-20261013T155738Z-735781" ""
+if [ -d "$tmp/bead-loop-20261013T155738Z-735781" ]; then pass
+else fail "scratch printed scratch= but made no directory"; fi
+# Private to its owner whatever the caller's umask: mode exactly 700. `find -perm 700` matches
+# the exact mode, portably, where reading `ls -l` columns does not.
+private() {
+  [ -n "$(find "$tmp" -type d -name "${1##*/}" -perm 700 2>/dev/null)" ]
+}
+if private "$tmp/bead-loop-20261013T155738Z-735781"; then pass
+else fail "scratch's directory is not mode 700"; fi
+rmdir "$tmp/bead-loop-20261013T155738Z-735781" 2>/dev/null || true
+rc=0; (umask 022 && TMPDIR=$tmp "$bl" scratch "$good" >"$out" 2>"$err") || rc=$?
+if [ "$rc" = 0 ] && private "$tmp/bead-loop-20261013T155738Z-735781"; then pass
+else fail "scratch under umask 022 did not make a mode-700 directory (rc $rc)"; fi
+
+rc=0; TMPDIR=$tmp "$bl" scratch "$good" >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+   [ "$(tail -1 "$err")" = "scratch directory did NOT make: $tmp/bead-loop-20261013T155738Z-735781" ]
+then pass
+else fail "scratch on an existing directory: want exit 1 and did NOT make, got $rc: $(cat "$err")"; fi
+
+# The 2026-10-12 reading behind step 0's directory: one stamp, two pids, two directories.
+rc=0; TMPDIR=$tmp "$bl" scratch 'loop-run:20261013T155738Z-735782' >"$out" 2>"$err" || rc=$?
+expect "scratch makes a second directory for the same stamp with another pid" 0 \
+  "scratch=$tmp/bead-loop-20261013T155738Z-735782" ""
+rmdir "$tmp/bead-loop-20261013T155738Z-735782" 2>/dev/null || true
+
+rc=0; TMPDIR=$tmp "$bl" scratch 'loop-run:20261013T155738Z-73578x' >"$out" 2>"$err" || rc=$?
+expect "scratch refuses a malformed label as the block did" 1 "" \
+  "$(printf '%s\n' 'run label is empty or malformed' "scratch directory did NOT make: $tmp/bead-loop-")"
+n_entries=$(find "$tmp" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
+if [ "$n_entries" = 1 ]; then pass
+else fail "scratch on a malformed label: want the one earlier directory left in TMPDIR, found $n_entries entries: $(find "$tmp" -mindepth 1 -maxdepth 1 | tr '\n' ' ')"; fi
+# TMPDIR is the caller's, so a backslash in it prints as written, on both lines: the scratch= path is one SKILL.md goes on to use.
+tmpbs=$work/tmp-$bsv
+mkdir "$tmpbs"
+rc=0; TMPDIR=$tmpbs "$bl" scratch "$good" >"$out" 2>"$err" || rc=$?
+expect "scratch: a backslash in TMPDIR prints as written" 0 \
+  "scratch=$tmpbs/bead-loop-20261013T155738Z-735781" ""
+# The same call again fails on purpose: the run above left its directory in $tmpbs.
+rc=0; TMPDIR=$tmpbs "$bl" scratch "$good" >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 1 ] &&
+   [ "$(tail -1 "$err")" = "scratch directory did NOT make: $tmpbs/bead-loop-20261013T155738Z-735781" ]
+then pass
+else fail "scratch: a backslash in TMPDIR on the did NOT make line, got $rc: $(cat "$err")"; fi
+# A TMPDIR holding a control byte is refused before mkdir: printed raw, a newline in it would give stdout a second line, and printed cleaned, the
+# scratch= path would not name the directory made. The refusal prints it cleaned.
+tmpctl=$work/tmp-$ctlv
+mkdir "$tmpctl"
+rc=0; TMPDIR=$tmpctl "$bl" scratch "$good" >"$out" 2>"$err" || rc=$?
+expect "scratch: a TMPDIR holding a newline, CR or escape is refused, printed cleaned" 1 "" \
+  "scratch directory did NOT make: $work/tmp-$ctlq/bead-loop-20261013T155738Z-735781"
+if [ -z "$(find "$tmpctl" -mindepth 1 -maxdepth 1)" ]; then pass
+else fail "scratch: a TMPDIR holding a control byte still made a directory"; fi
+
+# ---- stale and branch-matches ------------------------------------------------------------------
+# A throwaway clone with a bare remote stands in for the repo; glab is a shim that answers one
+# exact command with a fixture file, so nothing here reaches GitLab. Every git call, the
+# script's included, runs with global and system config cut off, so the machine's own git
+# config cannot change a case.
+gx() {
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_AUTHOR_NAME=T \
+    GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=T \
+    GIT_COMMITTER_EMAIL=t@example.invalid git "$@"
+}
+sr=$work/stale-repo
+gx init -q --bare "$work/stale-remote.git"
+gx init -q "$sr"
+gx -C "$sr" commit -q --allow-empty -m init
+gx -C "$sr" remote add origin "$work/stale-remote.git"
+for b in feat/r-rem1 feat/r-rem1x feat/app-top8.1-e2e feat/app-top8.10-x; do
+  gx -C "$sr" branch "$b"
+  gx -C "$sr" push -q origin "$b"
+done
+gx -C "$sr" branch feat/w-wtb1
+gx -C "$sr" worktree add -q "$work/stale-wt" feat/w-wtb1
+
+# The shim checks it was asked exactly step 3's question, and exits 3 on anything else. The
+# question asks for a page of 100, the most GitLab returns.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+glab_ok=$(shim glab '[ "$*" = "mr list --all --search $GLAB_WANT_ID --per-page 100 -F json" ] || {
+  echo "glab shim: unexpected arguments: $*" >&2; exit 3; }
+cat "$GLAB_FIXTURE"')
+glab_fail=$(shim glab 'echo "glab: 401 Unauthorized" >&2; exit 1')
+glab_notjson=$(shim glab 'echo "<html>not json</html>"')
+realgit=$(command -v git)
+git_no_lsremote=$(shim git "case \$1 in ls-remote) echo 'fatal: could not read from remote' >&2
+  exit 128 ;; esac; exec '$realgit' \"\$@\"")
+git_no_worktree=$(shim git "case \$1 in worktree) echo 'fatal: worktree list broke' >&2
+  exit 128 ;; esac; exec '$realgit' \"\$@\"")
+jq_fail=$(shim jq 'echo "jq: error: broke" >&2; exit 5')
+cut_fail=$(shim cut 'echo "cut: broke" >&2; exit 1')
+sed_fail=$(shim sed 'echo "sed: broke" >&2; exit 1')
+
+nofix=$work/mr-none.json
+printf '[]\n' >"$nofix"
+mrfix=$work/mr-sub1.json
+cat >"$mrfix" <<'EOF'
+[
+ {"iid":11,"state":"opened","source_branch":"feat/m-sub1","title":"wip","description":""},
+ {"iid":12,"state":"merged","source_branch":"x/one",
+  "title":"fix: a thing (example-project-sub1)","description":""},
+ {"iid":13,"state":"closed","source_branch":"x/two","title":"t",
+  "description":"docs: more (example-project-other, example-project-sub1)\nbody"},
+ {"iid":14,"state":"opened","source_branch":"x/three",
+  "title":"chore: later (follow-up to example-project-sub1)","description":""},
+ {"iid":15,"state":"merged","source_branch":"x/four","title":"unrelated",
+  "description":"see example-project-sub10 and example-project-sub1x"},
+ {"iid":16,"state":"opened","source_branch":"","title":"unrelated","description":""}
+]
+EOF
+dotfix=$work/mr-dot19.json
+cat >"$dotfix" <<'EOF'
+[
+ {"iid":21,"state":"merged","source_branch":"y/a",
+  "title":"fix (example-project-dot.190)","description":""},
+ {"iid":22,"state":"merged","source_branch":"y/b",
+  "title":"fix (example-project-dot.19)","description":""},
+ {"iid":23,"state":"opened","source_branch":"feat/z-dot190","title":"x",
+  "description":"example-project-dot.19.1 is next"}
+]
+EOF
+
+# run_stale <shim dirs, colon-separated> <fixture> <subcommand and arguments...>, from the clone.
+run_stale() {
+  _rs_path=$1
+  _rs_fix=$2
+  shift 2
+  rc=0
+  (cd "$sr" && PATH="$_rs_path:$PATH" GLAB_FIXTURE=$_rs_fix GLAB_WANT_ID=${2:-} \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null "$bl" "$@") >"$out" 2>"$err" ||
+    rc=$?
+}
+done_line() { printf 'stale check completed for %s; sources that did not run: %s' "$1" "$2"; }
+last_err() { tail -1 "$err"; }
+
+run_bl stale
+if [ "$rc" = 2 ]; then pass; else fail "stale with no arguments: want exit 2, got $rc"; fi
+run_bl stale example-project-x1
+if [ "$rc" = 2 ]; then pass; else fail "stale with one argument: want exit 2, got $rc"; fi
+run_bl stale example-project-x1 x1 --frob y
+if [ "$rc" = 2 ]; then pass; else fail "stale with an unknown option: want exit 2, got $rc"; fi
+run_bl stale example-project-x1 x1 --pattern
+if [ "$rc" = 2 ]; then pass; else fail "stale with --pattern and no value: want exit 2, got $rc"; fi
+
+run_stale "$glab_ok" "$nofix" stale '' x1
+expect "stale with an empty id does not run" 1 "" \
+  "stale check did NOT run for : id or s is empty"
+run_stale "$glab_ok" "$nofix" stale example-project-x1 ''
+expect "stale with an empty s does not run" 1 "" \
+  "stale check did NOT run for example-project-x1: id or s is empty"
+run_stale "$glab_ok" "$nofix" stale example-project-x.1 x.1
+expect "stale will not put an s with a regex character into the default pattern" 1 "" \
+  "stale check did NOT run for example-project-x.1: s is not letters, digits, _ or -, and no --pattern"
+
+run_stale "$glab_ok" "$nofix" stale example-project-none1 none1
+expect "stale with no match in any source completes with none" 0 "" \
+  "$(done_line example-project-none1 none)"
+
+run_stale "$glab_ok" "$nofix" stale example-project-rem1 rem1
+expect "a remote branch ending -<s> is a labelled match, and -<s>x is not" 0 \
+  "remote refs/heads/feat/r-rem1" "$(done_line example-project-rem1 none)"
+
+run_stale "$glab_ok" "$nofix" stale example-project-wtb1 wtb1
+expect "a worktree on a branch ending -<s> is a labelled match" 0 \
+  "worktree refs/heads/feat/w-wtb1" "$(done_line example-project-wtb1 none)"
+
+run_stale "$glab_ok" "$mrfix" stale example-project-sub1 sub1
+expect "the MR match: branch, subject, grouped subject, and a mention that is not a subject" 0 \
+  "$(printf '%s\n' '!11 opened branch feat/m-sub1' '!12 merged subject' '!13 closed subject' \
+     'mentioned by !14 opened')" "$(done_line example-project-sub1 none)"
+
+run_stale "$glab_ok" "$dotfix" stale example-project-dot.19 dot19
+expect "a dotted ID matches itself, not dot.190, dot.19.1 or a -dot190 branch" 0 \
+  '!22 merged subject' "$(done_line example-project-dot.19 none)"
+
+run_stale "$glab_ok" "$nofix" stale app-top8.1 top81 --pattern '/app-top8\.1(-|$)'
+expect "--pattern replaces the default match, as a protocol that keeps the dots needs" 0 \
+  "remote refs/heads/feat/app-top8.1-e2e" "$(done_line app-top8.1 none)"
+
+run_stale "$glab_ok" "$nofix" stale example-project-rem1 rem1 --pattern '('
+if [ "$rc" = 0 ] && [ ! -s "$out" ] &&
+   [ "$(last_err)" = "$(done_line example-project-rem1 'ls-remote worktree-list')" ]
+then pass
+else fail "a --pattern grep cannot read is those sources not running, never none: $(last_err)"; fi
+
+run_stale "$git_no_lsremote:$glab_ok" "$nofix" stale example-project-wtb1 wtb1
+if [ "$rc" = 0 ] && [ "$(cat "$out")" = "worktree refs/heads/feat/w-wtb1" ] &&
+   grep -qx 'ls-remote: fatal: could not read from remote' "$err" &&
+   [ "$(last_err)" = "$(done_line example-project-wtb1 ls-remote)" ]
+then pass
+else fail "a failed ls-remote is named, with its stderr, and the other sources still answer"; fi
+
+run_stale "$git_no_worktree:$glab_ok" "$nofix" stale example-project-rem1 rem1
+if [ "$rc" = 0 ] && [ "$(cat "$out")" = "remote refs/heads/feat/r-rem1" ] &&
+   grep -qx 'worktree-list: fatal: worktree list broke' "$err" &&
+   [ "$(last_err)" = "$(done_line example-project-rem1 worktree-list)" ]
+then pass
+else fail "a failed worktree list is named with its stderr, and a match elsewhere still prints"; fi
+
+run_stale "$glab_fail" "$nofix" stale example-project-rem1 rem1
+if [ "$rc" = 0 ] && [ "$(cat "$out")" = "remote refs/heads/feat/r-rem1" ] &&
+   grep -qx 'mr-list: glab: 401 Unauthorized' "$err" &&
+   [ "$(last_err)" = "$(done_line example-project-rem1 mr-list)" ]
+then pass
+else fail "a failed glab is mr-list not running, and the remote match still prints (a match wins)"
+fi
+
+# glab's stderr with no final newline: macOS sed printed the relayed line without one, so the verdict line that follows started mid-line.
+glab_fail_nonl=$(shim glab 'printf "glab: 401 Unauthorized" >&2; exit 1')
+run_stale "$glab_fail_nonl" "$nofix" stale example-project-none1 none1
+expect "a relayed stderr line with no final newline still ends in one" 0 "" \
+  "$(printf '%s\n' 'mr-list: glab: 401 Unauthorized' \
+     "$(done_line example-project-none1 mr-list)")"
+
+# The MR list's state and source branch are GitLab's text, and git's ref rules allow the line
+# and paragraph separators and the direction characters in a branch name (read 2026-10-22 on
+# git 2.56.0), so each prints as `?`. The default pattern anchors only the end, so the branch still matches. The characters are built from their code
+# points (U+2029 in the state; U+2028, U+202E, U+2066, U+200E, U+061C and a backslash in the
+# branch), so none sits raw in this file.
+sepfix=$work/mr-sep1.json
+jq -n -c '[{iid: 31, state: ("opened" + ([8233] | implode)), title: "wip", description: "",
+  source_branch: ("feat/m" + ([8232, 8238, 8294, 8206, 1564, 92] | implode) + "-sep1")}]' \
+  >"$sepfix"
+run_stale "$glab_ok" "$sepfix" stale example-project-sep1 sep1
+expect "the MR list's state and branch print separator and direction characters as ?" 0 \
+  '!31 opened? branch feat/m??????-sep1' "$(done_line example-project-sep1 none)"
+
+# The remote and worktree lines once printed the branch raw. Now every byte outside printable ASCII prints as `?`, as report-line does, so U+2028, U+202E,
+# U+2066 and U+200E, three bytes each, and U+061C, two, are 14 of them. The branch is pushed
+# and checked out in a worktree, so one check prints both lines. The bytes are built with
+# printf, so none sits raw in this file.
+sepchars=$(printf '\342\200\250\342\200\256\342\201\246\342\200\216\330\234')
+gx -C "$sr" branch "feat/r${sepchars}-sep2"
+gx -C "$sr" push -q origin "feat/r${sepchars}-sep2"
+gx -C "$sr" worktree add -q "$work/stale-wt-sep2" "feat/r${sepchars}-sep2"
+sep2_lines=$(printf '%s\n' 'remote refs/heads/feat/r??????????????-sep2' \
+  'worktree refs/heads/feat/r??????????????-sep2')
+run_stale "$glab_ok" "$nofix" stale example-project-sep2 sep2
+expect "the remote and worktree lines print separator and direction characters as ?" 0 \
+  "$sep2_lines" "$(done_line example-project-sep2 none)"
+# The match is read on the raw name, before the cleaning, so a --pattern naming one of those
+# characters still finds the branch; cleaning first would turn it into a no-match.
+run_stale "$glab_ok" "$nofix" stale example-project-sep2 sep2 \
+  --pattern "/r${sepchars}-sep2\$"
+expect "a --pattern naming a non-ASCII character matches the raw branch, printed cleaned" 0 \
+  "$sep2_lines" "$(done_line example-project-sep2 none)"
+
+# relay_err once relayed the bytes after its prefix raw: a carriage return and ESC [2K overwrote the prefix on a terminal, and U+2028 passed too. Each byte
+# outside printable ASCII now prints as `?`, the tab included.
+glab_fail_esc=$(shim glab \
+  'printf "glab: \r\033[2Kforged\342\200\250x\tend\n" >&2; exit 1')
+run_stale "$glab_fail_esc" "$nofix" stale example-project-none1 none1
+expect "relay_err prints a carriage return, an escape and U+2028 as ?" 0 "" \
+  "$(printf '%s\n' 'mr-list: glab: ??[2Kforged???x?end' \
+     "$(done_line example-project-none1 mr-list)")"
+
+# A NUL in relayed stderr: macOS awk ended the line there, so the text after it was lost, and busybox split it into two records. tr maps each byte ahead of
+# awk now, so the NUL prints as `?` and the line stays whole, whatever awk reads.
+glab_fail_nul=$(shim glab 'printf "glab: a\000b\n" >&2; exit 1')
+run_stale "$glab_fail_nul" "$nofix" stale example-project-none1 none1
+expect "relay_err prints a NUL as ? and keeps the text after it" 0 "" \
+  "$(printf '%s\n' 'mr-list: glab: a?b' \
+     "$(done_line example-project-none1 mr-list)")"
+
+# An awk that reads UTF-8 whatever LC_ALL says printed a two-byte character as one `?`. The
+# shim stands in for one: macOS awk in a UTF-8 locale reads U+00E9 as one character (read
+# 2026-10-26). tr maps each byte before awk sees it, so it is two `?` here too. Where no UTF-8
+# locale exists the shim is plain awk.
+awk_utf8=$(shim awk 'LC_ALL=en_US.UTF-8 exec /usr/bin/awk "$@"')
+glab_fail_e=$(shim glab 'printf "glab: a\303\251b\n" >&2; exit 1')
+run_stale "$awk_utf8:$glab_fail_e" "$nofix" stale example-project-none1 none1
+expect "relay_err prints a two-byte character as two ?, even through a UTF-8 awk" 0 "" \
+  "$(printf '%s\n' 'mr-list: glab: a??b' \
+     "$(done_line example-project-none1 mr-list)")"
+
+# relay_err once capped the line count but not the line length, so one 600-byte line, an HTML
+# error body with no newlines, was relayed whole. Each relayed line keeps its first 500 bytes now and says it was cut; a line of exactly 500 is not cut.
+glab_fail_long=$(shim glab 'printf "glab: %0594d\n" 0 >&2; exit 1')
+run_stale "$glab_fail_long" "$nofix" stale example-project-none1 none1
+expect "relay_err cuts a relayed line at 500 bytes and says so" 0 "" \
+  "$(printf 'mr-list: glab: %0494d [cut at 500 bytes]\n' 0
+     done_line example-project-none1 mr-list)"
+glab_fail_500=$(shim glab 'printf "glab: %0494d\n" 0 >&2; exit 1')
+run_stale "$glab_fail_500" "$nofix" stale example-project-none1 none1
+expect "relay_err keeps a relayed line of exactly 500 bytes whole" 0 "" \
+  "$(printf 'mr-list: glab: %0494d\n' 0
+     done_line example-project-none1 mr-list)"
+
+# awk reads an operand shaped `name=value` as an assignment and then reads stdin, so with the
+# hit file passed as an operand a relative TMPDIR holding `=` dropped a real match and the
+# check read as none. The file is now awk's stdin.
+mkdir "$sr/t=1"
+rc=0
+(cd "$sr" && PATH="$glab_ok:$PATH" GLAB_FIXTURE=$nofix GLAB_WANT_ID=example-project-rem1 \
+  TMPDIR=t=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+  "$bl" stale example-project-rem1 rem1) >"$out" 2>"$err" || rc=$?
+expect "a relative TMPDIR holding = still prints the match, not none" 0 \
+  "remote refs/heads/feat/r-rem1" "$(done_line example-project-rem1 none)"
+rmdir "$sr/t=1"
+
+# The jq that reads glab's answer once had its status ignored, so it read as not stale.
+run_stale "$glab_notjson" "$nofix" stale example-project-none1 none1
+if [ "$rc" = 0 ] && [ "$(last_err)" = "$(done_line example-project-none1 mr-list)" ]
+then pass
+else fail "glab output jq cannot parse is mr-list not running, not none: $(last_err)"; fi
+run_stale "$jq_fail:$glab_ok" "$mrfix" stale example-project-sub1 sub1
+if [ "$rc" = 0 ] && [ ! -s "$out" ] &&
+   [ "$(last_err)" = "$(done_line example-project-sub1 mr-list)" ]
+then pass
+else fail "a failing jq is mr-list not running, not none: $(last_err)"; fi
+
+# The cut and sed that read the other two captures once had their statuses ignored too.
+run_stale "$cut_fail:$glab_ok" "$nofix" stale example-project-rem1 rem1
+if [ "$rc" = 0 ] && [ ! -s "$out" ] &&
+   [ "$(last_err)" = "$(done_line example-project-rem1 ls-remote)" ]
+then pass
+else fail "a failing cut is ls-remote not running, not none: $(last_err)"; fi
+# The match lines print through awk, not sed, so sed is only the worktree list's reader and awk
+# is both sources' printer.
+run_stale "$sed_fail:$glab_ok" "$nofix" stale example-project-wtb1 wtb1
+if [ "$rc" = 0 ] && [ ! -s "$out" ] &&
+   [ "$(last_err)" = "$(done_line example-project-wtb1 worktree-list)" ]
+then pass
+else fail "a failing sed is the worktree list not running, not none: $(last_err)"; fi
+awk_fail=$(shim awk 'echo "awk: broke" >&2; exit 2')
+run_stale "$awk_fail:$glab_ok" "$nofix" stale example-project-wtb1 wtb1
+if [ "$rc" = 0 ] && [ ! -s "$out" ] &&
+   [ "$(last_err)" = "$(done_line example-project-wtb1 'ls-remote worktree-list')" ]
+then pass
+else fail "a failing awk that prints the match lines is those sources not running: $(last_err)"; fi
+# The bytes are mapped by tr ahead of awk, and its output is read whole before awk runs, so a failing tr is not hidden behind a pipe.
+tr_fail=$(shim tr 'echo "tr: broke" >&2; exit 1')
+run_stale "$tr_fail:$glab_ok" "$nofix" stale example-project-wtb1 wtb1
+if [ "$rc" = 0 ] && [ ! -s "$out" ] &&
+   [ "$(last_err)" = "$(done_line example-project-wtb1 'ls-remote worktree-list')" ]
+then pass
+else fail "a failing tr that maps the match lines is those sources not running: $(last_err)"; fi
+
+run_bl stale example-project-x1 x1 --pattern ''
+if [ "$rc" = 2 ]; then pass
+else fail "stale with an empty --pattern: want exit 2, not the default match, got $rc"; fi
+run_stale "$glab_ok" "$nofix" stale 'example-project-a+b' ab
+expect "stale will not run on an ID a regular expression would misread" 1 "" \
+  "stale check did NOT run for example-project-a+b: id is not a bead ID's shape"
+run_stale "$glab_ok" "$nofix" stale "$bsv" ab
+expect "stale: a backslash in a refused id prints as written" 1 "" \
+  "stale check did NOT run for $bsv: id is not a bead ID's shape"
+run_stale "$glab_ok" "$nofix" stale "$bsv" ''
+expect "stale: a backslash in the id of an empty-s refusal prints as written" 1 "" \
+  "stale check did NOT run for $bsv: id or s is empty"
+# A newline, CR or escape in a refused id prints as `?`, so the verdict, the last stderr line,
+# cannot be forged.
+run_stale "$glab_ok" "$nofix" stale "$ctlv" ab
+expect "stale: a control byte in a refused id prints as ?" 1 "" \
+  "stale check did NOT run for $ctlq: id is not a bead ID's shape"
+run_stale "$glab_ok" "$nofix" stale "$ctlv" ''
+expect "stale: a control byte in the id of an empty-s refusal prints as ?" 1 "" \
+  "stale check did NOT run for $ctlq: id or s is empty"
+
+# glab can exit 0 with something that is not a list of MRs; jq would walk an object's values.
+objfix=$work/mr-object.json
+printf '%s\n' '{"message":{"base":["bad"]}}' >"$objfix"
+run_stale "$glab_ok" "$objfix" stale example-project-none1 none1
+if [ "$rc" = 0 ] && [ "$(last_err)" = "$(done_line example-project-none1 mr-list)" ]
+then pass
+else fail "a glab answer that is an object, not a list, is mr-list not running: $(last_err)"; fi
+noiidfix=$work/mr-noiid.json
+printf '%s\n' '[{"message":"x"}]' >"$noiidfix"
+run_stale "$glab_ok" "$noiidfix" stale example-project-none1 none1
+if [ "$rc" = 0 ] && [ "$(last_err)" = "$(done_line example-project-none1 mr-list)" ]
+then pass
+else fail "a listed MR with no iid is mr-list not running: $(last_err)"; fi
+
+# glab returns one page, and GitLab's search matches a parent ID inside its children's IDs, so an MR past the page could be the bead's own. A full page
+# of 100 is mr-list not running; a match on it still prints, since a match wins.
+fullfix=$work/mr-full.json
+jq -n -c '[range(1; 101) | {iid: ., state: "merged", source_branch: "z/x\(.)", title: "t",
+  description: ""}] | .[99].source_branch = "feat/m-full1"' >"$fullfix"
+run_stale "$glab_ok" "$fullfix" stale example-project-full1 full1
+if [ "$rc" = 0 ] && [ "$(cat "$out")" = '!100 merged branch feat/m-full1' ] &&
+   grep -q '^mr-list: .*full page of 100' "$err" &&
+   [ "$(last_err)" = "$(done_line example-project-full1 mr-list)" ]
+then pass
+else fail "a full page of 100 MRs is mr-list not running, its match still printed: $(last_err)"; fi
+pagefix=$work/mr-99.json
+jq -n -c '[range(1; 100) | {iid: ., state: "merged", source_branch: "z/x\(.)", title: "t",
+  description: ""}]' >"$pagefix"
+run_stale "$glab_ok" "$pagefix" stale example-project-none1 none1
+expect "a page of 99 MRs is the whole answer" 0 "" "$(done_line example-project-none1 none)"
+
+# <s> was once never checked against <id>, so an <s> derived wrongly in plain characters missed
+# every branch quietly. With the default pattern it must be
+# the ID after its last `-`, dots removed; a --pattern does not use it, so it is not checked.
+run_stale "$glab_ok" "$nofix" stale example-project-rem1 rem2
+expect "stale will not run on an s that is not the one its id gives" 1 "" \
+  "stale check did NOT run for example-project-rem1: s is not rem1, the id after its last - with dots removed, and no --pattern"
+run_stale "$glab_ok" "$dotfix" stale example-project-dot.19 dot1
+expect "a dotted id's s keeps every part after the last -" 1 "" \
+  "stale check did NOT run for example-project-dot.19: s is not dot19, the id after its last - with dots removed, and no --pattern"
+run_stale "$glab_ok" "$nofix" stale app-top8.1 other --pattern '/app-top8\.1(-|$)'
+expect "with --pattern, s is not checked against the id" 0 \
+  "remote refs/heads/feat/app-top8.1-e2e" "$(done_line app-top8.1 none)"
+
+run_stale "$glab_ok" "$mrfix" stale example-project-sub1 sub1 --pattern '('
+if [ "$rc" = 0 ] &&
+   [ "$(last_err)" = "$(done_line example-project-sub1 'ls-remote worktree-list mr-list')" ]
+then pass
+else fail "an unreadable --pattern with MRs to match is mr-list not running too: $(last_err)"; fi
+
+run_bl branch-matches feat/x-abc1
+if [ "$rc" = 2 ]; then pass; else fail "branch-matches with one argument: want exit 2, got $rc"; fi
+run_bl branch-matches feat/x-abc1 abc1 --pattern ''
+if [ "$rc" = 2 ]; then pass; else fail "branch-matches with an empty --pattern: want exit 2, got $rc"; fi
+run_bl branch-matches feat/x-abc1 abc1
+expect "branch-matches on a branch ending -<s>" 0 "branch=matches" ""
+run_bl branch-matches feat/x-abc1x abc1
+expect "branch-matches on a branch ending -<s>x" 0 "branch=no match" ""
+run_bl branch-matches feat/app-top8.1-e2e top81 --pattern '/app-top8\.1(-|$)'
+expect "branch-matches takes --pattern" 0 "branch=matches" ""
+# A repo's land gate can refuse a branch naming the arm script in every agent's worktree, so the
+# agent's first required call, the checkout, would stop the run. The gate folds case and exempts the name followed at once by -tests; the check mirrors both.
+amname_note='branch names arm-auto-merge, which the land gate refuses outside the main checkout'
+run_bl branch-matches test/arm-auto-merge-trap-arm1 arm1
+expect "branch-matches on a branch naming the arm script" 0 "branch=no match" "$amname_note"
+run_bl branch-matches feat/ARM-Auto-Merge-x-arm1 arm1
+expect "branch-matches folds case on the arm script's name" 0 "branch=no match" "$amname_note"
+run_bl branch-matches feat/x-arm-auto-merge-arm1 arm1 --pattern '-arm1$'
+expect "branch-matches refuses the arm script's name with --pattern too" 0 "branch=no match" \
+  "$amname_note"
+run_bl branch-matches test/arm-auto-merge-tests-trap-arm1 arm1
+expect "branch-matches exempts the arm suite's name, as the gate does" 0 "branch=matches" ""
+run_bl branch-matches test/ARM-auto-merge-Tests-trap-arm1 arm1
+expect "branch-matches folds case on the arm suite's exempt suffix" 0 "branch=matches" ""
+run_bl branch-matches test/arm-auto-merge-test-trap-arm1 arm1
+expect "branch-matches refuses a near miss of the exempt suffix, as the gate does" 0 \
+  "branch=no match" "$amname_note"
+run_bl branch-matches feat/x-arm-auto-merge-arm1 arm1 --pattern '('
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && grep -q '^branch check did NOT run: grep exited' "$err"
+then pass
+else fail "branch-matches on an unreadable pattern and the arm script's name: want did NOT run, got $rc"; fi
+run_bl branch-matches feat/arm-auto-merge-x abc1
+expect "branch-matches names the arm script once where the pattern also misses" 0 \
+  "branch=no match" "$amname_note"
+run_bl branch-matches test/arm-auto-merge-tests-arm-auto-merge-arm1 arm1
+expect "branch-matches refuses the arm script's name after an exempt one" 0 "branch=no match" \
+  "$amname_note"
+run_bl branch-matches test/arm-merge-trap-arm1 arm1
+expect "branch-matches on the arm-merge slug the skill suggests" 0 "branch=matches" ""
+run_bl branch-matches feat/x-abc1 abc1 --pattern '('
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && grep -q '^branch check did NOT run: grep exited' "$err"
+then pass
+else fail "branch-matches on a pattern grep cannot read: want exit 1 and did NOT run, got $rc"; fi
+run_bl branch-matches feat/x-abc1 ''
+expect "branch-matches with an empty s does not run" 1 "" \
+  "branch check did NOT run: branch or s is empty"
+run_bl branch-matches feat/x-a.b a.b
+expect "branch-matches will not put a regex character into the default pattern" 1 "" \
+  "branch check did NOT run: s is not letters, digits, _ or -, and no --pattern"
+# In a UTF-8 locale macOS /bin/sh collates a case range, so [A-Za-z] let é through. Where sh
+# collates ranges, this fails without the fix.
+# id_shape_ok and sweep-plan's refname_ok are checked the same way, under sweep-plan below.
+eacute=$(printf '\303\251')
+run_utf8 branch-matches "feat/x-$eacute" "$eacute"
+expect "branch-matches will not take a non-ASCII letter as s under en_US.UTF-8" 1 "" \
+  "branch check did NOT run: s is not letters, digits, _ or -, and no --pattern"
+
+# Steps 3 and 4 call these, and no step-3 block is left in SKILL.md to drift from them.
+if grep -q "bin/bead-loop' stale '" "$skill" && grep -q "bin/bead-loop' branch-matches '" "$skill"
+then pass
+else fail "SKILL.md does not call bead-loop stale and bead-loop branch-matches"; fi
+if grep -q 'cut -sf2' "$skill"; then
+  fail "SKILL.md still carries step 3's inline block (its cut -sf2)"
+else pass; fi
+
+# ---- runstate and entry ------------------------------------------------------------------------
+# Every expected stdout and stderr below was first printed by SKILL.md's two original inline Run
+# state blocks, run against these same fixtures and this same bd shim, before the blocks were swapped for the calls. The script must reproduce them byte for
+# byte. The blocks always exited 0; the exit statuses are the script's contract.
+#
+# The fixtures have the shape `bd show --include-comments --json` printed on 2026-10-15 (one
+# array of beads; no `assignee`, `notes` or `comments` key where the bead has none), with IDs,
+# names and text replaced by placeholders. The bd shim answers exactly the three calls the two
+# blocks make, from one directory per case, and exits 3 on anything else.
+L=loop-run:20261015T120000Z-4242
+O=loop-run:20261014T080000Z-99
+rsfix=$work/runstate
+mkdir "$rsfix"
+# mkbead <case> <id> <status> <assignee or ''> <notes or ''> [<created_at> <text>]...
+mkbead() {
+  _mb_d=$rsfix/$1
+  _mb_id=$2
+  _mb_st=$3
+  _mb_as=$4
+  _mb_no=$5
+  shift 5
+  mkdir -p "$_mb_d"
+  printf '[]' >"$_mb_d/c"
+  _mb_n=0
+  while [ "$#" -ge 2 ]; do
+    _mb_n=$((_mb_n + 1))
+    jq -c --arg at "$1" --arg t "$2" --arg id "$_mb_id" --arg n "$_mb_n" \
+      '. + [{id: ("00000000-0000-0000-0000-" + $id + "-" + $n), issue_id: $id,
+             author: "A Teammate", text: $t, created_at: $at}]' "$_mb_d/c" >"$_mb_d/c.new"
+    mv "$_mb_d/c.new" "$_mb_d/c"
+    shift 2
+  done
+  jq --arg id "$_mb_id" --arg st "$_mb_st" --arg as "$_mb_as" --arg no "$_mb_no" \
+    --arg l "$L" --slurpfile c "$_mb_d/c" \
+    '{id: $id, title: "a placeholder title", status: $st, priority: 2, issue_type: "task"}
+     + (if $as == "" then {} else {assignee: $as} end)
+     + {owner: "owner@example.invalid", created_at: "2026-10-15T08:00:00Z", labels: [$l]}
+     + (if $no == "" then {} else {notes: $no} end)
+     + (if ($c[0] | length) == 0 then {} else {comments: $c[0]} end)
+     + {comment_count: ($c[0] | length)}' -n >"$_mb_d/bead.json"
+  [ -f "$_mb_d/beads.json" ] || printf '[]\n' >"$_mb_d/beads.json"
+  jq --slurpfile b "$_mb_d/bead.json" '. + $b' "$_mb_d/beads.json" >"$_mb_d/beads.new"
+  mv "$_mb_d/beads.new" "$_mb_d/beads.json"
+  rm "$_mb_d/c" "$_mb_d/bead.json"
+  printf '%s\n' "$_mb_id" >>"$_mb_d/ids"
+}
+# list_of <fixture dir> [--status <status>] <id...>: the bd list answer, one object per ID, in
+# that order, each with <status>, in_progress where none is given. The one list builder: every
+# read below that goes through the script's bd_fetch takes its list from it. bd_fetch reads only
+# the IDs and the count from it, so <status> is for realism, not a check: a read that filters on
+# status does so on the bd show answer.
+list_of() {
+  _lo_fix=$1
+  shift
+  _lo_st=in_progress
+  if [ "${1:-}" = --status ]; then
+    _lo_st=$2
+    shift 2
+  fi
+  jq -n -c --arg st "$_lo_st" --args '[$ARGS.positional[] | {id: ., status: $st}]' "$@" \
+    >"$_lo_fix/list.json"
+}
+# mklist <case> [<extra id>...]: list_of over the beads mkbead made in <case>, in the order made,
+# then any extras.
+mklist() {
+  _ml_d=$rsfix/$1
+  shift
+  mkdir -p "$_ml_d"
+  touch "$_ml_d/ids"
+  # shellcheck disable=SC2046  # the IDs are this suite's own, with no blank or glob character
+  list_of "$_ml_d" $(cat "$_ml_d/ids") "$@"
+}
+
+# The one bd shim for the reads that go through the script's bd_fetch (runstate, merge-read,
+# closed-mrs, other-runs) and for entry's write. It answers from a fixture directory, $FIX: `bd list` with list.json when its arguments are exactly
+# $BD_WANT_LIST, failing with $BD_LIST_RC when that is set and not 0; `bd show
+# --include-comments --json <id>...` with the beads in beads.json that it names, in that file's
+# order, failing on $BD_SHOW_FAIL when one of them is that ID, or on any call when it is `*`;
+# and `bd comments add` by writing its arguments to $BD_LOG and exiting $BD_ADD_RC. Any other
+# question is exit 3.
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+bd_fix=$(shim bd 'case "$1" in
+  list) [ "$*" = "$BD_WANT_LIST" ] || { echo "bd shim: unexpected arguments: $*" >&2; exit 3; }
+    [ "${BD_LIST_RC:-0}" = 0 ] ||
+      { echo "bd: list broke${BD_ERR_TAIL:-}" >&2; exit "$BD_LIST_RC"; }
+    cat "$FIX/list.json" ;;
+  show) [ "$2 $3" = "--include-comments --json" ] && [ "$#" -gt 3 ] ||
+      { echo "bd shim: unexpected arguments: $*" >&2; exit 3; }
+    shift 3
+    [ "${BD_SHOW_FAIL:-}" != "*" ] || { echo "bd: show was asked for $*" >&2; exit 1; }
+    for i in "$@"; do
+      [ "$i" != "${BD_SHOW_FAIL:-}" ] ||
+        { echo "bd: show broke on $i${BD_ERR_TAIL:-}" >&2; exit 1; }
+    done
+    jq -c --args "[.[] | select(.id as \$i | \$ARGS.positional | index(\$i))]" \
+      "$@" <"$FIX/beads.json" ;;
+  comments) [ "$2" = add ] && [ "$#" = 4 ] ||
+      { echo "bd shim: unexpected arguments: $*" >&2; exit 3; }
+    printf "<%s>" "$@" >"$BD_LOG"
+    exit "$BD_ADD_RC" ;;
+  *) echo "bd shim: unexpected arguments: $*" >&2; exit 3 ;;
+esac')
+bd_log=$work/bd-log
+# run_rs <case> <bd list status> <ID bd show fails on, or ''> <subcommand and arguments...>
+run_rs() {
+  _rr_f=$rsfix/$1
+  _rr_lrc=$2
+  _rr_sf=$3
+  shift 3
+  rc=0
+  PATH="$bd_fix:$PATH" FIX=$_rr_f BD_WANT_LIST="list --label $L --all --limit 0 --json" \
+    BEADS_ACTOR='A Teammate' BD_LIST_RC=$_rr_lrc BD_SHOW_FAIL=$_rr_sf "$bl" "$@" >"$out" 2>"$err" || rc=$?
+}
+# run_en <bd comments add status> <entry arguments...>
+run_en() {
+  _re_rc=$1
+  shift
+  rm -f "$bd_log"
+  rc=0
+  PATH="$bd_fix:$PATH" BD_LOG=$bd_log BD_ADD_RC=$_re_rc "$bl" entry "$@" >"$out" 2>"$err" ||
+    rc=$?
+}
+nl='
+'
+lines() { printf '%s\n' "$@"; }
+
+run_bl runstate
+if [ "$rc" = 2 ]; then pass; else fail "runstate with no argument: want exit 2, got $rc"; fi
+run_bl runstate "$L" extra
+if [ "$rc" = 2 ]; then pass; else fail "runstate with two arguments: want exit 2, got $rc"; fi
+run_bl entry t-a "$L"
+if [ "$rc" = 2 ]; then pass; else fail "entry with two arguments: want exit 2, got $rc"; fi
+run_bl entry t-a "$L" text more
+if [ "$rc" = 2 ]; then pass; else fail "entry with four arguments: want exit 2, got $rc"; fi
+
+# One bead per tag, each carrying only its own entry, so its first entry starts its span.
+# t-none's comments are another run's and an MR comment, so it is only labelled.
+mkbead tags t-claimed in_progress 'A Teammate' '' \
+  2026-10-15T09:00:00Z "$L settled: cap=2 limit=4" \
+  2026-10-15T09:00:01Z "$L claimed: feat/x-tclaimed"
+mkbead tags t-held in_progress 'A Teammate' '' 2026-10-15T09:01:00Z "$L held: shares a file with !5"
+mkbead tags t-stale in_progress 'A Teammate' '' \
+  2026-10-15T09:02:00Z "$L stale: remote refs/heads/feat/x-tstale"
+mkbead tags t-disp in_progress 'A Teammate' '' \
+  2026-10-15T09:03:00Z "$L dispatched: feat/x-tdisp model=inherited"
+mkbead tags t-back in_progress 'A Teammate' '' \
+  2026-10-15T09:04:00Z "$L handed back: t-back | MR opened | carve-out n | auto-merge armed n | /review | 1 | none"
+mkbead tags t-mr in_progress 'A Teammate' '' 2026-10-15T09:05:00Z "$L mr: !7"
+mkbead tags t-nl in_progress 'A Teammate' '' \
+  2026-10-15T09:06:00Z "$L needs land: feat/x-tnl at /tmp/placeholder-worktree"
+mkbead tags t-raced in_progress 'A Teammate' '' \
+  2026-10-15T09:07:00Z "$L raced: Notice: claimed by another actor"
+mkbead tags t-armed in_progress 'A Teammate' '' 2026-10-15T09:08:00Z "$L armed: !8 abc1234"
+mkbead tags t-unarmed in_progress 'A Teammate' '' \
+  2026-10-15T09:09:00Z "$L not armed: !9 pipeline failed"
+mkbead tags t-rel open '' '' 2026-10-15T09:10:00Z "$L released: stale check did not run"
+mkbead tags t-none open '' '' \
+  2026-10-15T09:11:00Z "$O claimed: feat/x-tnone" \
+  2026-10-15T09:12:00Z "MR: https://gitlab.example.invalid/group/repo/-/merge_requests/3 (abc1234)"
+mklist tags
+tags_out=$(lines 't-claimed in_progress A Teammate claimed' 't-held in_progress A Teammate held' \
+  't-stale in_progress A Teammate stale' 't-disp in_progress A Teammate dispatched' \
+  't-back in_progress A Teammate handed-back' 't-mr in_progress A Teammate mr' \
+  't-nl in_progress A Teammate needs-land' 't-raced in_progress A Teammate raced' \
+  't-armed in_progress A Teammate armed' 't-unarmed in_progress A Teammate not-armed' \
+  't-rel open - released' 't-none open - labelled' \
+  "run=$L cap=2 limit=4 topic=- parent=- claimed=1 stranded=0 running=1 held=1 waiting=1 stale=1 mr=1 needsland=1 raced=1 armed=1 mrlistfail=0 stopped=yes progress=2026-10-15T09:04:00Z")
+run_rs tags 0 '' runstate "$L"
+expect "runstate: one bead per tag, and labelled for none of them" 0 "$tags_out" ""
+
+# handback's carve-out disagreement entry is the carve-disagree tag, after handed-back, so step 6 lists the bead; it moves no count.
+mkbead cdis t-cdis in_progress 'A Teammate' '' \
+  2026-10-15T09:04:00Z "$L handed back: t-cdis | MR 7 opened | n | n | /review | 1 | none" \
+  2026-10-15T09:04:01Z "$L carve-out disagreement: report n, diff y at skills/x/tests/t"
+mklist cdis
+run_rs cdis 0 '' runstate "$L"
+expect "runstate: a carve-out disagreement entry is the carve-disagree tag" 0 \
+  "$(lines 't-cdis in_progress A Teammate handed-back,carve-disagree' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=0 stranded=0 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T09:04:00Z")" ""
+
+# A stopped claiming entry alone sets stopped=yes; a held entry is no clock time.
+mkbead stopped t-stop in_progress 'A Teammate' '' \
+  2026-10-15T09:00:00Z "$L held: waits on !5" \
+  2026-10-15T09:01:00Z "$L stopped claiming: cancelled by user"
+mklist stopped
+run_rs stopped 0 '' runstate "$L"
+expect "runstate: stopped claiming sets stopped=yes with no raced bead" 0 \
+  "$(lines 't-stop in_progress A Teammate held' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=0 stranded=0 running=0 held=1 waiting=1 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=yes progress=none")" ""
+
+# A claim that stopped between its compare-and-set and its claimed: entry: held by this actor, with the label and no entry that makes
+# a tag, a settled: entry included, reads stranded, not labelled, and counts in stranded=,
+# open (stopped before the --claim call) or in_progress. A bead with only another run's
+# claimed entry is no claim of this run's either. One nobody holds, or another actor holds
+# (readback=taken, which release would skip), is only labelled; a released or claimed one
+# keeps its tag.
+mkbead stranded sg-settled in_progress 'A Teammate' '' \
+  2026-10-15T09:00:00Z "$L settled: cap=2 limit=4"
+mkbead stranded sg-cas in_progress 'A Teammate' '' \
+  2026-10-15T09:01:00Z "$O claimed: feat/x-sgcas"
+mkbead stranded sg-casopen open 'A Teammate' ''
+mkbead stranded sg-open open '' ''
+mkbead stranded sg-taken in_progress 'Another Teammate' ''
+mkbead stranded sg-rel open '' '' 2026-10-15T09:02:00Z "$L released: claim failed: placeholder"
+mkbead stranded sg-claimed in_progress 'A Teammate' '' \
+  2026-10-15T09:03:00Z "$L claimed: feat/x-sgclaimed"
+mklist stranded
+run_rs stranded 0 '' runstate "$L"
+expect "runstate: a bead this actor holds with no claimed entry reads stranded" 0 \
+  "$(lines 'sg-settled in_progress A Teammate stranded' \
+    'sg-cas in_progress A Teammate stranded' 'sg-casopen open A Teammate stranded' \
+    'sg-open open - labelled' 'sg-taken in_progress Another Teammate labelled' \
+    'sg-rel open - released' 'sg-claimed in_progress A Teammate claimed' \
+    "run=$L cap=2 limit=4 topic=- parent=- claimed=1 stranded=3 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T09:03:00Z")" ""
+
+# An assignee bd answers as an empty string, as after `bops release --reason done` clears it,
+# prints `-` like a missing one, so the assignee column never goes blank.
+mkbead emptyas ea-a in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L claimed: feat/x-eaa"
+jq '.[0].assignee = ""' "$rsfix/emptyas/beads.json" >"$rsfix/emptyas/beads.new"
+mv "$rsfix/emptyas/beads.new" "$rsfix/emptyas/beads.json"
+mklist emptyas
+run_rs emptyas 0 '' runstate "$L"
+if [ "$rc" = 0 ] && [ "$(sed -n 1p "$out")" = 'ea-a in_progress - claimed' ]; then pass
+else fail "runstate: an empty-string assignee should print -, got $rc $(sed -n 1p "$out")"; fi
+
+# An assignee that is only white space prints `-` too, a newline and a tab included, so the
+# column never goes blank or turns into `?`.
+mkbead blankas ba-a in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L claimed: feat/x-baa"
+mkbead blankas ba-b in_progress 'A Teammate' '' 2026-10-15T09:01:00Z "$L claimed: feat/x-bab"
+jq '.[0].assignee = "   " | .[1].assignee = " \t\n "' "$rsfix/blankas/beads.json" \
+  >"$rsfix/blankas/beads.new"
+mv "$rsfix/blankas/beads.new" "$rsfix/blankas/beads.json"
+mklist blankas
+run_rs blankas 0 '' runstate "$L"
+expect "runstate: a white-space assignee prints -" 0 \
+  "$(lines 'ba-a in_progress - claimed' 'ba-b in_progress - claimed' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=2 stranded=0 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T09:01:00Z")" ""
+
+# A bead carrying bops:landing, which `bops release --reason done` adds as it clears the
+# assignee, ends its tags with `landing`, so step 6 and the refill-pull check can skip a bead a
+# human landed by hand. The counts stay as they are: a landed bead dispatched and not handed
+# back is still in running=, and one held and not dispatched in waiting=, since counting it out
+# breaks in-session slot counting. One with no entry that makes a tag reads labelled,landing, and stranded= does not count it.
+mkbead landing ld-run in_progress '' '' \
+  2026-10-15T09:00:00Z "$L claimed: feat/x-ldrun" \
+  2026-10-15T09:01:00Z "$L dispatched: feat/x-ldrun model=inherited"
+mkbead landing ld-held in_progress '' '' \
+  2026-10-15T09:02:00Z "$L claimed: feat/x-ldheld" \
+  2026-10-15T09:03:00Z "$L held: waits on !5"
+mkbead landing ld-back in_progress '' '' \
+  2026-10-15T09:04:00Z "$L claimed: feat/x-ldback" \
+  2026-10-15T09:05:00Z "$L dispatched: feat/x-ldback model=inherited" \
+  2026-10-15T09:06:00Z "$L handed back: ld-back | MR 7 opened" \
+  2026-10-15T09:07:00Z "$L mr: https://gitlab.example.invalid/group/repo/-/merge_requests/7"
+mkbead landing ld-bare in_progress '' ''
+mkbead landing ld-plain in_progress 'A Teammate' '' \
+  2026-10-15T09:08:00Z "$L claimed: feat/x-ldplain"
+jq 'map(if .id == "ld-plain" then . else .labels += ["bops:landing"] end)' \
+  "$rsfix/landing/beads.json" >"$rsfix/landing/beads.new"
+mv "$rsfix/landing/beads.new" "$rsfix/landing/beads.json"
+mklist landing
+run_rs landing 0 '' runstate "$L"
+expect "runstate: a bops:landing bead ends its tags with landing, and the counts are unchanged" 0 \
+  "$(lines 'ld-run in_progress - claimed,dispatched,landing' \
+    'ld-held in_progress - claimed,held,landing' \
+    'ld-back in_progress - claimed,dispatched,handed-back,mr,landing' \
+    'ld-bare in_progress - labelled,landing' 'ld-plain in_progress A Teammate claimed' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=4 stranded=0 running=1 held=1 waiting=1 stale=0 mr=1 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T09:08:00Z")" ""
+# A bead this actor holds with bops:landing and no entry that makes a tag, as a bops release
+# that stopped before it cleared the assignee could leave, reads stranded,landing and still
+# counts in stranded=; SKILL.md skips any bead tagged landing in its releases.
+mkbead landme lm-a in_progress 'A Teammate' ''
+jq '.[0].labels += ["bops:landing"]' "$rsfix/landme/beads.json" >"$rsfix/landme/beads.new"
+mv "$rsfix/landme/beads.new" "$rsfix/landme/beads.json"
+mklist landme
+run_rs landme 0 '' runstate "$L"
+expect "runstate: a stranded bops:landing bead reads stranded,landing" 0 \
+  "$(lines 'lm-a in_progress A Teammate stranded,landing' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=0 stranded=1 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=none")" ""
+
+# SKILL.md reads the tag: the pick's stranded release, step 6, the cancel, the wait's 2-hour
+# release and the heartbeat skip a bead tagged landing, and the refill pull's check skips a
+# dispatched one labelled bops:landing with no assignee, never a held one.
+# shellcheck disable=SC2016  # the backticks are SKILL.md's markdown, matched literally
+if [ "$(grep -c 'tagged `landing`' "$skill")" -ge 6 ] &&
+   grep -q 'Skip a dispatched bead whose$' "$skill" &&
+   grep -q '`bd show` lists the label `bops:landing` and no assignee' "$skill" &&
+   grep -q 'A held bead that reads so is still$' "$skill"
+then pass
+else fail "SKILL.md: the releases, the heartbeat and the refill pull's check should skip a landing bead, and the check never a held one"; fi
+
+# No actor: BEADS_ACTOR empty and git naming nobody. The read cannot tell whose a bead is, so
+# it does not run, rather than count no bead stranded.
+git_nobody_rs=$(shim git 'exit 1')
+rc=0
+PATH="$git_nobody_rs:$bd_fix:$PATH" FIX=$rsfix/stranded \
+  BD_WANT_LIST="list --label $L --all --limit 0 --json" BEADS_ACTOR='' \
+  "$bl" runstate "$L" >"$out" 2>"$err" || rc=$?
+expect "runstate: no actor is did NOT read" 1 "" \
+  "$(lines 'runstate: no actor (BEADS_ACTOR or git user.name)' "run state did NOT read for $L")"
+
+# Notes lines read before every comment, whatever the comment's time.
+mkbead mixed m-note-first in_progress 'A Teammate' \
+  "$L released: from a note${nl}$O held: another run's entry" \
+  2026-10-15T10:00:00Z "$L claimed: feat/x-m1"
+mkbead mixed m-comment-after in_progress 'A Teammate' \
+  "$L claimed: feat/x-m2${nl}$L dispatched: feat/x-m2 model=inherited" \
+  2026-10-15T07:00:00Z "$L released: by a comment"
+mklist mixed
+run_rs mixed 0 '' runstate "$L"
+expect "runstate: notes first, then comments, so the claimed comment ends a noted release" 0 \
+  "$(lines 'm-note-first in_progress A Teammate claimed' \
+    'm-comment-after in_progress A Teammate claimed,dispatched,released' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=2 stranded=0 running=1 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T10:00:00Z")" ""
+
+# Two claimed spans: only the last counts, but every claimed, dispatched and handed back
+# comment's time feeds the clock.
+mkbead spans s-two in_progress 'A Teammate' '' \
+  2026-10-15T11:00:00Z "$L claimed: feat/x-s1" \
+  2026-10-15T11:01:00Z "$L dispatched: feat/x-s1 model=inherited" \
+  2026-10-15T11:02:00Z "$L handed back: s-two | review not converged" \
+  2026-10-15T11:03:00Z "$L released: review not converged" \
+  2026-10-15T11:04:00Z "$L claimed: feat/x-s2" \
+  2026-10-15T11:05:00Z "$L held: shares a file with !6"
+mklist spans
+run_rs spans 0 '' runstate "$L"
+expect "runstate: two claimed spans, only the last counts" 0 \
+  "$(lines 's-two in_progress A Teammate claimed,held' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=1 stranded=0 running=0 held=1 waiting=1 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T11:04:00Z")" ""
+
+# A held comment listed before the claimed one in the same second is still inside the span.
+mkbead tiebreak tb in_progress 'A Teammate' '' \
+  2026-10-15T12:00:00Z "$L released: an earlier release" \
+  2026-10-15T12:00:05Z "$L held: same second, listed first" \
+  2026-10-15T12:00:05Z "$L claimed: feat/x-tb"
+mklist tiebreak
+run_rs tiebreak 0 '' runstate "$L"
+expect "runstate: a claimed entry sorts first among its second" 0 \
+  "$(lines 'tb in_progress A Teammate claimed,held' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=1 stranded=0 running=0 held=1 waiting=1 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T12:00:05Z")" ""
+
+# progress across three beads: a progress: note, a dispatched comment's time, and a later
+# claimed comment whose created_at is not the fixed-width form, so it is dropped.
+mkbead progress p-a in_progress 'A Teammate' "$L progress: 2026-10-15T13:00:00Z merged MR 4" \
+  2026-10-15T12:00:00Z "$L claimed: feat/x-pa"
+mkbead progress p-b in_progress 'A Teammate' '' \
+  2026-10-15T13:30:00Z "$L dispatched: feat/x-pb model=inherited"
+mkbead progress p-c in_progress 'A Teammate' '' \
+  '2026-10-15 14:00:00' "$L claimed: feat/x-pc" \
+  2026-10-15T13:10:00Z "$L progress: 2026-10-15T13:20:00Z merged MR 5" \
+  2026-10-15T15:00:00Z "$L held: a held comment's time is no progress"
+mklist progress
+run_rs progress 0 '' runstate "$L"
+expect "runstate: progress is the latest across three beads" 0 \
+  "$(lines 'p-a in_progress A Teammate claimed' 'p-b in_progress A Teammate dispatched' \
+    'p-c in_progress A Teammate claimed,held' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=2 stranded=0 running=1 held=1 waiting=1 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T13:30:00Z")" ""
+
+# A progress: entry whose first word is not the fixed-width time is dropped, as ctimes drops a
+# created_at of another form: `9999` would otherwise win the max over every real time.
+mkbead progbad pb-a in_progress 'A Teammate' "$L progress: 9999 x" \
+  2026-10-15T12:00:00Z "$L claimed: feat/x-pba" \
+  2026-10-15T12:30:00Z "$L progress: 2026-10-15T12:40:00Z merged MR 6"
+mklist progbad
+run_rs progbad 0 '' runstate "$L"
+expect "runstate: a malformed progress entry is not a time" 0 \
+  "$(lines 'pb-a in_progress A Teammate claimed' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=1 stranded=0 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T12:40:00Z")" ""
+
+# A tab after the time keeps it in the first space-separated word; the whole word, tab and all,
+# would otherwise win the max and reach the summary raw.
+mkbead progtab pt-a in_progress 'A Teammate' '' \
+  2026-10-15T12:00:00Z "$L claimed: feat/x-pta" \
+  2026-10-15T12:30:00Z "$L progress: 2026-10-15T23:00:00Z	merged MR 7"
+mklist progtab
+run_rs progtab 0 '' runstate "$L"
+expect "runstate: a progress entry with a tab is not a time" 0 \
+  "$(lines 'pt-a in_progress A Teammate claimed' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=1 stranded=0 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T12:00:00Z")" ""
+
+# An empty progress: entry has no first word at all: it is dropped, not an error that fails
+# the whole read.
+mkbead progempty pe-a in_progress 'A Teammate' "$L progress: " \
+  2026-10-15T12:00:00Z "$L claimed: feat/x-pea"
+mklist progempty
+run_rs progempty 0 '' runstate "$L"
+expect "runstate: an empty progress entry is dropped, not a failed read" 0 \
+  "$(lines 'pe-a in_progress A Teammate claimed' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=1 stranded=0 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T12:00:00Z")" ""
+
+# A created_at ending in a newline is not the fixed-width form: jq's `$` also matches before a final newline, so it would win the max and split the summary.
+mkbead ctimenl cn-a in_progress 'A Teammate' '' \
+  2026-10-15T12:00:00Z "$L claimed: feat/x-cna" \
+  "2026-10-15T23:00:00Z${nl}" "$L dispatched: feat/x-cna model=inherited"
+mklist ctimenl
+run_rs ctimenl 0 '' runstate "$L"
+expect "runstate: a created_at ending in a newline is not a time" 0 \
+  "$(lines 'cn-a in_progress A Teammate claimed,dispatched' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=1 stranded=0 running=1 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T12:00:00Z")" ""
+
+# Two settled entries that differ read as bad, never as either one.
+mkbead settled st-a in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L settled: cap=2 limit=4"
+mkbead settled st-b in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L settled: cap=3 limit=6"
+mklist settled
+run_rs settled 0 '' runstate "$L"
+expect "runstate: two settled entries that differ read cap=bad" 0 \
+  "$(lines 'st-a in_progress A Teammate stranded' 'st-b in_progress A Teammate stranded' \
+    "run=$L cap=bad limit=bad topic=bad parent=bad claimed=0 stranded=2 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=none")" ""
+
+# --label's topic label rides in the settled entry as label=<name>, so a compacted run reads
+# it back. With no label= field the entry reads topic=-,
+# which no label can be, since a topic label cannot start with `-`.
+mkbead topic tp-a in_progress 'A Teammate' '' \
+  2026-10-15T09:00:00Z "$L settled: cap=2 limit=4 label=okta" \
+  2026-10-15T09:00:01Z "$L claimed: feat/x-tpa"
+mklist topic
+run_rs topic 0 '' runstate "$L"
+expect "runstate: a settled entry's label= field reads as topic=" 0 \
+  "$(lines 'tp-a in_progress A Teammate claimed' \
+    "run=$L cap=2 limit=4 topic=okta parent=- claimed=1 stranded=0 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T09:00:01Z")" ""
+
+# Every shape --label accepts reads back whole: digits, a hyphen, one character, a trailing
+# hyphen, and capitals, as bd labels can hold them.
+n=0
+for v in team-2 0ps a okta- Okta SSO O Okta-2; do
+  n=$((n + 1))
+  mkbead "topicok$n" to-a in_progress 'A Teammate' '' \
+    2026-10-15T09:00:00Z "$L settled: cap=2 limit=4 label=$v"
+  mklist "topicok$n"
+  run_rs "topicok$n" 0 '' runstate "$L"
+  expect "runstate: settled with label=$v reads topic=$v" 0 \
+    "$(lines 'to-a in_progress A Teammate stranded' \
+      "run=$L cap=2 limit=4 topic=$v parent=- claimed=0 stranded=1 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=none")" ""
+done
+
+# Identical copies on two beads merge into one entry, topic included.
+mkbead topicsame ts-a in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L settled: cap=2 limit=4 label=okta"
+mkbead topicsame ts-b in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L settled: cap=2 limit=4 label=okta"
+mklist topicsame
+run_rs topicsame 0 '' runstate "$L"
+expect "runstate: identical settled entries with a topic read as one" 0 \
+  "$(lines 'ts-a in_progress A Teammate stranded' 'ts-b in_progress A Teammate stranded' \
+    "run=$L cap=2 limit=4 topic=okta parent=- claimed=0 stranded=2 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=none")" ""
+
+# Two settled entries that differ only in the topic read as bad, never as either topic.
+mkbead topic2 t2-a in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L settled: cap=2 limit=4 label=okta"
+mkbead topic2 t2-b in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L settled: cap=2 limit=4"
+mklist topic2
+run_rs topic2 0 '' runstate "$L"
+expect "runstate: settled entries that differ only in the topic read cap=bad" 0 \
+  "$(lines 't2-a in_progress A Teammate stranded' 't2-b in_progress A Teammate stranded' \
+    "run=$L cap=bad limit=bad topic=bad parent=bad claimed=0 stranded=2 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=none")" ""
+
+# The match is case-sensitive, so two settled entries that differ only in the topic's case are
+# two values and read as bad, never folded into one.
+mkbead topiccase tc-a in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L settled: cap=2 limit=4 label=Okta"
+mkbead topiccase tc-b in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L settled: cap=2 limit=4 label=okta"
+mklist topiccase
+run_rs topiccase 0 '' runstate "$L"
+expect "runstate: settled entries that differ only in the topic's case read cap=bad" 0 \
+  "$(lines 'tc-a in_progress A Teammate stranded' 'tc-b in_progress A Teammate stranded' \
+    "run=$L cap=bad limit=bad topic=bad parent=bad claimed=0 stranded=2 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=none")" ""
+
+# A label= value outside --label's shape, `^[A-Za-z0-9][A-Za-z0-9-]*$`, or anything after it,
+# makes the whole entry bad: never a topic read part-way, and never one that could forge a field.
+n=0
+for v in 'label=-okta' 'label=-Okta' 'label=' 'label=ok:ta' 'label=ok.ta' 'label=ok,ta' \
+         'label=ok*' 'label=okta extra' \
+         'label=okta label=jira' 'label=okta running=9' 'topic=okta' 'label=okta ' \
+         ' label=okta' 'label=okta	' "$(printf 'label=Ok\303\251ta')" \
+         "$(printf 'label=\303\211kta')"; do
+  n=$((n + 1))
+  mkbead "topicbad$n" tb-a in_progress 'A Teammate' '' \
+    2026-10-15T09:00:00Z "$L settled: cap=2 limit=4 $v"
+  mklist "topicbad$n"
+  run_rs "topicbad$n" 0 '' runstate "$L"
+  expect "runstate: settled with '$v' reads cap=bad" 0 \
+    "$(lines 'tb-a in_progress A Teammate stranded' \
+      "run=$L cap=bad limit=bad topic=bad parent=bad claimed=0 stranded=1 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=none")" ""
+done
+
+# --parent's epic rides in the settled entry the same way, as parent=<id> after any label=,
+# and reads back as parent=<id>, or parent=- where the run gave none; no bead ID can be `-`.
+n=0
+for c in 'parent=dc-epic|-|dc-epic' 'parent=A1|-|A1' 'parent=dc-x_y.2|-|dc-x_y.2' \
+         'label=okta parent=dc-epic.1|okta|dc-epic.1'; do
+  n=$((n + 1))
+  v=${c%%|*}
+  rest=${c#*|}
+  t=${rest%%|*}
+  p=${rest#*|}
+  mkbead "parentok$n" pa-a in_progress 'A Teammate' '' \
+    2026-10-15T09:00:00Z "$L settled: cap=2 limit=4 $v"
+  mklist "parentok$n"
+  run_rs "parentok$n" 0 '' runstate "$L"
+  expect "runstate: settled with '$v' reads topic=$t parent=$p" 0 \
+    "$(lines 'pa-a in_progress A Teammate stranded' \
+      "run=$L cap=2 limit=4 topic=$t parent=$p claimed=0 stranded=1 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=none")" ""
+done
+
+# A parent= value off a bead ID's shape, a second one, one before label=, or anything after
+# it makes the whole entry bad, as a bad label= does.
+n=0
+for v in 'parent=' 'parent=-x' 'parent=.x' 'parent=dc:epic' 'parent=dc-epic extra' \
+         'parent=a parent=b' 'parent=dc-epic label=okta' 'parent=dc-epic ' \
+         'parent=dc-epic	' 'parent=dc-epic running=9' 'parent=dc/epic'; do
+  n=$((n + 1))
+  mkbead "parentbad$n" pb-a in_progress 'A Teammate' '' \
+    2026-10-15T09:00:00Z "$L settled: cap=2 limit=4 $v"
+  mklist "parentbad$n"
+  run_rs "parentbad$n" 0 '' runstate "$L"
+  expect "runstate: settled with '$v' reads cap=bad" 0 \
+    "$(lines 'pb-a in_progress A Teammate stranded' \
+      "run=$L cap=bad limit=bad topic=bad parent=bad claimed=0 stranded=1 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=none")" ""
+done
+
+# mrlistfail: the run of `mr-list:` comments, newest first by
+# created_at across the run's beads, that do not read `ran`, whatever each bead's outcome. The
+# beads are made out of time order, so bead order cannot stand in for it; another run's entry and
+# a note line, which has no time, are not counted; `maybe` is not `ran`, so it counts.
+mkbead mrlist md in_progress 'A Teammate' '' \
+  2026-10-15T09:30:00Z "$L claimed: feat/x-md" \
+  2026-10-15T09:30:10Z "$L mr-list: maybe" \
+  2026-10-15T09:30:11Z "$L stale: worktree refs/heads/feat/x-md; sources that did not run: mr-list" \
+  2026-10-15T09:40:00Z "$O mr-list: ran"
+mkbead mrlist ma in_progress 'A Teammate' '' \
+  2026-10-15T09:00:00Z "$L claimed: feat/x-ma" \
+  2026-10-15T09:00:10Z "$L mr-list: failed" \
+  2026-10-15T09:00:11Z "$L stale: remote refs/heads/feat/x-ma; sources that did not run: mr-list"
+mkbead mrlist mb in_progress 'A Teammate' '' \
+  2026-10-15T09:10:00Z "$L claimed: feat/x-mb" \
+  2026-10-15T09:10:10Z "$L mr-list: ran" \
+  2026-10-15T09:10:11Z "$L dispatched: feat/x-mb model=inherited"
+mkbead mrlist mc open '' "$L mr-list: ran" \
+  2026-10-15T09:20:00Z "$L claimed: feat/x-mc" \
+  2026-10-15T09:20:10Z "$L mr-list: failed" \
+  2026-10-15T09:20:11Z "$L released: stale check did not run: mr-list, no error line"
+mklist mrlist
+run_rs mrlist 0 '' runstate "$L"
+expect "runstate: mrlistfail counts mr-list failures across beads, stale ones included" 0 \
+  "$(lines 'md in_progress A Teammate claimed,stale' 'ma in_progress A Teammate claimed,stale' \
+    'mb in_progress A Teammate claimed,dispatched' 'mc open - claimed,released' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=4 stranded=0 running=1 held=0 waiting=0 stale=2 mr=0 needsland=0 raced=0 armed=0 mrlistfail=2 stopped=no progress=2026-10-15T09:30:00Z")" ""
+
+# The newest mr-list: entry reading ran ends the run of failures at zero.
+mkbead mrran ra in_progress 'A Teammate' '' 2026-10-15T10:00:10Z "$L mr-list: failed"
+mkbead mrran rb in_progress 'A Teammate' '' 2026-10-15T10:10:10Z "$L mr-list: failed"
+mkbead mrran rc in_progress 'A Teammate' '' 2026-10-15T10:20:10Z "$L mr-list: ran"
+mklist mrran
+run_rs mrran 0 '' runstate "$L"
+expect "runstate: an mr-list ran entry resets mrlistfail" 0 \
+  "$(lines 'ra in_progress A Teammate stranded' 'rb in_progress A Teammate stranded' \
+    'rc in_progress A Teammate stranded' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=0 stranded=3 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=none")" ""
+
+# A misspelt entry is not skipped: `mr-list:failed` and a bare `mr-list:` count as failed, and
+# `ran` with a trailing blank, as entry writes a newline, still reads as ran.
+mkbead mrodd oa in_progress 'A Teammate' '' 2026-10-15T10:00:10Z "$L mr-list: ran "
+mkbead mrodd ob in_progress 'A Teammate' '' 2026-10-15T10:10:10Z "$L mr-list:failed"
+mkbead mrodd oc in_progress 'A Teammate' '' 2026-10-15T10:20:10Z "$L mr-list:"
+mklist mrodd
+run_rs mrodd 0 '' runstate "$L"
+expect "runstate: a misspelt mr-list entry counts as failed, a blank after ran does not" 0 \
+  "$(lines 'oa in_progress A Teammate stranded' 'ob in_progress A Teammate stranded' \
+    'oc in_progress A Teammate stranded' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=0 stranded=3 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=2 stopped=no progress=none")" ""
+
+mklist empty
+run_rs empty 0 '' runstate "$L"
+expect "runstate: a run with no beads prints the summary with zeros" 0 \
+  "run=$L cap=none limit=none topic=none parent=none claimed=0 stranded=0 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=none" ""
+
+run_rs tags 1 '' runstate "$L"
+expect "runstate: a failing bd list is did NOT read" 1 "" \
+  "$(lines 'bd: list broke' "run state did NOT read for $L")"
+run_rs tags 0 t-held runstate "$L"
+expect "runstate: bd show failing for one ID is did NOT read, not a partial answer" 1 "" \
+  "$(lines 'bd: show broke on t-held' "run state did NOT read for $L")"
+# bd list's and bd show's stderr, in bd_fetch, is relayed cleaned, so a CR or an escape in it
+# prints as `?`, for runstate, merge-read, closed-mrs and other-runs.
+BD_ERR_TAIL=$(printf ' x\033[2K\ry\033]0;t\007')
+export BD_ERR_TAIL
+run_rs tags 1 '' runstate "$L"
+expect "runstate: bd list's stderr is cleaned" 1 "" \
+  "$(lines 'bd: list broke x?[2K?y?]0;t?' "run state did NOT read for $L")"
+run_rs tags 0 t-held runstate "$L"
+expect "runstate: bd show's stderr is cleaned" 1 "" \
+  "$(lines 'bd: show broke on t-held x?[2K?y?]0;t?' "run state did NOT read for $L")"
+unset BD_ERR_TAIL
+mkbead gone t-here in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L claimed: feat/x-here"
+mklist gone t-gone
+run_rs gone 0 '' runstate "$L"
+expect "runstate: bd show leaving out a listed bead is did NOT read" 1 "" \
+  "run state did NOT read for $L"
+run_rs tags 0 '' runstate 'loop-run:20261015T120000Z-42x'
+expect "runstate: a malformed label is did NOT read" 1 "" \
+  "$(lines 'run label is empty or malformed' 'run state did NOT read for ')"
+
+# The assignee is ledger text anyone with access can set: a newline, a backslash and separator and direction characters in it each print as `?`, so it
+# cannot forge a bead line or a summary line. This departs from the inline block, which
+# printed it raw. The characters, in order: U+2028, U+202E, U+2066, U+200E, U+061C.
+mkbead forged f-a in_progress \
+  "Mal${nl}run=$L cap=9 limit=9\\n$(printf '\342\200\250\342\200\256\342\201\246\342\200\216\330\234') Q" '' \
+  2026-10-15T09:00:00Z "$L claimed: feat/x-fa"
+mklist forged
+run_rs forged 0 '' runstate "$L"
+expect "runstate: control, separator and direction characters in the assignee cannot forge a line" 0 \
+  "$(lines "f-a in_progress Mal?run=$L cap=9 limit=9?n????? Q claimed" \
+    "run=$L cap=none limit=none topic=none parent=none claimed=1 stranded=0 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T09:00:00Z")" ""
+
+# bd_fetch fails the whole read on any listed id not of a bead ID's shape, before xargs reads it, so a listed id cannot reach bd show rewritten or reach the
+# line at all. xargs strips quotes: a listed f-"q" reached bd show as f-q, which answered for
+# a bead without the label, the counts matched, and the read printed it. An id starting with
+# `-` reached bd show as a flag. BusyBox xargs splits on a carriage return,
+# where macOS xargs does not, so an id holding one read differently on the two platforms. A
+# newline makes the id two lines; an escape and U+2028 could drive a terminal or split the
+# line. Each is did NOT read, with bd show never asked, on both platforms. The id still prints
+# through clean behind this check.
+shape_err="bd list's answer is not one list of IDs of a bead ID's shape"
+mkbead forgedq 'f-q' in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L claimed: feat/x-fq"
+list_of "$rsfix/forgedq" 'f-"q"'
+mkbead forgeddash '-r' in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L claimed: feat/x-r"
+# Written by hand, not by list_of, so jq never sees -r as an argument of its own.
+printf '[{"id":"-r","status":"in_progress"}]\n' >"$rsfix/forgeddash/list.json"
+mkbead forgedcr "f-e$(printf '\r')x" in_progress 'A Teammate' '' \
+  2026-10-15T09:00:00Z "$L claimed: feat/x-fe"
+mklist forgedcr
+mkbead forgednl "f-d${nl}x" in_progress 'A Teammate' '' \
+  2026-10-15T09:00:00Z "$L claimed: feat/x-fd"
+list_of "$rsfix/forgednl" "f-d${nl}x"
+mkbead forgedid "f-b$(printf '\033\342\200\250')x" in_progress 'A Teammate' '' \
+  2026-10-15T09:00:00Z "$L claimed: feat/x-fb"
+mklist forgedid
+for c in 'forgedq:a quoted' 'forgeddash:a leading-dash' 'forgedcr:a carriage-return' \
+         'forgednl:a newline' 'forgedid:an escape and U+2028'; do
+  # `*`: any bd show call fails with a stderr line of its own, so the exact stderr below pins
+  # that the shape check stopped the read before bd show was asked.
+  run_rs "${c%%:*}" 0 '*' runstate "$L"
+  expect "runstate: ${c#*:} id in the list is did NOT read, not a forged or swapped line" 1 "" \
+    "$(lines "$shape_err" "run state did NOT read for $L")"
+done
+# Three more, each written as list.json by hand. A NUL inside an id: the shell's read drops it
+# and xargs cuts at it, so without jq's own shape test f-1<NUL>x passed as f-1x and reached bd
+# show as f-1. An id that is not a string: jq -r would print 7 as an id of
+# shape. A list that is not an array: .[] walks an object's values and jq length counts its
+# keys, so the counts matched.
+mkdir -p "$rsfix/forgednul" "$rsfix/forgednum" "$rsfix/forgedobj"
+printf '%s\n' '[{"id":"f-1\u0000x","status":"in_progress"}]' >"$rsfix/forgednul/list.json"
+printf '%s\n' '[{"id":7,"status":"in_progress"}]' >"$rsfix/forgednum/list.json"
+printf '%s\n' '{"a":{"id":"f-1"}}' >"$rsfix/forgedobj/list.json"
+for c in 'forgednul:a NUL inside a listed id' 'forgednum:a listed id that is not a string' \
+         'forgedobj:a list that is not an array'; do
+  run_rs "${c%%:*}" 0 '*' runstate "$L"
+  expect "runstate: ${c#*:} is did NOT read" 1 "" \
+    "$(lines "$shape_err" "run state did NOT read for $L")"
+done
+mkbead forgedst f-c "in_progress${nl}run=$L cap=9 limit=9" 'A Teammate' '' \
+  2026-10-15T09:00:00Z "$L claimed: feat/x-fc"
+mklist forgedst
+run_rs forgedst 0 '' runstate "$L"
+expect "runstate: a newline in the status cannot forge a line" 0 \
+  "$(lines "f-c in_progress?run=$L cap=9 limit=9 A Teammate claimed" \
+    "run=$L cap=none limit=none topic=none parent=none claimed=1 stranded=0 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T09:00:00Z")" ""
+
+# entry: the comment is `<label> <text>`, with newlines and CRs turned into spaces.
+run_en 0 t-a "$L" 'held: waits on !5'
+expect "entry writes the comment and prints entry=0" 0 "entry=0" ""
+if [ "$(cat "$bd_log" 2>/dev/null)" = "<comments><add><t-a><$L held: waits on !5>" ]; then pass
+else fail "entry: bd comments add got $(cat "$bd_log" 2>/dev/null)"; fi
+run_en 0 t-a "$L" "handed back: a${nl}b$(printf '\r')c"
+expect "entry with an embedded newline and CR" 0 "entry=0" ""
+if [ "$(cat "$bd_log" 2>/dev/null)" = "<comments><add><t-a><$L handed back: a b c>" ]; then pass
+else fail "entry: newline and CR not turned into spaces: $(cat "$bd_log" 2>/dev/null)"; fi
+run_en 1 t-a "$L" 'held: x'
+expect "entry with bd comments add failing prints its non-zero status" 0 "entry=1" ""
+run_en 0 '' "$L" 'held: x'
+expect "entry with an empty id does not run" 1 "" "entry did NOT run for "
+run_en 0 t-a "$L" ''
+expect "entry with empty text does not run" 1 "" "entry did NOT run for t-a"
+run_en 0 "$bsv" "$L" ''
+expect "entry: a backslash in the id prints as written" 1 "" \
+  "entry did NOT run for $bsv: id is not a bead ID's shape"
+run_en 0 "$ctlv" "$L" ''
+expect "entry: a control byte in the id prints as ?" 1 "" \
+  "entry did NOT run for $ctlq: id is not a bead ID's shape"
+# An ID that is not a bead ID's shape never reaches bd, as for claim, read-back, has-label and
+# release: one starting with `-` would be read as a flag.
+run_en 0 -x "$L" 'held: x'
+expect "entry: an ID starting with - does not run" 1 "" \
+  "entry did NOT run for -x: id is not a bead ID's shape"
+if [ ! -e "$bd_log" ]; then pass
+else fail "entry with an ID starting with - still called bd: $(cat "$bd_log")"; fi
+run_en 0 "t-a'x" "$L" 'held: x'
+expect "entry: an ID holding a quote does not run" 1 "" \
+  "entry did NOT run for t-a'x: id is not a bead ID's shape"
+if [ ! -e "$bd_log" ]; then pass
+else fail "entry with an ID holding a quote still called bd: $(cat "$bd_log")"; fi
+# A malformed label and an ID of the wrong shape: the label line first, then the shape line.
+run_en 0 -x 'loop-run:20261015T120000Z-42 ' 'held: x'
+expect "entry: a malformed label and an ID starting with - print both lines, label first" 1 "" \
+  "$(lines 'run label is empty or malformed' "entry did NOT run for -x: id is not a bead ID's shape")"
+if [ ! -e "$bd_log" ]; then pass
+else fail "entry with a malformed label and an ID starting with - still called bd: $(cat "$bd_log")"; fi
+run_en 0 t-a 'loop-run:20261015T120000Z-42 ' 'held: x'
+expect "entry with a malformed label does not run" 1 "" \
+  "$(lines 'run label is empty or malformed' 'entry did NOT run for t-a')"
+if [ ! -e "$bd_log" ]; then pass
+else fail "entry with a malformed label still called bd: $(cat "$bd_log")"; fi
+
+# SKILL.md calls both, and carries neither block.
+if grep -q "bin/bead-loop' runstate '" "$skill" && grep -q "bin/bead-loop' entry '" "$skill"
+then pass
+else fail "SKILL.md does not call bead-loop runstate and bead-loop entry"; fi
+# shellcheck disable=SC2016  # the patterns are SKILL.md's text, matched literally
+if grep -q -e 'def ptimes' -e '"$entry" | tr' "$skill"; then
+  fail "SKILL.md still carries a Run state inline block"
+else pass; fi
+
+# ---- source ------------------------------------------------------------------------------------
+# Step 0's check of the skill's own checkout: consumers run whatever the symlink's working tree
+# holds, so a branch switch or an uncommitted edit under skills/ there runs unreviewed code in
+# every repo's loop. The fixture is a clone, so origin/HEAD is set as a real clone sets it.
+# src_run <dir>: the subcommand with the ambient git config kept out, as gx keeps it out.
+src_run() {
+  rc=0
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null "$bl" source "$@" >"$out" 2>"$err" ||
+    rc=$?
+}
+# src_lines <branch> <default> <dirty> <behind> <verdict> [<ahead>]: the six lines it prints;
+# ahead is 0 unless given.
+src_lines() {
+  printf '%s\n' "branch=$1" "default=$2" "dirty=$3" "ahead=${6:-0}" "behind=$4" "source=$5"
+}
+src_up=$work/src-up
+src_co=$work/src-co
+gx init -q "$src_up"
+gx -C "$src_up" symbolic-ref HEAD refs/heads/master
+mkdir -p "$src_up/skills/bead-loop/bin"
+printf '%s\n' one >"$src_up/skills/bead-loop/bin/x"
+printf '%s\n' readme >"$src_up/README.md"
+gx -C "$src_up" add -A
+gx -C "$src_up" commit -q -m init
+gx clone -q "$src_up" "$src_co"
+src_run "$src_co/skills/bead-loop"
+expect "source: a clean checkout on the default branch is ok" 0 \
+  "$(src_lines master master 0 0 ok)" ""
+# The argument is <skill dir>; the checkout is the repository it is in, read from its top. A
+# directory outside that checkout's skills/ is refused: the counts read skills/ only, so they
+# would judge code other than what runs (a skill copied into a dotfiles repo, say).
+src_run "$src_co/skills"
+expect "source: skills/ itself reads the same" 0 "$(src_lines master master 0 0 ok)" ""
+src_run "$src_co"
+expect "source: the checkout's top is not a skill dir" 1 "" \
+  "source did NOT run: not under skills/ in its checkout: $src_co"
+# An edit outside skills/ is not what consumers run, so it is not counted.
+printf '%s\n' edited >"$src_co/README.md"
+src_run "$src_co/skills/bead-loop"
+expect "source: an edit outside skills/ is not counted" 0 "$(src_lines master master 0 0 ok)" ""
+gx -C "$src_co" checkout -q -- README.md
+# A tracked edit and an untracked file under skills/ both count, each file once.
+printf '%s\n' two >"$src_co/skills/bead-loop/bin/x"
+mkdir "$src_co/skills/new"
+printf '%s\n' a >"$src_co/skills/new/a"
+printf '%s\n' b >"$src_co/skills/new/b"
+src_run "$src_co/skills/bead-loop"
+expect "source: uncommitted work under skills/ stops" 0 \
+  "$(src_lines master master 3 0 'stop: 3 uncommitted under skills/')" ""
+# Off the default branch, dirty too: both reasons, the branch first.
+gx -C "$src_co" checkout -q -b feat/x
+src_run "$src_co/skills/bead-loop"
+expect "source: off the default branch and dirty gives both reasons" 0 \
+  "$(src_lines feat/x master 3 0 'stop: on feat/x, not master; 3 uncommitted under skills/')" ""
+gx -C "$src_co" checkout -q -- skills
+rm -rf "$src_co/skills/new"
+src_run "$src_co/skills/bead-loop"
+expect "source: off the default branch stops" 0 \
+  "$(src_lines feat/x master 0 0 'stop: on feat/x, not master')" ""
+gx -C "$src_co" checkout -q --detach master
+src_run "$src_co/skills/bead-loop"
+expect "source: a detached HEAD stops" 0 \
+  "$(src_lines '(detached)' master 0 0 'stop: on (detached), not master')" ""
+gx -C "$src_co" checkout -q master
+# Behind is read from the last fetch, and the subcommand never fetches: a commit upstream is not
+# seen until a fetch brings it, and then it is a warning, not a stop.
+printf '%s\n' three >"$src_up/README.md"
+gx -C "$src_up" commit -q -am up
+src_run "$src_co/skills/bead-loop"
+expect "source: an upstream commit not yet fetched is not seen" 0 \
+  "$(src_lines master master 0 0 ok)" ""
+gx -C "$src_co" fetch -q
+src_run "$src_co/skills/bead-loop"
+expect "source: behind origin's default branch warns" 0 \
+  "$(src_lines master master 0 1 'behind 1')" ""
+# A local commit under skills/ on the default branch is unreviewed code too, though the branch
+# name matches and the tree is clean: a stop, whatever behind says.
+printf '%s\n' local >"$src_co/skills/bead-loop/bin/x"
+gx -C "$src_co" commit -q -am local
+src_run "$src_co/skills/bead-loop"
+expect "source: a local commit under skills/ stops" 0 \
+  "$(src_lines master master 0 1 'stop: 1 local commit(s) under skills/ not on origin/master' 1)" ""
+# One outside skills/ is not what consumers run.
+gx -C "$src_co" reset -q --hard origin/master
+printf '%s\n' local >"$src_co/README.md"
+gx -C "$src_co" commit -q -am local-readme
+src_run "$src_co/skills/bead-loop"
+expect "source: a local commit outside skills/ is not counted" 0 \
+  "$(src_lines master master 0 0 ok)" ""
+gx -C "$src_co" reset -q --hard origin/master
+# A tag named like the branch makes `symbolic-ref --short` print `heads/master`, which would
+# read as off the default branch; the full ref name is read instead.
+gx -C "$src_co" tag master
+src_run "$src_co/skills/bead-loop"
+expect "source: a tag named like the branch still reads the branch" 0 \
+  "$(src_lines master master 0 0 ok)" ""
+gx -C "$src_co" tag -d master >/dev/null
+# origin/HEAD naming a branch whose ref is gone: nothing to compare with, so a stop, not a
+# `behind unknown` warning.
+gx -C "$src_co" update-ref -d refs/remotes/origin/master
+src_run "$src_co/skills/bead-loop"
+expect "source: origin/<default> missing stops" 0 \
+  "$(src_lines master master 0 unknown 'stop: origin/master is missing (git fetch)' unknown)" ""
+gx -C "$src_co" fetch -q
+# A git status that fails is a did-NOT-run, not dirty=0.
+real_git=$(command -v git)
+d=$(shim git "case \"\$*\" in *status*) exit 128 ;; esac; exec '$real_git' \"\$@\"")
+rc=0
+PATH="$d:$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+  "$bl" source "$src_co/skills/bead-loop" >"$out" 2>"$err" || rc=$?
+expect "source: a failed git status did not run" 1 "" "source did NOT run: git status failed"
+# A rev-list that fails is a did-NOT-run too, not ahead= or behind= with no number.
+d=$(shim git "case \"\$*\" in *rev-list*) exit 128 ;; esac; exec '$real_git' \"\$@\"")
+rc=0
+PATH="$d:$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+  "$bl" source "$src_co/skills/bead-loop" >"$out" 2>"$err" || rc=$?
+expect "source: a failed git rev-list did not run" 1 "" "source did NOT run: git rev-list failed"
+# CDPATH does not move a relative argument, or print a path onto stdout: a CDPATH entry holding
+# a non-checkout of the same name would otherwise be the directory read.
+mkdir -p "$work/src-cdpath/src-co/skills/bead-loop"
+rc=0
+(cd "$work" && CDPATH="$work/src-cdpath" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+  "$bl" source src-co/skills/bead-loop >"$out" 2>"$err") || rc=$?
+expect "source: CDPATH is ignored" 0 "$(src_lines master master 0 0 ok)" ""
+# No git call it makes may reach the remote. The shim logs each call's arguments and runs the
+# real git, so a fetch, a pull or a remote update shows in the log.
+real_git=$(command -v git)
+src_log=$work/src-git.log
+: >"$src_log"
+d=$(shim git "printf '%s\\n' \"\$*\" >>'$src_log'; exec '$real_git' \"\$@\"")
+rc=0
+PATH="$d:$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+  "$bl" source "$src_co/skills/bead-loop" >"$out" 2>"$err" || rc=$?
+if [ "$rc" = 0 ] && [ -s "$src_log" ] &&
+   ! grep -qE '(^| )(fetch|pull|ls-remote|remote update|push)( |$)' "$src_log"; then pass
+else fail "source: want git read locally only, got $rc and calls: $(tr '\n' '|' <"$src_log")"; fi
+# origin/HEAD unset: no default branch to compare with, so a stop that names the fix.
+gx -C "$src_co" remote set-head origin -d
+src_run "$src_co/skills/bead-loop"
+expect "source: origin/HEAD unset stops" 0 \
+  "$(src_lines master unknown 0 unknown 'stop: origin/HEAD is unset (git remote set-head origin --auto)' unknown)" ""
+gx -C "$src_co" remote set-head origin master
+src_run "$work/no-such-dir"
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && grep -q '^source did NOT run: ' "$err"; then pass
+else fail "source on a missing directory: want exit 1 and did NOT run, got $rc: $(cat "$err")"; fi
+mkdir "$work/src-plain"
+src_run "$work/src-plain"
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && grep -q '^source did NOT run: ' "$err"; then pass
+else fail "source outside a git checkout: want exit 1 and did NOT run, got $rc: $(cat "$err")"; fi
+run_bl source
+if [ "$rc" = 2 ]; then pass; else fail "source with no argument: want exit 2, got $rc"; fi
+run_bl source a b
+if [ "$rc" = 2 ]; then pass; else fail "source with two arguments: want exit 2, got $rc"; fi
+# SKILL.md calls it in step 0, after version, on the skill dir.
+if grep -q "bin/bead-loop' source '<skill dir>'" "$skill"; then pass
+else fail "SKILL.md does not call bead-loop source on <skill dir>"; fi
+
+# The last line: the entry checks it, so a part that stops early fails rather than losing
+# its remaining cases.
+# shellcheck disable=SC2034  # read by the entry
+bl_part_end=1-step0-and-runstate
