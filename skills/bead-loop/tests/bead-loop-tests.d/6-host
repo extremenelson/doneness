@@ -13,7 +13,7 @@
 # cannot see those assignments, and naming them here keeps SC2154 on for every other lower-case
 # name, so a mistyped one is still caught; shellcheck never reports an upper-case name such as L.
 # A no-op at run time. Add a name here when a new case reads one set elsewhere.
-: "${bl-}" "${ctlq-}" "${ctlv-}" "${err-}" "${out-}" "${work-}" "${bd_fix-}" "${mr_list_args-}" \
+: "${agentdef-}" "${bl-}" "${ctlq-}" "${ctlv-}" "${err-}" "${out-}" "${work-}" "${bd_fix-}" "${mr_list_args-}" \
   "${cm_list_args-}" "${CR-}" "${skill-}"
 
 # ---- host ---------------------------------------------------------------------------------------
@@ -793,11 +793,13 @@ if grep -q "bin/bead-loop' host --protocol '<protocol file>' auth" "$skill" &&
    grep -q 'loop auto-merge: off (GitHub)' "$skill" &&
    grep -q "bin/bead-loop' host view '<n>'" "$skill"; then pass
 else fail "SKILL.md does not call bead-loop host for step 0 and the sweep, or say auto-merge is off on GitHub"; fi
-# The agent prompt's never-merge line and the refused-review-note rules name GitHub's spellings.
+# The agent definition's never-merge line, and the refused-review-note rule there and in step 5,
+# name GitHub's spellings.
 # shellcheck disable=SC2016  # the backticks are markdown, matched literally
-if grep -q 'GitHub, no `gh pr merge`, with or without `--auto`' "$skill" &&
-   [ "$(grep -cE 'GitHub (of )?`bead-loop host note` or `gh pr comment`' "$skill")" = 2 ]
+if grep -q 'GitHub, no `gh pr merge`, with or without `--auto`' "$agentdef" &&
+   grep -qE 'GitHub `bead-loop host note` or `gh pr comment`' "$agentdef" &&
+   grep -qE 'GitHub of `bead-loop host note` or `gh pr comment`' "$skill"
 then pass
-else fail "SKILL.md's never-merge line or its refused-note rules do not name GitHub's spellings"; fi
+else fail "the never-merge line or a refused-note rule does not name GitHub's spellings"; fi
 # shellcheck disable=SC2034  # read by the entry
 bl_part_end=6-host

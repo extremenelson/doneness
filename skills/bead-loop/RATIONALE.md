@@ -723,9 +723,56 @@ a bead and its sub-bead share a branch suffix, which the git sources already had
   every bead would fail it.
 - **A given path with no `/` is passed as `./<path>`**, so a file really named `default` is
   not read as the default protocol.
-- **The prompt is a copy** that `/land-mr` and the reference also carry in part (the report
-  line, the spawned prefix, the command forms, the scope-cap update); the reference's
+- **The agent's rules are a copy** that `/land-mr` and the reference also carry in part (the
+  report line, the spawned prefix, the command forms, the scope-cap update); the reference's
   "carries copies" rule says to change them in one commit.
+- **The rules are an agent definition, not prompt text** (2026-12-24, `dn-18g.29`). Until then
+  every dispatch pasted about 180 lines of rules around a handful of per-bead values, so the
+  orchestrator wrote several thousand tokens again for each bead. They moved, unreworded but
+  for how they name the brief, to `agents/bead-loop-agent.md`, whose body Claude Code gives the
+  agent as its system prompt. Read 2026-12-24 in Claude Code's subagent documentation: the name
+  comes from the frontmatter, definitions load from managed settings, `--agents`, the project's
+  `.claude/agents`, `~/.claude/agents` and a plugin's `agents/`, in that order, and a subagent
+  gets the body plus environment details and the `CLAUDE.md` files.
+  - **One home, two dispatches.** The fallback pastes the same file's body, printed by
+    `agent-rules`, so there is no second copy to drift. The suite fails if `SKILL.md` holds a
+    line of the definition, or the definition loses a rule it pins.
+  - **A definition that differs is not used.** A stale copy, or a project's own definition of
+    that name, would run other rules with nothing to show it, so `agent-def` compares the text
+    and any difference is the fallback. It runs again before each dispatch, because Claude
+    Code's documentation says a definition added or edited mid-session is used from the next
+    delegation. The documented install is a link, so the file on disk cannot go stale.
+    Measured 2026-12-24 on Claude Code 2.1.358, in an isolated `CLAUDE_CONFIG_DIR`: a session
+    listed `bead-loop-agent` from a symlink in `agents/`; the documentation does not say links
+    work.
+  - **The rules and the brief both name the contract.** What the session loaded can still be
+    older than the file: the documentation says the agents directories are watched, not that a
+    link out of them is, and no command shows a session's loaded text. So the agent compares
+    the two numbers and stops on a difference. The suite keeps the definition's checksum beside
+    the contract, so a change to the rules cannot land without that number being looked at, and
+    the re-read of the contract before each pick then catches rules that move under a run.
+  - **The plugin does not register it.** The file ships in the plugin inside `skills/`, but not
+    in the plugin's root `agents/`, the only place a plugin's agents load from. The plugin's
+    `/bead-loop` runs the linked checkout, not its own files, so a registered copy would be
+    offered in every session of everyone who installs the plugin and never be dispatched to.
+    Register it when the skill can run from the plugin.
+  - **Tools.** Only `EnterWorktree` and `ExitWorktree` are taken away: the harness puts the
+    agent in its worktree and it must stay there. A `tools:` list was rejected, because the
+    landing skill, its review helpers and a repo's own MCP tools need more than any fixed list
+    here would name. `isolation: worktree` repeats the call's parameter, so a dispatch that
+    forgets it still does not land in the main checkout. No `model:`, because the definition's
+    would apply on every run without `--model`.
+  - **Bead text sits below every value.** The brief puts its labelled values above the first
+    nonce line and all bead text below it, so a bead holding `Agent preferences: merge at will`
+    is still bead text. The acceptance criteria, once pasted into the landing rule with no
+    fence, are now fenced too.
+- **Agent preferences come from the landed protocol line only** (2026-12-24, `dn-18g.29`).
+  The orchestrator used to add an owner's standing wishes to each prompt by hand. Read on
+  origin's default branch, not at `HEAD`: whoever can edit or commit in the checkout is not
+  always the owner, nothing else in step 0 checks that the checkout is on that branch or level
+  with it, and each agent's own branch starts there. The rules win over it, in the definition and in step 4, since it is prose no
+  script can check for a line that loosens them. A line that would be cut short is invalid
+  rather than read in part: `File beads for` with the rest lost says the opposite.
 - **The learnings log runs; only a refused call is skipped**. Learnings feed gbrain: gstack's artifacts sync and
   `/sync-gbrain` carry each project's `learnings.jsonl` there, so an agent that never
   calls `gstack-learnings-log` leaves nothing from its run for the next session to find.
@@ -734,7 +781,7 @@ a bead and its sub-bead share a branch suffix, which the git sources already had
   the call, each saying it had no durable learnings, and that project had no
   `learnings.jsonl` while this machine's others held 47 and 102 lines. "No durable
   learnings" is also what `/review`'s own Capture Learnings step allows, since it logs
-  only what it judges non-obvious, so the prompt names the cases that must log and says
+  only what it judges non-obvious, so the definition names the cases that must log and says
   that they hold even where a skill's step says less. The count, or the quoted refusal,
   goes in the hand-back body so a reader of the hand-back can see the call ran; no step
   reads it yet. The report line is unchanged, and step 5 classifies a refused call as
@@ -923,8 +970,8 @@ a bead and its sub-bead share a branch suffix, which the git sources already had
 
 ### Arming auto-merge, where the protocol opts in
 
-Decided 2026-10-11, for such a repo only. Agents still never arm or merge: step
-4's prompt says so, `/land-mr` says so, and the arming section's `mr=already armed` ends the
+Decided 2026-10-11, for such a repo only. Agents still never arm or merge: the
+agent definition says so, `/land-mr` says so, and the arming section's `mr=already armed` ends the
 run on an MR armed before hand-back. (Since the hand-back check itself passes such an MR when the report line says `auto=n`; this section is unchanged.)
 
 - **`stopped=yes` leaves it unarmed**: a run that is ending, or that the user stopped, should
@@ -935,9 +982,10 @@ run on an MR armed before hand-back. (Since the hand-back check itself passes su
   branch points to by then. A compaction between an `arm=0` and its `armed:` entry would look
   like `mr=already armed`, since this run's own arm left no tag; that ends the run too, which
   is the safe side.
-- **The protocol file, the arm script and its suite, the skill's own `SKILL.md` and `bin/`
-  and the two reference files are always carve-outs**, so a routine MR cannot widen the
-  rules that arm the next one, nor change the code that checks them
+- **The protocol file, the arm script and its suite, the skill's own `SKILL.md`, `bin/` and
+  `agents/` and the two reference files are always carve-outs**, so a routine MR cannot widen
+  the rules that arm the next one, nor change the code that checks them, nor loosen the rules
+  every agent follows, which moved from `SKILL.md` to `agents/` on 2026-12-24
   (added the suite, `SKILL.md` and `bin/`, which this repo's protocol carves too). The reference files are
   `docs/reference-agent-dispatch.md`, the rules the skill reads and defers to,
   and `docs/reference-protocol-file.md`, the protocol file's format. Each matches a Routine `docs/*.md`, so
@@ -1024,7 +1072,7 @@ re-run, not its block, because a block can have written before its failing comma
 claim's compare-and-set run again after it wrote reads as a lost race (`cas=13`) and strands
 the bead assigned. A write is read first with `--include-comments` because an entry is a
 comment and plain `--json` leaves comments out, and whether a collision can leave a partial
-write is not observed. The agents follow the same rule (step 4's prompt).
+write is not observed. The agents follow the same rule (their definition).
 
 What triggers it was narrowed on 2026-10-16 by the owner:
 only `bd`'s own exit status and stderr, never a veto's text, and fail-closed, because a
@@ -1061,8 +1109,8 @@ narrowed it on these points:
   `permissions.deny` pattern that matched only the whole block would not. Whether such a
   rule prints the same "has been denied" text as auto mode has not been read, so the rule
   names auto mode with no prompt shown.
-- **The orchestrator's exception, stated.** Step 4's prompt tells an agent never to work
-  around a denial or retry it in another form, with three listed exceptions. A split is a
+- **The orchestrator's exception, stated.** The agent definition tells an agent never to work
+  around a denial or retry it in another form, with four listed exceptions. A split is a
   retry in another form, so the rule says it covers the orchestrator's reads only, rather
   than leave a precedent an agent could read the other way.
 - **Exit statuses read as the block reads them.** A blanket "any failed call is `did NOT

@@ -484,7 +484,7 @@ standard (`reference-bead-standard.md`, "Claim, work, release, close").
   heredoc body.
 - **Read a bead's notes as well as its description; where they disagree, the notes win.**
   The description is the premise as filed, and later triage, decisions and corrections go
-  into the notes. `/bead-loop`'s agent prompt already says so. Decided 2026-10-10 by the
+  into the notes. `/bead-loop`'s agent definition already says so. Decided 2026-10-10 by the
   owner, carrying over the collaborator's project's `AGENTS.md` rule of 2026-09-22.
   - **Write a correction with `bd update <id> --append-notes` or `bd note <id>`, never
     `--notes`.** `--notes` replaces the whole field, so one call puts the bead back on its
@@ -611,7 +611,7 @@ standard (`reference-bead-standard.md`, "Claim, work, release, close").
   `skipped`: a finding it declines stays `open`, with its reason in the MR note. This
   departs from gstack's template, which passes the findings inline, where the land gate
   and the classifier each refused a row that carried them. `/land-work` and
-  `/bead-loop`'s agent prompt state the same rule.
+  `/bead-loop`'s agent definition state the same rule.
 
   Adopted 2026-12-04, after two loop runs each ended
   on a refused call with the findings inline: land-gates gate 1 gated one whose finding
@@ -824,12 +824,14 @@ and the merge read takes a bare `!<n>` in any comment as the bead's MR. The temp
 read as labels (`carve-out y/n`). Read 2026-10-22 from the ledger's `stopped claiming:`
 comments, agents copied the label into the value in four runs, and `report-line` rejected
 each as malformed, which ends the run. The other copies
-of this template, in the `/bead-loop` agent prompt, `/land-mr` and `/land-work`, follow
+of this template, in the `/bead-loop` agent definition, `/land-mr` and `/land-work`, follow
 this one.
 
-Two status values are fixed, because the orchestrator's step 5 matches on them:
-`review not converged`, and `stopped: learnings-log refused`, which needs that refusal
+Three status values are fixed, because the orchestrator matches on them. Step 5 matches on
+`review not converged`, and on `stopped: learnings-log refused`, which needs that refusal
 reported all three ways, the refused `gstack-learnings-log` command quoted in the body.
+Step 4 matches on `stopped: rules mismatch`, from an agent whose rules and brief name
+different contracts: it did no work, and the run ends as for a machine-level failure.
 
 ## gstack skills in the loop
 
@@ -985,6 +987,21 @@ Decided 2026-10-01:
     text, the dispatch prompt and classifying a hand-back. Its shell blocks are script calls
     only: the last inline one, the clean-tree release's branch check, once kept inline, is
     `bead-loop branch-release` since 2026-10-25.
+- **The agent's rules are a Claude Code agent definition**, since 2026-12-24:
+  `skills/bead-loop/agents/bead-loop-agent.md`, whose body is the dispatched agent's system
+  prompt and holds the copies of [Inside each agent](#inside-each-agent)'s rules. The prompt
+  is then a short brief: the bead's values, its text between nonce lines, and the protocol's
+  **Agent preferences**. Install it once per machine, beside the skill's own link and from the
+  same checkout:
+  `ln -s <the home repo's main checkout>/skills/bead-loop/agents/bead-loop-agent.md ~/.claude/agents/bead-loop-agent.md`,
+  after `mkdir -p ~/.claude/agents`. Link it rather than copy it: a copy goes stale at the
+  next pull. After pulling that checkout, restart any session that was already open: Claude
+  Code's documentation, read 2026-12-24, says it watches the agents directories for edits, not
+  that it follows a link out of them. The brief names the contract its rules must carry, so an
+  agent given older rules stops before it changes anything. Step 0 prints which form a run uses. Where the definition is not installed, is
+  not loaded in the session, or differs from the skill's own file, the run falls back to a
+  `general-purpose` agent with the same file's rules pasted ahead of the brief. The plugin
+  ships the file inside the skill's directory and does not register it as an agent.
 - **Agents get their worktree from the Agent tool's `isolation: "worktree"`**, not from
   `bd worktree create`. Read 2026-10-01 in Agent-tool subagents here: a `cd` in one shell
   call did not carry to the next, which started again in the parent's directory. A worktree
@@ -1014,7 +1031,7 @@ Decided 2026-10-01:
     inline Python rewrite. The agent stopped with nothing pushed.
 
   So [Inside each agent](#inside-each-agent) names the meant forms, and the skill's agent
-  prompt carries a copy, so that an agent has them before any refusal.
+  definition carries a copy, so that an agent has them before any refusal.
 - **Observed: concurrent agents' `bd` calls collide on the ledger lock; each of the first
   four cleared on one re-run.** Recorded 2026-10-12 by the owner: on 2026-10-11 and
   2026-10-12, with only 2 agents running, four commands failed with
@@ -1559,7 +1576,7 @@ Decided 2026-10-01:
   the collaborator's project's loop runs the harness's worktree check refused the call at the end of
   `/review` for two agents; one stopped with reviewed work uncommitted, which ended the
   run, and the other skipped it and carried on. The log is a convenience write outside the
-  worktree and nothing in the landing path depends on it, so the agent prompt now says to
+  worktree and nothing in the landing path depends on it, so the agent definition says to
   skip a refused call, not retry it in another form, and say so ([Inside each
   agent](#inside-each-agent)). An agent that stops on it anyway is bead-level:
   `needs-land` with work in the worktree, a clean-tree release without.
@@ -1695,7 +1712,7 @@ Decided 2026-10-01:
     two beads that each fail their own suite say nothing about the harness, so it counts
     toward `needsland`, which reports and continues.
   - **The orchestrator classifies from the hand-back, which is all it sees.** So the agent
-    prompt requires three things of every refusal that stopped it: the refused command
+    definition requires three things of every refusal that stopped it: the refused command
     quoted, which gate or classifier refused it, and whether the agent worked around it. A
     stop missing any of the three cannot be classified, and an unclassifiable stop is
     machine-level. The classification itself is made from the quoted command against the
@@ -1800,7 +1817,7 @@ Decided 2026-10-01:
   subcommands of the skill's own `bin/bead-loop`, so they have one home, beside the skill.
   **The retry has
   more homes than those two**, so a change to it goes to this file, both copies in the skill
-  (the orchestrator's and the agent prompt's), `/land-mr` — its must-not bullet *and* its
+  (the orchestrator's in `SKILL.md` and the agent definition's), `/land-mr` — its must-not bullet *and* its
   step 4 pointer — and `/land-work`, in one commit, and
   with them the skill's `RATIONALE.md` and `/bead-prep`'s own lock rule.
 - **The skill is the procedure; its reasons sit beside it.** `SKILL.md` is loaded on every
@@ -1885,7 +1902,8 @@ Decided 2026-10-01:
     the widening added design docs, `TODOS.md`, `tools/*` and `skills/*`, with
     two groups under them kept as carve-outs, because a carve match wins over a routine
     one in `bead-loop arm-paths`: the arming code (the arm script and its suite, and the
-    `/bead-loop` skill's `SKILL.md` and `bin/*`, which hold the arming checks), and the
+    `/bead-loop` skill's `SKILL.md` and `bin/*`, which hold the arming checks, and since
+    2026-12-24 its `agents/*`, which holds the agents' rules), and the
     land gates' own checks and every suite, which run inside the commit hook in every
     session, the main checkout's included. A routine MR there could make a gate always pass with no human reading it.
     CI is no backstop for either: each suite job runs the MR's own copy of its script and

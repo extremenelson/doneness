@@ -12,8 +12,8 @@
 # cannot see those assignments, and naming them here keeps SC2154 on for every other lower-case
 # name, so a mistyped one is still caught; shellcheck never reports an upper-case name such as L.
 # A no-op at run time. Add a name here when a new case reads one set elsewhere.
-: "${bl-}" "${bsv-}" "${ctlq-}" "${ctlv-}" "${err-}" "${git_nobody-}" "${me_cl-}" "${nl-}" \
-  "${out-}" "${rawq-}" "${rawv-}" "${realgit-}" "${root-}" "${skill-}" "${work-}"
+: "${agentdef-}" "${bl-}" "${bsv-}" "${ctlq-}" "${ctlv-}" "${err-}" "${git_nobody-}" \
+  "${me_cl-}" "${nl-}" "${out-}" "${rawq-}" "${rawv-}" "${realgit-}" "${root-}" "${skill-}" "${work-}"
 
 # ---- bops-refresh -----------------------------------------------------------------------------
 # The heartbeat's bops lock refresh: one `bops stale` read, across every machine, for
@@ -1607,11 +1607,12 @@ for refp in docs/reference-agent-dispatch.md \
   if grep -q -E "Add to .--carve., always,.*$refp.*One call on its own" "$armfold"; then pass
   else fail "SKILL.md's arming section does not always carve $refp"; fi
 done
-# The arming code is in the always-carve set too: the skill's own SKILL.md and bin/, and the arm
+# The arming code is in the always-carve set too: the skill's own SKILL.md, bin/ and agents/,
+# which holds every rule a dispatched agent follows, and the arm
 # script's suite, through the script path cut at its extension with `*` after it. A protocol may
 # carve them itself, but the set is what still holds where a routine MR has dropped them from
 # its Carve-out paths line.
-for refp in 'skills/bead-loop/SKILL[.]md' 'skills/bead-loop/bin/[*]' \
+for refp in 'skills/bead-loop/SKILL[.]md' 'skills/bead-loop/bin/[*]' 'skills/bead-loop/agents/[*]' \
             'with .[*]. after it, +which +takes +in +its +suite'; do
   if grep -q -E "Add to .--carve., always,.*$refp.*One call on its own" "$armfold"; then pass
   else fail "SKILL.md's arming section does not always carve $refp"; fi
@@ -1700,7 +1701,7 @@ if refpin "$skill" '^### Arming auto-merge' '^## ' \
      "each line's globs from its label's own line only"; then pass
 else fail "SKILL.md's step 6 does not say how a wrapped path line is read"; fi
 
-# The dispatch prompt tells each agent to count every finding in its gstack-review-log row,
+# The agent definition tells each agent to count every finding in its gstack-review-log row,
 # because the classifier refuses gstack's template row, `clean` with 0 beside CRITICAL
 # auto-fixed findings, and that refusal ends the run.
 # It passes the findings by file, outside the worktree, with no finding text and none of
@@ -1708,7 +1709,7 @@ else fail "SKILL.md's step 6 does not say how a wrapped path line is read"; fi
 # and refused, and a claimed derived value that disagrees is rejected. The same rule is
 # pinned in the reference's "Inside each agent" bullet, so the two copies cannot drift apart.
 refpin_rowrule() {
-  refpin "$1" "${2:-^## 4[.] Dispatch}" "${3:-^## 5[.] }" \
+  refpin "$1" "${2:-^# Loop agent rules}" "${3:-^Hand back with exactly one final line}" \
     "In the \`gstack-review-log\` row, count every finding, and pass the findings with \`--findings <file>\`, a file you write with the Write tool under \`/tmp\`, outside the worktree," \
     "Pass it even when there are no findings, as an empty file of zero bytes, not \`{}\` or a blank line." \
     "and on a gate finding its \`gate\` and \`gate_id\`, which the logger reads to keep a spawned session's gate finding open; no summary, path or other finding text, and no advisory finding, which stays in the review's output. \`action\` is \`auto-fixed\` or \`open\`." \
@@ -1716,16 +1717,16 @@ refpin_rowrule() {
     "\`issues_found\` is the number of findings, auto-fixed ones included, and \`status\` is \`issues_open\` while any finding is \`open\` and \`clean\` once none is;" \
     "a spawned session never marks one \`skipped\`: a finding it declines stays \`open\`, with its reason in the MR note."
 }
-if refpin_rowrule "$skill"; then pass
-else fail "SKILL.md's agent prompt lost its review-row counting rule"; fi
+if refpin_rowrule "$agentdef"; then pass
+else fail "the agent definition lost its review-row counting rule"; fi
 for c in 's/auto-fixed ones included,/auto-fixed ones excluded,/' \
          's/outside the worktree,$/inside the worktree,/' \
          's/Put no finding text in$/Put the finding text in/' \
          's/as an empty file/with no file/' \
          's/declines stays .open., with/declines is skipped, with/'; do
-  if ! sed -e "$c" "$skill" >"$rp_copy"; then
+  if ! sed -e "$c" "$agentdef" >"$rp_copy"; then
     fail "rowrule mutation did not run: $c"
-  elif cmp -s "$skill" "$rp_copy"; then
+  elif cmp -s "$agentdef" "$rp_copy"; then
     fail "rowrule mutation changed nothing: $c"
   elif refpin_rowrule "$rp_copy"; then
     fail "refpin_rowrule passed on a mutated copy: $c"
@@ -1734,7 +1735,7 @@ done
 rr_file=$root/docs/reference-agent-dispatch.md
 rr_from='^- [*][*]Count every finding in the review row' rr_to='^- [*][*]Check a finding against'
 if refpin_rowrule "$rr_file" "$rr_from" "$rr_to"; then pass
-else fail "${rr_file#"$root"/} lost the review-row rule the agent prompt states"; fi
+else fail "${rr_file#"$root"/} lost the review-row rule the agent definition states"; fi
 if ! sed -e 's/as an empty file/with no file/' "$rr_file" >"$rp_copy"; then
   fail "rowrule mutation did not run on ${rr_file#"$root"/}"
 elif cmp -s "$rr_file" "$rp_copy"; then
