@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -28,6 +29,52 @@ func run(ctx context.Context, dir, name string, args ...string) ([]byte, error) 
 // runInput is run with stdin as the command's standard input (none if nil)
 // and env added to its environment.
 func runInput(ctx context.Context, dir string, stdin []byte, env []string, name string, args ...string) ([]byte, error) {
+	cmd, stderr := command(ctx, dir, stdin, env, name, args)
+	out, err := cmd.Output()
+	if cmd.Process != nil {
+		killGroup(cmd) // reap what it left
+	}
+	return out, cmdErr(cmd, err, stderr)
+}
+
+// runStream is runInput for output too large to hold: read is given the
+// command's stdout as it is written, and must read it to its end or return
+// an error, which stops the command and is returned, with its stderr, in
+// place of the command's own; ctx's error is returned in place of both, since
+// a stopped command cuts read's input short. After the command exits, a child
+// that keeps stdout open is waited for until ctx ends (and pipeGrace more, if
+// it left the process group), where runInput stops at pipeGrace: output cut
+// short here must not read as a clean scan.
+func runStream(ctx context.Context, dir string, stdin []byte, read func(io.Reader) error, name string, args ...string) error {
+	cmd, stderr := command(ctx, dir, stdin, nil, name, args)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return cmdErr(cmd, err, stderr)
+	}
+	readErr := read(stdout)
+	if readErr != nil {
+		killGroup(cmd)
+	}
+	err = cmd.Wait()
+	killGroup(cmd) // reap what it left
+	why := strings.TrimSpace(stderr.String())
+	switch {
+	case readErr != nil && ctx.Err() != nil:
+		return cmdErr(cmd, ctx.Err(), stderr)
+	case readErr != nil && why != "":
+		return fmt.Errorf("%w: %s", readErr, why)
+	case readErr != nil:
+		return readErr
+	}
+	return cmdErr(cmd, err, stderr)
+}
+
+// command is the command run, runInput and runStream start, in its own
+// process group, which is killed when ctx ends, with its stderr.
+func command(ctx context.Context, dir string, stdin []byte, env []string, name string, args []string) (*exec.Cmd, *bytes.Buffer) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	if stdin != nil {
@@ -41,12 +88,19 @@ func runInput(ctx context.Context, dir string, stdin []byte, env []string, name 
 	cmd.WaitDelay = pipeGrace
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // reap what it left (ESRCH when none)
+	return cmd, &stderr
+}
+
+// killGroup kills a started command's process group (ESRCH when none).
+func killGroup(cmd *exec.Cmd) {
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+}
+
+// cmdErr is how a command's failure is reported: with its arguments and
+// stderr. A command that exited but left its pipes open did not fail.
+func cmdErr(cmd *exec.Cmd, err error, stderr *bytes.Buffer) error {
+	if err == nil || errors.Is(err, exec.ErrWaitDelay) {
+		return nil
 	}
-	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
-		return out, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
-	}
-	return out, nil
+	return fmt.Errorf("%s: %w: %s", strings.Join(cmd.Args, " "), err, strings.TrimSpace(stderr.String()))
 }

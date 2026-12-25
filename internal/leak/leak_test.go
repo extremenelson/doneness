@@ -1206,6 +1206,15 @@ func TestAutoPush(t *testing.T) {
 	if _, _, err := AutoPush(context.Background(), "/", cfg("", "", true)); err == nil {
 		t.Error("config get failing: want an error")
 	}
+	localFails := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if args[0] == "config" && args[2] == "dolt.local-only" {
+			return nil, errors.New("bd broke")
+		}
+		return []byte(`{"value":"true"}`), nil
+	}
+	if ledger, _, err := AutoPush(context.Background(), "/", localFails); !ledger || err == nil {
+		t.Errorf("only local-only failing: ledger %v err %v; want an error", ledger, err)
+	}
 	bad := func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		if args[0] == "where" {
 			return []byte(`{}`), nil
@@ -1870,7 +1879,7 @@ func TestAutoPushWithoutBd(t *testing.T) {
 }
 
 // TestCommitsRootWithShowRootOff: log.showRoot=false hides a root commit's
-// diff from git show; the scan must not depend on it.
+// diff from git log; the scan must not depend on it.
 func TestCommitsRootWithShowRootOff(t *testing.T) {
 	isolate(t)
 	root, _ := filepath.EvalSymlinks(t.TempDir())
@@ -1947,6 +1956,35 @@ func TestPrePushScanRefsAndTags(t *testing.T) {
 	got, err = PrePushScan(ctx, root, []byte(fmt.Sprintf("refs/heads/main %s refs/heads/main %s\n", head, zero)), nil, d)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("clean push: %v, %v", strs(got), err)
+	}
+}
+
+// TestPrePushScanNestedTags: tags of tags are read down to the commit, each
+// named by 12 digits, and a chain of ten or more is refused, not passed.
+func TestPrePushScanNestedTags(t *testing.T) {
+	root := newRepo(t)
+	d := denylist(t, testList)
+	zero := strings.Repeat("0", 40)
+	target := "HEAD"
+	push := func(n int) ([]Finding, string, error) {
+		name := fmt.Sprintf("n%d", n)
+		gitIn(t, root, "tag", "-a", name, "-m", "release for acme", target)
+		target = name
+		sha := gitIn(t, root, "rev-parse", name)
+		got, err := PrePushScan(context.Background(), root, []byte(fmt.Sprintf("refs/tags/v %s refs/tags/v %s\n", sha, zero)), nil, d)
+		return got, sha, err
+	}
+	for n := 1; n <= 9; n++ {
+		got, sha, err := push(n)
+		if err != nil || len(got) != n {
+			t.Fatalf("%d nested tag(s): %v, %v; want a finding in each", n, strs(got), err)
+		}
+		if want := "tag " + sha[:12]; got[0].Where != want {
+			t.Errorf("finding at %q, want %q", got[0].Where, want)
+		}
+	}
+	if got, _, err := push(10); err == nil {
+		t.Fatalf("10 nested tags passed: %v", strs(got))
 	}
 }
 
@@ -2203,7 +2241,10 @@ func TestCommitsReencodes(t *testing.T) {
 	who := "J M\xfcller <j@example.invalid> 1700000000 +0000" // ISO-8859-1
 	raw := "tree " + tree + "\nparent " + parent + "\nauthor " + who + "\ncommitter " + who + "\nencoding ISO-8859-1\n\nfix\n"
 	sha := hashObject(t, root, "commit", raw)
-	got, err := Commits(context.Background(), root, []string{parent + ".." + sha}, d)
+	// A plain commit after it, so it is not the first one read.
+	plain := "A <a@example.invalid> 1700000001 +0000"
+	next := hashObject(t, root, "commit", "tree "+tree+"\nparent "+sha+"\nauthor "+plain+"\ncommitter "+plain+"\n\nplain\n")
+	got, err := Commits(context.Background(), root, []string{"--topo-order", parent + ".." + next}, d)
 	if err != nil {
 		t.Fatal(err)
 	}

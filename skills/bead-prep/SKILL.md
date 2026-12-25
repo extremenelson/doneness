@@ -51,9 +51,9 @@ skill finds each:
 It also finds two gaps that cost the landed work rather than the width:
 
 7. **No definition of done where review reads it.** `/bead-loop` hands the landing skill
-   the bead's acceptance criteria and notes, which become its `/review` intent, and not
-   the description. A bead whose done-condition sits only in its description lands with a
-   review that checks the diff against nothing.
+   the bead's acceptance criteria and notes, which become its `/review` intent, and of the
+   description only a marked `Done when` or `Acceptance criteria` section, where the field is
+   empty. A bead with neither is never dispatched (the loop's readiness lint, `no-done`).
 8. **No full set of work instructions.** A bead with no scope, no way to verify, an open
    "check whether … if not", or findings it cites but does not carry leaves its agent to
    guess. Step 6's rubric reports each, and Group F tells the filer what to add.
@@ -329,7 +329,7 @@ Report each item; stop if one fails.
   that does not exist, an empty value, any other value, or two such lines: `unknown`, and
   say what the line or lines hold; that stops nothing but step 1.5's release command.
   Print `claim tool: <value>`, and carry it to step 1.5's release command and step 7's
-  item 1.
+  item 1, and to step 6's readiness verdicts.
 - **The topic label**, only where the invocation gave `--label` and the check before step 0
   (Arguments) printed `ok`. One call, `<bp>` as found there, `<blocking>` the protocol's
   Blocking labels comma-separated with no space, or `-` for none, then the label. A
@@ -393,7 +393,7 @@ with the Read tool, in pages with `offset` and `limit` if it is long.
      exit from either stops the skill.
    - **`/bead-loop`'s script**, reached as that skill reaches it:
      `(cd -P ~/.claude/skills/bead-loop && pwd -P)`, the parentheses included, prints
-     `<bl>`, and `'<bl>/bin/bead-loop' version` must print `contract=33`, the output this
+     `<bl>`, and `'<bl>/bin/bead-loop' version` must print `contract=34`, the output this
      step reads. No output, no executable, or another contract: say so, run neither read
      below, and pass `/dev/null` for both files and `--arg drop no` to the last call.
    - **The merge read**. Each row is `id !iid state source-branch head-sha landed-sha
@@ -1785,8 +1785,8 @@ What the outcome test counts:
   bump".
 
 None of these columns predicts that a bead fails in the loop, and none is grounds for a
-label. What they predict is a review with no done-condition to check against, which is what
-Group E fixes.
+label. What they predict is a bead with no done-condition, which Group E fixes: the loop's
+readiness lint never dispatches one with no criteria (the readiness verdicts, below).
 
 The last six columns ask whether the bead carries a full set of work instructions.
 Each column is `-` when
@@ -1856,6 +1856,31 @@ lint read ran** only when `xargs` exited 0, 1 or 123, `lint.err` is empty, and
 `lint-gaps.tsv` has no `unread` row; otherwise say what it showed, and pass
 `--arg linted no` to the rubric below, so its `lint` column reads `?` and lint is no gap.
 
+**The readiness verdicts**, `/bead-loop`'s own, from the script it runs before every claim
+(its "The readiness lint"), so this skill and the loop cannot disagree on what is dispatched.
+It writes nothing. One call, with `<bl>` as step 1.2 found it:
+
+```sh
+xargs '<bl>/bin/bead-loop' lint --shown '<d>/shown.json' < '<d>/keep.txt' > '<d>/verdicts.txt' 2> '<d>/verdicts.err'
+```
+
+With `claim tool: bops` (step 0), add `--bops` after `lint`: it runs `bops lint`, a read, once
+per bead, about half a second each. With `claim tool: unknown`, leave it out and say bops's own
+rules were not checked. Skip the call with no dispatchable bead, as for the lint
+read above, and where step 1.2 found no script or another contract; say so. **It ran** only
+when it exited 0 and `verdicts.txt` holds one `lint <id>=` line per bead in `keep.txt`;
+otherwise say what `verdicts.err` showed, and print no verdict. Each bead has a `fail <id>
+<rule>: <text>` line per blocking rule, a `warn` line per rule that only warns, and then
+`lint <id>=pass`, `=fail <rules>` or `=unknown <why>`. A bead that reads `fail` is one the
+loop skips on every run, though step 4 counted it in the width.
+
+The rubric below is looser on `done` than the verdict: it takes an outcome stated anywhere in
+the text, where `no-done` needs the acceptance-criteria field or a marked section. So a bead
+can read `done` `y` and still fail `no-done`; Group E's draft is what fixes it. Not so for a
+field that holds only a placeholder such as `TBD`: it reads as set, so neither Group E nor
+Group F covers that bead, and the plan says a human must replace the text. Its other
+flags are the verdict's warnings, but for `no-scope`, which here reads the tracked files.
+
 1. **Draft acceptance criteria (Group E)** for each bead marked `no-ac` and `outcome`,
    highest priority first, at most 20 in one run; list the rest under "Not proposed" with
    that reason. Read each whole with `bd show '<id>' --json --include-comments`, one call
@@ -1876,7 +1901,7 @@ lint read ran** only when `xargs` exited 0, 1 or 123, `lint.err` is empty, and
      the draft widens the footprint and the width step 4 printed. The check below
      enforces this one.
    - **Carry the bead's own limits**, a "do not touch" or "leave … alone", as criteria too:
-     the review reads only this field and the notes.
+     once this field is set, the review reads only it and the notes.
    - **Mark it.** End the file with the line
      `(Drafted <date> by the bead prep skill from this bead's own text; edit freely.)`
      It names the skill in two words because the skill's script is tracked as
@@ -2023,7 +2048,7 @@ lint read ran** only when `xargs` exited 0, 1 or 123, `lint.err` is empty, and
 
 5. **Gaps comments (Group F)**, for each dispatchable bead with at least one core gap, so
    its filer knows what to add. A comment, not a label, so the loop still picks the bead
-   (decided 2026-10-29 by the owner). It never edits a
+   (decided 2026-10-29 by the owner), unless its readiness verdict is `fail`. It never edits a
    description, design or notes, and never drafts the instructions themselves. One call
    lists the beads, skipping one that already has a comment starting `Readiness ` and
    holding `(/bead-prep)`, so repeated runs do not stack comments. It joins every array in
@@ -2050,7 +2075,7 @@ lint read ran** only when `xargs` exited 0, 1 or 123, `lint.err` is empty, and
 
    | Gap | In `<items>` | Its line |
    |---|---|---|
-   | `no-outcome` | a definition of done | `- Done: add acceptance criteria, or state the outcome a review can check the diff against.` |
+   | `no-outcome` | a definition of done | `- Done: fill in the acceptance criteria, or add a "Done when" section to the description; the loop never dispatches a bead with neither.` |
    | `no-scope` | the scope | `- Scope: name the files or sections that change, as "Work: in <path>" or "only <section> changes".` |
    | `no-verify` | a verification | `- Verify: name a command and its expected result, or the gate or suite that must pass.` |
    | `open-conditional` | an owner decision | `- Decision: record the owner's dated choice for the "check whether", "if not", "if so" or "either … or" item, or reword it as one instruction.` |
@@ -2214,7 +2239,11 @@ proposals, and item 1 says every write is held.
    after it, with neither on a `bd` older than 1.3.2; then the `unjudged` and `unread`
    lines, which with `--label` name each chain edge whose stale-chain was not judged.
    They are not a group either: nothing below applies them, and a human runs each.
-7. **Readiness gaps**, per bead with its flags, for a human, then the **rubric table**,
+7. **The readiness verdicts** from `verdicts.txt` (step 6): how many beads pass, then each
+   bead that reads `fail` or `unknown` with its `fail` lines, saying the loop never
+   dispatches it as it stands and whether Group E, Group F or neither covers it, then the
+   `warn` lines by rule, with a count and the IDs; or that the call did not run, and why. Then the
+   **readiness gaps**, per bead with its flags, for a human, then the **rubric table**,
    one row per dispatchable bead from `rubric.tsv` (step 6.4), with columns `id`, `done`,
    `scope`, `verify`, `limits`, `self-contained`, `open-conditional`, `lint` and its core
    gaps, and whether the lint read ran; then the beads too large to screen, with the

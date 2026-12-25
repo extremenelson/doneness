@@ -12,7 +12,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 )
 
 // Shell context around a command word, for the loose publish regex: the
@@ -112,8 +114,13 @@ func PublishTarget(command, cwd string) (string, bool) {
 	if m == nil {
 		return "", false
 	}
-	// Past the shape's own -C, no flag may move the push elsewhere.
-	if len(ledgerFlagRE.FindAllString(command, -1)) > countSet(m[2], m[3]) {
+	// Past the shape's own -C (bd's or bops's, never both), no flag may move
+	// the push elsewhere.
+	allowed := 0
+	if m[2] != "" || m[3] != "" {
+		allowed = 1
+	}
+	if len(ledgerFlagRE.FindAllString(command, -1)) > allowed {
 		return "", false
 	}
 	dir := cwd
@@ -134,16 +141,6 @@ func PublishTarget(command, cwd string) (string, bool) {
 		dir = next
 	}
 	return dir, true
-}
-
-func countSet(ss ...string) int {
-	n := 0
-	for _, s := range ss {
-		if s != "" {
-			n++
-		}
-	}
-	return n
 }
 
 // beadsVarRE is a BEADS_ variable being set, in any position (BEADS_DIR=x
@@ -316,12 +313,9 @@ func chdirFlag(w string, afterSudo bool) bool {
 func LedgerDirs(command, cwd string) ([]string, bool) {
 	dirs, cur := []string{cwd}, cwd
 	add := func(d string) {
-		for _, x := range dirs {
-			if x == d {
-				return
-			}
+		if !slices.Contains(dirs, d) {
+			dirs = append(dirs, d)
 		}
-		dirs = append(dirs, d)
 	}
 	if shellWithOptions(command) {
 		return nil, false
@@ -451,6 +445,11 @@ func resolve(dir, p string) (string, bool) {
 // for the guard to see. A directory that does not exist (fs.ErrNotExist),
 // one with no beads ledger, and a machine without bd all report ledger=false
 // and no error; any other failure is an error, and the guard blocks.
+//
+// The two settings are read at once, since the hook reads them before every
+// bd command, but only where there is a ledger. Both reads are left to end,
+// and their answers are judged in a fixed order, so which one ends first
+// changes nothing.
 func AutoPush(ctx context.Context, dir string, bd BdRunner) (ledger, off bool, err error) {
 	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 		return false, false, nil // nothing there yet: no ledger to push
@@ -486,13 +485,21 @@ func AutoPush(ctx context.Context, dir string, bd BdRunner) (ledger, off bool, e
 		}
 		return strings.ToLower(strings.TrimSpace(str)), nil
 	}
+	var local string
+	var localErr error
+	var reading sync.WaitGroup
+	reading.Add(1)
+	go func() {
+		defer reading.Done()
+		local, localErr = get("dolt.local-only")
+	}()
 	push, err := get("dolt.auto-push")
+	reading.Wait()
 	if err != nil {
 		return true, false, err
 	}
-	local, err := get("dolt.local-only")
-	if err != nil {
-		return true, false, err
+	if localErr != nil {
+		return true, false, localErr
 	}
 	off = push == "false" || push == "0" || push == "no" || push == "off" ||
 		local == "true" || local == "1" || local == "yes" || local == "on"

@@ -264,7 +264,8 @@ and file each follow-up kept from step 3 with `bd create`, adding `--labels spec
 to one whose fix is a choice the owner has not made. A comment, not a note: two
 machines that each append a note to one bead before syncing stop the later one's pull and
 push with a merge conflict, and two comments merge.
-From a worktree-isolated agent, give each its description in a file with
+Give each follow-up a `## Done when` section, since `/bead-loop` never dispatches a bead with
+no acceptance criteria. From a worktree-isolated agent, give each its description in a file with
 `--body-file <path>`, never inline with `-d` or
 `--description`; the form is under "Use the forms the harness can check" in the shared
 reference's [Inside each agent](../../docs/reference-agent-dispatch.md#inside-each-agent). Then run `bd dolt push`: `dolt.auto-push`

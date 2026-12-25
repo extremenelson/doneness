@@ -344,9 +344,11 @@ The costs were accepted with the decision:
 - **Screen before claiming, claim before dispatch.** Never dispatch a bead that is claimed
   by, or assigned to, someone else. The orchestrator lists the candidates with the command
   [above](#dispatch-labels), which skips both, screens them against the protocol's blocking
-  labels, against what `not-slingable` or `spec-blocked` describes when the label is
-  missing, and against the carve-outs where they block dispatch, and claims the first that
-  passes by ID. Then it runs
+  labels, against the skill's readiness lint, against what `not-slingable` or `spec-blocked`
+  describes when the label is missing, and against the carve-outs where they block dispatch,
+  and claims the first that passes by ID. The lint is a script call, `bead-loop lint`: a bead
+  with no acceptance criteria fails it, is never dispatched, and is reported as a skip with
+  the rule it failed. Then it runs
   the stale check
   on the bead it claimed: is it already on `origin`, in an open MR, or in a worktree? If it
   is, do not release it, because an open unassigned bead is the next pick. Leave it
@@ -537,7 +539,8 @@ standard (`reference-bead-standard.md`, "Claim, work, release, close").
   - File a follow-up bead with its description in a file, not inline. What to write in
     that file is the bead standard's description skeleton
     (`reference-bead-standard.md`, "The description skeleton, and an example"), and its
-    other rules for a follow-up are in its "Follow-ups".
+    other rules for a follow-up are in its "Follow-ups". Give it a `## Done when` section:
+    the loop never dispatches a bead with no acceptance criteria.
     Write the text with the Write tool to `/tmp/<id>-followup-<slug>.md`, run
     `bd create --title '<title>' --type <type> --priority <n>
     --deps discovered-from:<id> --body-file <path>`, then
@@ -2234,7 +2237,8 @@ candidates:
   core gap (no definition of done, no scope, no verification, an open conditional, cited
   findings it does not carry, or a per-type lint warning such as a bug with no
   `## Steps to Reproduce`), and skips a bead that already has one. A comment and not a
-  label, decided the same day by the owner, so the loop still picks the bead. It is held
+  label, decided the same day by the owner, so the loop still picks the bead, unless its
+  readiness verdict, which step 6 reads from `bead-loop lint`, is `fail`. It is held
   on a `bd` older than 1.3.2 like the other groups, applied after Group E, and never
   recommended by default. The rubric reports; it never drafts work instructions, and
   `no-limits` is information only.
