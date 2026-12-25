@@ -1209,6 +1209,29 @@ if lit_once "$work/rd-readiness.sh" "$work/rd-readiness-all.sh" \
   sh "$work/rd-readiness.sh" 2>/dev/null || :
 fi
 
+# The readiness verdicts: step 6's call to bead-loop's lint, read out of SKILL.md with this
+# tree's script filled in, over the same fixture. Its warnings must be the rubric's flags, bead by
+# bead, since the two word tests live in two files; no-scope is left out, because only the
+# projection reads the tracked files. bd, bops and glab are this suite's stubs, so a lint that
+# asked one would leave a mark.
+rd_block "> '<d>/verdicts.txt'" verdicts0
+lit_all "$work/rd-verdicts0.sh" "$work/rd-verdicts.sh" '<bl>' "$root/skills/bead-loop"
+if [ -s "$work/rd-verdicts.sh" ] && sh "$work/rd-verdicts.sh" && [ ! -s "$rd/verdicts.err" ] &&
+   [ "$(grep -c '^lint ' "$rd/verdicts.txt")" = "$(wc -l <"$rd/keep.txt" | tr -d ' ')" ]; then pass
+else fail "SKILL.md step 6's readiness verdicts: $(cat "$rd/verdicts.txt" "$rd/verdicts.err" 2>&1)"; fi
+awk -F '\t' '{ for (i = 10; i <= 14; i++) if ($i != "-") print $1, $i }' "$rd/readiness.tsv" |
+  sort >"$work/want-flags"
+sed -n 's/^warn \([^ ]*\) \([^:]*\):.*/\1 \2/p' "$rd/verdicts.txt" |
+  grep -E ' (no-verify|no-limits|open-conditional|cites-unincluded|url-only)$' |
+  sort >"$work/got-flags"
+if [ -s "$work/want-flags" ] && cmp -s "$work/want-flags" "$work/got-flags"; then pass
+else fail "the rubric's flags and bead-loop lint's warnings differ: $(diff "$work/want-flags" "$work/got-flags" 2>&1)"; fi
+# A bead with criteria passes, and one with none anywhere is a fail that names the rule.
+if grep -qx 'lint rd-full=pass' "$rd/verdicts.txt" &&
+   grep -qx 'lint rd-verify=fail no-done' "$rd/verdicts.txt" &&
+   grep -q '^fail rd-verify no-done: ' "$rd/verdicts.txt"; then pass
+else fail "the readiness verdicts on rd-full and rd-verify: $(cat "$rd/verdicts.txt" 2>&1)"; fi
+
 # The lint reader: a per-type warning, here a bug with no ## Steps to Reproduce, is a lint gap;
 # the Acceptance Criteria warning is its own kind, lint-ac, which the done column already covers;
 # a clean run is no row; a line it does not know is an unread row, so a changed format shows.

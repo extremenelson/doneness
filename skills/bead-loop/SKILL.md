@@ -169,7 +169,7 @@ stop if one fails:
   point both links at the same main checkout.
 - **The script's contract**, second, before any other script call, the ledger pull below
   included: run `'<skill dir>/bin/bead-loop' version` on its own. It must
-  print `contract=33`, the output this file reads. Anything else: stop before any claim, and say
+  print `contract=34`, the output this file reads. Anything else: stop before any claim, and say
   the skill's checkout and this text disagree, so the skill must be reloaded.
 - **The skill's checkout**, third: run
   `'<skill dir>/bin/bead-loop' source '<skill dir>'` on its own. Every repo's loop runs the
@@ -691,10 +691,13 @@ so it is never a candidate, and waiting for a pick with candidates would hold it
 waiting](#ending-continuing-and-waiting) says whether that ends or waits). A run that printed
 no `candidates=` line did not run, and is one of the `did NOT run` cases above. Otherwise
 read [Run state](#run-state) fresh and pass over every candidate it lists `released`
-(nothing written, not counted); if that read did not run, claim nothing, machine-level. Screen the rest in order until one passes, reading each
-candidate first with `bd show '<id>' --json`, one call on its own, and screening on what that
-prints: the projection carries no description, design, acceptance criteria or notes. A `bd
-show` that fails or prints no bead: pass over the candidate (nothing written, not counted),
+(nothing written, not counted); if that read did not run, claim nothing, machine-level.
+**Run [the readiness lint](#the-readiness-lint) on each candidate before anything else.**
+Screen the rest in order until one passes, reading each
+candidate that passed the lint with `bd show '<id>' --json`, one call on its own, and
+screening on what that prints: the projection carries no description, design, acceptance
+criteria or notes. A `bd show` that fails or prints no bead: pass over the candidate
+(nothing written, not counted),
 and report it in step 6. On two consecutive candidates in one pick, or on every candidate
 of a pick, claim nothing: machine-level, since a pick that passed every bead over that way
 would otherwise read as an empty queue.
@@ -721,7 +724,41 @@ once per run; a later pick passes over it uncounted. A pick whose screen reaches
 its last page with no claim kept, and, where it read more than one page, whose confirming
 pass found nothing new, counts as `candidates=0`. In one pick, a new skip, a lost race
 (`cas=13`) and a release on a read-back mismatch each count one; at 5, a circuit breaker:
-report prominently (the labels upstream need a human) and carry on.
+report prominently (the labels upstream, or the beads' acceptance criteria, need a human)
+and carry on.
+
+### The readiness lint
+
+**No bead is claimed until it passes.** One call per candidate, on its own, with `--bops`
+only where step 0 printed `claim tool: bops`:
+
+```sh
+'<skill dir>/bin/bead-loop' lint --bops '<id>'
+```
+
+It prints a `fail <id> <rule>: <text>` line per rule that blocks, a `warn <id> <rule>:
+<text>` line per rule that does not, then the verdict:
+
+- `lint <id>=pass`: go on to the read. Its `warn` lines stop nothing and are not reported
+  here: `/bead-prep` reports them.
+- `lint <id>=fail <rules>`: a skip, with the reason `not ready: ` and each `fail` line's rule
+  and text. Do not read the bead, and never judge a failed rule passed.
+- `lint <id>=unknown <why>`, a `lint did NOT run` line, or no `lint` line: no verdict, so no
+  claim. Pass over the candidate as one whose `bd show` failed, report it in step 6 with what
+  printed, and count it toward that rule's two in a row.
+
+**What blocks.** `no-done`: no acceptance criteria. The acceptance-criteria field counts, and
+so does a `Done when`, `Acceptance criteria`, `Acceptance` or `Definition of done` section in
+the description or notes that says something, with the warning `ac-field-empty`; a
+placeholder such as `TBD` or an empty section does not. With `--bops`, each rule `bops lint`
+fails, by its W-number, but two: W01, which `no-done` replaces, and W13, since the pool
+rule above decides pools. **What only warns:**
+`no-scope`, `no-verify`, `no-limits`, `cites-unincluded` and `url-only` (not self-contained),
+`open-conditional`, `ac-field-empty`, and each of bops's warnings. Those are loose word tests,
+and a false failure would hold back a good bead with nobody looking (`RATIONALE.md`).
+
+The read-back repeats `no-done` after the claim, so a bead edited in between, or one that
+missed this lint, is still not dispatched.
 
 ### The conflict screen
 
@@ -974,7 +1011,7 @@ With a Pools line, add `--pool '<pool>' --primary '<primary>' --pools '<pools>'`
 three literals; with none, leave all three out, which turns the pool check off. The
 verdicts are checked in order: the assignee (`taken`), the status (`reopened`), the type
 (`type`), the labels (`label`), the pool (`pool`), an open `blocks` dependency (`blocked`),
-else `ok`. With `claim tool: bops`, add `--run-label '<bops label>'`: `taken` is then that
+no acceptance criteria by the readiness lint's `no-done` rule (`unready`), else `ok`. With `claim tool: bops`, add `--run-label '<bops label>'`: `taken` is then that
 label gone from the bead, whoever `bd` names as the assignee, as bops itself reads who
 holds a bead. It prints `readback=<verdict>`, or `read-back did NOT run for <id>` on stderr,
 with the reason after a colon where `--pools` came without `--pool` or `--primary`.
@@ -1001,8 +1038,9 @@ with the reason after a colon where `--pools` came without `--pool` or `--primar
   In the first two cases, after the `settled:` entry where the first calls for one and its
   read-back, record `claimed: <branch>`, then publish the claim ([Refresh before a
   pick](#refresh-before-a-pick)).
-- `label`, `pool`, `type`, `blocked` or `reopened`: release with `released at pick: <what
-  changed>`; screen the next one.
+- `label`, `pool`, `type`, `blocked`, `reopened` or `unready`: release with `released at
+  pick: <what changed>`; screen the next one. For `unready`, `<what changed>` is `no-done, no
+  acceptance criteria`, and step 6 lists the bead with the lint's skips.
 - `taken`: another actor holds it. Write nothing, report, screen the next one. Bead-level.
   With `claim tool: bops`, `taken` is instead this run's bops label gone from a bead whose
   lock this run took, so release it with `released at pick: bops run label missing`, and
@@ -1295,7 +1333,10 @@ changes arms mid-run.
 - `<landing skill and its arguments>`: the skill, then, for `/land-mr` only,
   `--protocol <protocol file path>` first (`--protocol default` on the default; a given path
   with no `/` prefixed with `./`), then the bead's acceptance criteria and notes, pasted
-  verbatim. Other skills: the criteria and notes alone, verbatim.
+  verbatim. Other skills: the criteria and notes alone, verbatim. Where the
+  acceptance-criteria field is empty or holds only a placeholder, which the lint warned of as
+  `ac-field-empty`, the criteria are the section it accepted in the description or notes
+  ([What blocks](#the-readiness-lint)), pasted verbatim in their place.
 - `<bd show output>`: `bd show '<id>'` output, pasted verbatim between the nonce lines in
   its place; never summarise it. If the nonce appears in it, generate another.
 - The report line's template, from the line that begins `<id> | <status>` through the
@@ -1351,7 +1392,9 @@ both before editing):
     pass it as a literal. If no plain call gives it, leave that flag out and say so in
     the hand-back. That is the meant form, not a workaround.
   - File a follow-up bead with its description in a file: write it with the Write tool
-    to `/tmp/<id>-followup-<slug>.md`, run `bd create --title '<title>' --type <type>
+    to `/tmp/<id>-followup-<slug>.md`, with a `## Done when` section that says what done is,
+    since the loop never dispatches a bead without one, run
+    `bd create --title '<title>' --type <type>
     --priority <n> --deps discovered-from:<id> --body-file <path>`, then `rm <path>`,
     whether or not `bd create` succeeded. Never pass the description inline with `-d`
     or `--description`. If a follow-up outside this bead's acceptance criteria has a fix
@@ -2020,7 +2063,11 @@ When Run state shows `running=0` and an end-of-run or machine-level outcome hold
    fell in the run); each of this run's own calls the harness refused without ending the
    run, with its step, so a recurring refusal can be seen (a compaction loses these too);
    each skipped bead with its reason and, where one fits, the label that would keep it out
-   of the filter;
+   of the filter; for one [the readiness lint](#the-readiness-lint) failed, or the read-back
+   released as `unready`, each failing rule by name with its text, saying it is never
+   dispatched until that is fixed on the bead, and that `/bead-prep` drafts criteria for an
+   empty field whose bead states an outcome;
+   each candidate the lint gave no verdict on, with what it printed;
    each bead passed over for a protocol blocking label, with the label, saying the filter
    ran without it or the label came after the list, so a filter that keeps missing labels
    shows (a compaction loses these too);
@@ -2540,7 +2587,7 @@ a ledger pull, which does not move the script; what does is a `git pull` in the 
 checkout, made outside the run, by a human, another session or a `--cleanup` sweep run in
 that checkout. Nothing in the run sees that pull, and the ledger pull is only the
 checkpoint: it comes before every pick, so the script is re-checked at least once a pick.
-Anything but `contract=33` is machine-level: say the skill's checkout moved under the run
+Anything but `contract=34` is machine-level: say the skill's checkout moved under the run
 and must be reloaded. At step 6 it means step 6's merge read is not run, and is
 reported as not run. Steps 3 and 4 call it, and so do
 every Run state entry and read, the lost-label
@@ -2977,7 +3024,7 @@ Started by hand, after a human has merged; never in a loop run. It acts only on 
 or GitHub on a GitHub repo, reports `merged`, only as the close contract allows, on any `in_progress` bead whose notes or
 comments name one of this repo's MRs. In steps 1 and 3, stop if a check fails, except where
 step 3 says to report a bead or row and go on; in step 2, stop on a failed ledger pull or a
-contract other than `contract=33`. From step 4 on, report a
+contract other than `contract=34`. From step 4 on, report a
 refusal and go to the next row; once any `bd close` or release has run, step 5's push runs on every way out, a stop included.
 
 1. **Preconditions.** From the main checkout, first resolve `<skill dir>` and check the
@@ -2998,7 +3045,7 @@ refusal and go to the next row; once any `bd close` or release has run, step 5's
    call, without its after-pull steps, and report each `Notice: auto-merged` line. A
    failure after its one retry stops the sweep, before any close. Then run
    `'<skill dir>/bin/bead-loop' version` once more on its own, since the sync can move the
-   skill's checkout: anything but `contract=33` stops the sweep, before any close.
+   skill's checkout: anything but `contract=34` stops the sweep, before any close.
 3. **Read** with [the merge read](#the-merge-read). The whole read did not run: stop. One
    lookup did not run or parse: report that bead, go on. Skip `opened` rows. Report a
    `closed` row and leave its bead claimed (the user decides). Re-read the `merged` rows:

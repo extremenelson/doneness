@@ -239,6 +239,13 @@ digit, so a paragraph moved back cannot carry one.
 - **The work-instruction columns**. Read 2026-10-29 in a run on another repo, one bead had
   no acceptance criteria, an open "check whether … if not" item and an either/or fix, and
   another's review found three owner choices the bead never named.
+- **The readiness verdicts come from `/bead-loop`'s script.** The loop dispatches on them, so
+  a second copy of its rules here could tell a filer a bead is ready that the loop then skips.
+  The rubric keeps its own columns because Group E and Group F are built on them, and its
+  `done` stays looser than the verdict: an outcome stated anywhere is what Group E needs to
+  draft criteria from. The rubric's word tests are therefore in two files; the suite runs both
+  over one fixture and fails if a flag differs. `no-scope` is left out of that comparison,
+  since only this skill knows the repo's tracked files.
 - **Skipping Group F's own comments.** Found by the review of the change that added the
   skip, on a copy: reading them would clear the very flags the comment reports on the next
   run.

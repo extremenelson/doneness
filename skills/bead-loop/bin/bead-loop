@@ -25,7 +25,8 @@
 #     about the repository the current directory is in, as the sweep's step 4 checks did, and
 #     `branch-release` asks git the same way, as the clean-tree release's block did;
 #     `source` asks git about the checkout the directory it is given is in, read-only;
-#     the `bops-*` subcommands ask bops, capped by `timeout` or `gtimeout` at
+#     `lint` asks bd, or reads the file it is given, and with --bops asks bops too;
+#     the `bops-*` subcommands and that call ask bops, capped by `timeout` or `gtimeout` at
 #     BEAD_LOOP_BOPS_CAP seconds; `host` reads the protocol file it is given and asks git
 #     for origin's URL, then glab or gh about that repository, and `host note` reads stdin;
 #     and where origin is on github.com, `stale`, `merge-read`, `closed-mrs` and
@@ -84,10 +85,15 @@ usage: bead-loop <subcommand> [arguments]
                        the MR's sha read from the file's `MR: <url> (<sha>)`;
                        each step's lines, entry=<n> after each entry, then handback=ok or
                        handback=stopped at <step>
+  lint [--bops] [--shown <file>] <id>...
+                       step 2's readiness lint: a fail or warn line per rule, then per bead
+                       lint <id>=pass, fail <rules> or unknown <why>; --bops adds bops lint's
+                       rules, --shown reads bd show's JSON from a file
   claim <id> <label>   step 2's compare-and-set and claim: cas=<n>, then claim=<n> after cas=0
   readback <id> [--blocking <a,b>] [--pool <p> --primary <p> --pools "<names>"]
            [--run-label run:<ULID>]
-                       step 2's read-back: readback=ok, taken, reopened, type, label, pool or blocked
+                       step 2's read-back: readback=ok, taken, reopened, type, label, pool,
+                       blocked or unready
   has-label <id> <label>
                        step 2's label read after an unknown cas, or an unknown bops claim with
                        a bops run:<ULID> label: label=present or label=absent
@@ -169,7 +175,7 @@ EOF
 # or stranded; 31: handback; 32: handback's --carve and --target, its carve= line
 # and carve entry stop, and runstate's carve-disagree tag; 33: handback reading the MR
 # URL and sha from --file, its --mr and --sha now usage errors, and its bops-land=not run
-# reasons).
+# reasons; 34: lint, and readback's unready).
 # Not raised for
 # runstate printing `-` for an assignee bd answers as an empty string: that column
 # printed blank before, and `-` is the form SKILL.md already reads. Nor for branch-matches
@@ -182,7 +188,7 @@ EOF
 # assignee that is only white space, for the empty string's reason. Nor for host's GitLab calls
 # naming origin's project with -R and auth naming gitlab.com: every line is as before,
 # and an origin path that is not <group>/<project> is a did-NOT-run line, never a verdict.
-CONTRACT=33
+CONTRACT=34
 
 # The labels that keep a bead from dispatch before any protocol adds its own: step 2's
 # candidate list excludes them and the read-back reports `label` for them. One list, so the two
@@ -195,7 +201,7 @@ BUILTIN_EXCLUDED=not-slingable,needs-spec,spec-blocked,convoy-exclude,needs-land
 # separators and the embedding and override marks U+2028-U+202E, the isolates U+2066-U+2069,
 # and the implicit marks U+200E, U+200F and U+061C. One definition, prepended to each jq program
 # that prints such text (runstate, find-run, merge-read, closed-mrs, handback-mrs, stale's
-# MR-list reader, arm-mr's reasons, other-runs and the pool-anomaly report), so they cannot
+# MR-list reader, arm-mr's reasons, other-runs, lint and the pool-anomaly report), so they cannot
 # drift apart. A literal: jq reads it, the shell expands nothing.
 # who is an assignee column, as runstate and merge-read's mr_pairs print it: `-` for one that
 # is missing, empty or only white space, as after `bops release --reason done`, so the column
@@ -228,6 +234,78 @@ JQ_SPAN='def entry_lines: ((.notes // "") | split("\n"))
       | (.text // "") | split("\n")[] ];
 def span: (map(. // "" | split(":")[0]) | rindex("claimed")) as $k
   | if $k == null then . else .[$k:] end;'
+
+# Does a bead say what done is? lint's no-done rule and readback's `unready` verdict, defined once
+# so a bead cannot pass one and fail the other. done_field is the acceptance-criteria field with
+# something in it; done_section a marked section in the description or notes with something in
+# it. has_done takes either. The section counts because many beads keep their `Done when` list in
+# the description and leave the field empty: refusing those would stop work that does say what
+# done is, and lint warns of the empty field instead.
+# uncomment drops HTML comments, an unclosed one to the end of its line, and leaves a marker
+# quoted in backticks. solid: does the line say something? A letter or digit past any list
+# marker and checkbox, and not a placeholder (TBD, TODO, N/A, none yet, to be decided).
+# opens($head) reads a line, its #s cut off, as the label that starts a section: `Done when`,
+# `Acceptance criteria`, `Acceptance` or `Definition of done` after any bullet, number, quote or
+# bold mark, then a colon or nothing; the second and fourth may have a few words before the
+# colon, or a dash for it, `Done when` may run on into its sentence, and a heading may carry more words.
+# It gives the text on the label's own line, or null for no label.
+# section: a label whose own line holds a placeholder opens nothing, so the prose after `Done
+# when: TBD` is not read as criteria. An open section ends at a heading of its own level or
+# above, or at a heading or line labelled as another part (closes): the names are listed, since
+# any `Name:` line could be a criterion, and a list item ends only a section whose own label was
+# one. A fence closes only on its own character, at least as long; a label inside one is quoted
+# text, not the bead's own.
+# A literal, prepended to each program that uses it.
+# shellcheck disable=SC2016  # jq's variables, not the shell's
+JQ_DONE='def uncomment: split("<!--") as $p
+  | (last(range($p | length) | select($p[.] | contains("-->"))) // 0) as $end
+  | reduce range(1; $p | length) as $i ({open: false, out: [$p[0]]};
+      $p[$i] as $t
+      | if (.open | not) and ($p[$i - 1] | endswith("\u0060")) then .out += ["<!--" + $t]
+        elif $t | contains("-->") then .open = false | .out += [$t | split("-->")[1:] | join("-->")]
+        elif $i < $end then .open = true
+        else .out += [$t | split("\n")[1:] | map("\n" + .) | join("")] end)
+  | .out | join("");
+def solid: sub("^[\\s>]*(?:[-*+•]\\s|[0-9]{1,3}[.)](?:\\s|$))?\\s*(?:\\[[xX ]?\\])?"; "")
+  | test("[\\p{L}\\p{N}]")
+  and (test("(?i)^[^\\p{L}\\p{N}]*(?:(?:tbd|tbc|to ?do|fixme)\\s*(?:[:(–—].*|-\\s.*)?|n/?a|none(?: yet)?|not yet|pending|to be (?:decided|defined|determined|confirmed|written)|no (?:acceptance )?criteria(?: yet)?)[^\\p{L}\\p{N}]*$") | not);
+def opens($head):
+  [capture("(?i)^[^\\p{L}#]*(?:the )?(?<n>done when|acceptance criteri(?:a|on)|definition of done|acceptance)(?!\\p{L})(?<r>.*)$")][0] as $c
+  | if $c == null then null else
+      ($c.n | ascii_downcase) as $n
+      | (if IN($n; "done when", "acceptance") then "^[*_\\s]*:"
+         else "^(?:[^:,.;]{0,30}:|[*_\\s]*[-–—]\\s)" end) as $sep
+      | if ($c.r | test($sep)) then {text: ($c.r | sub($sep; ""))}
+        elif $n == "done when" and ($c.r | test("^[*_\\s]*\\([^)]*\\)[^\\p{L}\\p{N}]*$") | not) then {text: $c.r}
+        elif $n == "done when" or ($c.r | test("[\\p{L}\\p{N}]") | not) or ($head and $n != "acceptance") then {text: ""}
+        else null end end;
+def item: test("^[\\s>]*(?:[-*+•]|[0-9]{1,3}[.)])\\s");
+def closes: test("(?i)^[^\\p{L}#]*(?:limits|background|notes?|context|(?:out of )?scope|design|risks?|why|loop-run|claimed|released|handed back)[*_]*\\s*(?::|[*_\\s]*$)");
+def done_field: .acceptance_criteria // "" | uncomment | split("\n")
+  | any(.[]; (sub("^ {0,3}(?:> ?)*#+"; "") | opens(false)) as $o
+      | if $o == null then solid else ($o.text | solid) end);
+def section: reduce (uncomment | split("\n")[]) as $l ({fence: "", at: 0, item: false, hit: false};
+  .fence as $open
+  | if .hit then . else
+      ($l | [capture("^[\\s>]*(?<m>\\x60{3,}|~{3,})(?<r>.*)$")][0]) as $f
+      | ($l | [capture("^ {0,3}(?:> ?)*(?<h>#{1,6})(?<t>.*)$")][0]) as $h
+      | (if $h == null then $l | opens(false) else $h.t | opens(true) end) as $o
+      | if $open != "" then
+          if $f != null and ($f.m | startswith($open)) and ($f.r | test("\\S") | not) then .fence = ""
+          elif .at > 0 and ($l | solid) then .hit = true else . end
+        elif $f != null and (($f.m | startswith("~")) or ($f.r | contains("\u0060") | not)) then .fence = $f.m
+        elif $o != null then
+          if ($o.text | solid) then .hit = true
+          elif ($o.text | test("[\\p{L}\\p{N}]")) then .at = 0
+          else .at = (if $h == null then 7 else $h.h | length end) | .item = ($l | item) end
+        elif $h != null and ($h.t | test("^(?:\\s|$)")) then
+          if ($h.h | length) <= .at or ($h.t | closes) then .at = 0 else . end
+        elif (.item or ($l | item | not)) and ($l | closes) then .at = 0
+        elif .at > 0 and ($l | solid) then .hit = true
+        else . end
+    end) | .hit;
+def done_section: any((.description, .notes) // ""; section);
+def has_done: done_field or done_section;'
 
 # The MR references merge-read and closed-mrs take, and the pairs they hand mr_rows, defined
 # once. mr_refs($repo; $h) is each URL to one of this repo's MRs and
@@ -2111,7 +2189,9 @@ cmd_claim() {
 
 # Step 2's read-back. The jq program and its verdicts are
 # the block's, checked in its order: assignee (with --run-label, the bops run label instead),
-# status, type, labels, pool, an open `blocks` dependency. --blocking takes the protocol's
+# status, type, labels, pool, an open `blocks` dependency, then has_done, lint's no-done rule
+# again, so a bead whose criteria went after the lint, or that was never linted, is `unready` and
+# not dispatched (contract 34). --blocking takes the protocol's
 # blocking labels, comma-separated, and adds them to the five built-in exclusions, where the
 # block had them typed into its `x` by hand. The pool options are step 0's three literals;
 # as in the block, --pools without --pool or --primary is `did NOT run`, and an empty --pool
@@ -2178,7 +2258,7 @@ cmd_readback() {
      x=$(jq -cn --arg x "$BUILTIN_EXCLUDED,$blocking" '$x | split(",") | map(select(. != ""))') &&
      relay_run '' 'bd show' "$d/show.err" bd show "$id" --json >"$d/show" &&
      jq -r --arg me "$me" --arg pool "$pool" --arg primary "$primary" --argjson x "$x" \
-       --arg rl "$runlabel" '
+       --arg rl "$runlabel" "$JQ_DONE"'
     (.[0] // .) as $b
     | ([($b.labels // [])[] | select(ascii_downcase | startswith("pool:"))]) as $p
     | if (if $rl == "" then $b.assignee != $me
@@ -2193,16 +2273,155 @@ cmd_readback() {
       elif ([($b.dependencies // [])[]
              | select(.dependency_type == "blocks" and .status != "closed")] | length) > 0
         then "blocked"
+      elif ($b | has_done | not) then "unready"
       else "ok" end
   ' "$d/show" >"$d/verdict"; then
     v=$(cat "$d/verdict")
     case $v in
-      ok|taken|reopened|type|label|pool|blocked) echo "readback=$v"; ok=yes ;;
+      ok|taken|reopened|type|label|pool|blocked|unready) echo "readback=$v"; ok=yes ;;
     esac
   fi
   rm -rf "$d"
   if [ "$ok" = no ]; then
     echo "read-back did NOT run for $id" >&2
+    exit 1
+  fi
+}
+
+# The readiness lint: may this bead be dispatched? A thin layer over `bops lint`, which judges
+# whether a bead is workable (status, holds, gates, capabilities) but not whether an agent can
+# work from its text. Per bead, in the order given, it prints a `fail <id> <rule>: <text>` line
+# per rule that blocks, a `warn <id> <rule>: <text>` line per rule that does not, then
+# `lint <id>=pass`, `lint <id>=fail <rules, comma-joined>`, or `lint <id>=unknown <why>`, which
+# is no pass. SKILL.md step 2 dispatches only on pass, and /bead-prep prints the same lines.
+#
+# One rule of its own blocks: no-done, no acceptance criteria (has_done). It is the only rubric
+# item a word test can settle; the rest are loose, and a false failure would stop work nobody is
+# looking at, so they warn: no-scope, no-verify, no-limits, cites-unincluded and url-only
+# (self-contained), open-conditional, and ac-field-empty for criteria kept in the description or
+# notes. Their tests are those of skills/bead-prep/SKILL.md step 6, whose suite compares the two,
+# but for no-scope: that pass knows the repo's tracked files, and this one takes any text shaped
+# like a path or a file name. Comments are read too, but Group F's own `Readiness` ones, which
+# name the very things a bead lacks.
+#
+# With --bops, for a ledger whose claim tool is bops, each of bops's fails blocks and each of its
+# warnings warns, under its own W-number, with two left out: W01, an empty acceptance-criteria
+# field, which no-done replaces, and W13, the pool rule, since `ready` and readback apply the
+# protocol's Pools line, under which the primary pool takes unlabelled beads and bops's pooled run
+# does not. An answer that is not bops's verdict on that bead, or a non-zero exit, is unknown.
+#
+# --shown reads the beads from a file of `bd show --include-comments --json` output, one array or
+# several, and asks bd nothing. Exit 0 once every bead has its line; `lint did NOT run: <why>`,
+# exit 1, with nothing on stdout, where the beads did not read.
+# shellcheck disable=SC2016  # jq's variables, not the shell's
+JQ_LINT='def rows:
+  [(.comments // [])[] | .text // "" | select(test("^\\s*Readiness [^\\n]*\\(/bead-prep\\)") | not)] as $said
+  | ([.description, .design, .acceptance_criteria, .notes] | map(. // "") | join("\n")) as $own
+  | ([$own] + $said | join("\n")) as $work
+  | ($work | split("\n")) as $lines
+  | def says(re): $work | test(re);
+    def rule($kind; $id; $text): {kind: $kind, id: $id, text: $text};
+    (if has_done | not then rule("fail"; "no-done"; "no acceptance criteria: the field is empty or only a placeholder, and no \"Done when\" or \"Acceptance criteria\" section in the description or notes says what done is")
+     elif done_field | not then rule("warn"; "ac-field-empty"; "the criteria are in the description or notes, not in the acceptance-criteria field")
+     else empty end),
+    (if ($work | gsub("https?://\\S+"; "") | test("[\\w.-]/[\\w.-]|\\b[\\w-]+\\.(go|mod|sh|py|rb|rs|js|jsx|ts|tsx|java|sql|tf|html|css|md|json|toml|ya?ml)\\b"))
+        or says("(?i)(\\bonly\\b[^\\n]{0,80}\\bchanges?\\b|\\bwork:\\s*in\\b)")
+     then empty else rule("warn"; "no-scope"; "names no file, and does not say what changes") end),
+    (if says("(?i)((?<!\\bland[- ])\\bgates?\\b|\\bsuite (passes|is green)|(\\bexits|\\b(should|must|to) exit) [0-9]+\\b|prints nothing)")
+        or (says("(\\n    \\S|\\x60{3}|\\btools/[a-z-]+|\\bbd [a-z]+ |\\bglab |\\bgit [a-z]+ )")
+            and says("(?i)\\b(prints?|exits|returns?|outputs?)\\b"))
+     then empty else rule("warn"; "no-verify"; "names no gate, and no command with an expected result") end),
+    (if says("(?i)(\\bdo not (touch|change|edit)\\b|\\bleave\\b[^\\n]{0,60}\\balone\\b|\\bonly\\b[^\\n]{0,80}\\bchanges?\\b|\\bis not changed\\b|(^|\\n)#+\\s*limits\\b)")
+     then empty else rule("warn"; "no-limits"; "says nothing of what to leave alone") end),
+    (if [range(0; $lines | length) as $i
+         | select($lines[$i] | test("(?i)(the review found|findings from|\\bsee ![0-9]+|\\bas in \\x60?[a-z][a-z0-9]*(-[a-z0-9]+)*-[a-z0-9]{3,4}(\\.[0-9]+)*\\b(?![:-])|the reviews of\\b.*\\bfound)"))
+         | select([$lines[($i + 1):($i + 3)][] | test("^\\s*([-*•]|[0-9]+[.)])\\s")] | any | not)] | length > 0
+     then rule("warn"; "cites-unincluded"; "points at findings it does not list") else empty end),
+    (if ($own | test("https?://")) and ([$own | gsub("https?://\\S+"; "") | scan("[A-Za-z0-9]+")] | length) < 15
+     then rule("warn"; "url-only"; "the work is behind a link") else empty end),
+    (if (says("(?i)\\bdecided [0-9]{4}-[0-9]{2}-[0-9]{2}\\b[^.\\n]{0,40}\\bowner") | not)
+        and says("(?i)((?<!asked to )\\bcheck whether\\b|\\bif not,|\\bif so,|\\beither\\b[^.\\n]*\\bor\\b)")
+     then rule("warn"; "open-conditional"; "a \"check whether\", \"if not\" or \"either … or\" with no dated owner decision")
+     else empty end);'
+# bops_ok: is the input bops's verdict on bead $id? bops_rows: its rows, none for the null a call
+# without --bops passes.
+# shellcheck disable=SC2016  # jq's $id, not the shell's
+JQ_BOPS='def bops_ok: type == "object" and .id == $id and (.workable | type) == "boolean"
+  and all(.fails, .warns; type == "array" and all(.[]; type == "object"
+    and (.id | type) == "string" and (.id | test("\\AW[0-9]+[a-z]?\\z")) and (.rule | type) == "string"))
+  and .workable == (.fails == []);
+def bops_rows: values
+  | (.fails[] | {kind: "fail", id, text: .rule}), (.warns[] | {kind: "warn", id, text: .rule})
+  | select(.id != "W01" and .id != "W13");'
+cmd_lint() {
+  bops=no
+  shown=
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --bops)
+        [ "$bops" = no ] || usage_error "lint: --bops given twice"
+        bops=yes
+        shift ;;
+      --shown)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || usage_error "lint: --shown takes a file"
+        [ -z "$shown" ] || usage_error "lint: --shown given twice"
+        shown=$2
+        shift 2 ;;
+      -*) usage_error "lint: unknown argument: $1" ;;
+      *) break ;;
+    esac
+  done
+  [ "$#" -gt 0 ] || usage_error "lint takes one or more bead IDs, after its options"
+  for id in "$@"; do
+    id_shape_ok "$id" || usage_error "lint: not a bead ID's shape: '$id'"
+  done
+  if [ -n "$shown" ] && { [ ! -f "$shown" ] || [ ! -r "$shown" ]; }; then
+    printf '%s\n' "lint did NOT run: cannot read $(arg_clean "$shown")" >&2
+    exit 1
+  fi
+  d=$(mktemp -d "${TMPDIR:-/tmp}/lint.XXXXXX") || {
+    echo "lint did NOT run: no capture file" >&2
+    exit 1
+  }
+  why=
+  if [ -n "$shown" ]; then
+    cp "$shown" "$d/show" || why="cannot copy the beads"
+  else
+    relay_run '' 'bd show' "$d/show.err" bd show "$@" --include-comments --json >"$d/show" ||
+      why="bd show failed"
+  fi
+  if [ -z "$why" ]; then
+    jq -s 'map(if type == "array" then .[] else . end | select(type == "object"))' \
+      "$d/show" >"$d/beads" 2>/dev/null || why="the beads did not read"
+  fi
+  : >"$d/out"
+  for id in "$@"; do
+    [ -z "$why" ] || break
+    rc=0
+    echo null >"$d/bops"
+    if [ "$bops" = yes ] && jq -e --arg id "$id" 'any(.[]; .id == $id)' "$d/beads" >/dev/null; then
+      relay_run '' 'bops lint' "$d/bops.err" bops_run lint "$id" --json >"$d/bops" || rc=$?
+      if [ "$rc" != 0 ] || ! jq -s -e --arg id "$id" \
+           "$JQ_BOPS"'length == 1 and (.[0] | bops_ok)' "$d/bops" >/dev/null 2>&1; then
+        echo "lint $id=unknown bops lint rc=$rc" >>"$d/out"
+        continue
+      fi
+    fi
+    jq -r --arg id "$id" --slurpfile bops "$d/bops" "$JQ_CLEAN$JQ_DONE$JQ_BOPS$JQ_LINT"'
+      map(select(.id == $id))
+      | if length != 1 then "lint \($id)=unknown not one bead with that id"
+        else [(.[0] | rows), ($bops[0] | bops_rows)] as $r
+          | ([$r[] | select(.kind == "fail")]) as $f
+          | ($f[], ($r[] | select(.kind == "warn")) | "\(.kind) \($id) \(.id): \(.text | clean)"),
+            "lint \($id)=" + (if $f == [] then "pass" else "fail " + ($f | map(.id) | join(",")) end)
+        end' "$d/beads" >>"$d/out" || why="the rules did not run on $id"
+  done
+  if [ -z "$why" ]; then
+    cat "$d/out" || why="the verdicts did not print"
+  fi
+  rm -rf "$d"
+  if [ -n "$why" ]; then
+    printf '%s\n' "lint did NOT run: $why" >&2
     exit 1
   fi
 }
@@ -4962,6 +5181,7 @@ case $sub in
   report-line) cmd_report_line "$@" ;;
   handback-mrs) cmd_handback_mrs "$@" ;;
   handback) cmd_handback "$@" ;;
+  lint) cmd_lint "$@" ;;
   claim) cmd_claim "$@" ;;
   readback) cmd_readback "$@" ;;
   has-label) cmd_has_label "$@" ;;
