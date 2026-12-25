@@ -136,9 +136,9 @@ needs its label, and an unlabelled value is missing. **Two keys are matched by a
 the rest are read by a model.** `bead-loop max-agents` matches Max agents, and
 `bead-loop host` matches Host, mechanically, each by rules of its own that differ from the
 shape above: see their rows. For the rest, the label as spelled here is the contract, and
-no script checks it; those keys reach `bin/bead-loop` only as literals the orchestrator
-passes, such as `--exclude-label`, `--pool` or `--routine`. Every key in the table is read
-by at least one skill.
+no skill's script checks it (`doneness check` does, below); those keys reach
+`bin/bead-loop` only as literals the orchestrator passes, such as `--exclude-label`,
+`--pool` or `--routine`. Every key in the table is read by at least one skill.
 
 **`/land-mr`'s values, and the `/land-mr` rule.** `/land-mr` step 0 reads Gate, Landing
 path, the five Landing path values, Carve-outs and Close contract, and stops on any it finds
@@ -294,6 +294,21 @@ protocol](#the-default-protocol-for-a-repo-with-none), so read each omitted key 
 table's **Missing** column, not its Default. A reading changes no rule here. Record a
 reading privately, not in this file, and file a mismatch that needs a decision as a bead in
 a private ledger, never a public one: in a public repo either would name the other repo.
+
+**`doneness check` does the mechanical part** for the repo it runs in: it fails on a
+required key that is missing, on a label that is misspelled or given twice, and on a value
+outside its key's parse shape. It cannot judge prose, so a Gate or Carve-outs line need only
+hold something. It reads Host and Max agents by the `bead-loop` script's own rules. A file
+need not say which `v:` it is written in; one that says a newer version than doneness knows
+fails. `doneness adopt` writes the file, resolving harness defaults, then an org's overlay
+(`--org-protocol <file>`, the same labelled lines, none required), then the repo's own file,
+which wins. An overlay may write `<default branch>`, as the default protocol does, where each
+repo's own branch belongs. The skills read only the repo's file, so an overlay changes
+nothing until adopt writes it there.
+
+Both accept one line that is not a key of `v:3`, because no skill reads it:
+`- **Harness version:**`, a release such as `v1.2.3`, or `none`. It is optional, and adopt
+writes it only where the overlay gives one.
 
 ## Version history
 

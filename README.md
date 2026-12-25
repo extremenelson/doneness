@@ -31,7 +31,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 
 | Command | 0 | 1 | 2 | 3 | 4 | 130 |
 |---|---|---|---|---|---|---|
-| `check` | pass (or cached pass) | check failed | config error, incl. command not found | the check changed the tree | timed out | interrupted |
+| `check` | pass (or cached pass) | check failed | config error, incl. command not found or an invalid protocol file | the check changed the tree | timed out | interrupted |
 | `status` | proven | not proven | error | | | |
 | `adopt` | plan shown, or READY | NOT READY (files written, gate red) | error | | | |
 | `leak` | clean, or no denylist (warns) | found | usage or setup error; in `hook` mode, block | | | |
@@ -78,6 +78,15 @@ With `--apply` it writes:
 - **A rules block** in `CLAUDE.md` (else `AGENTS.md`, else a new `CLAUDE.md`)
   between `<!-- doneness:begin ... -->` and `<!-- doneness:end -->` markers. A
   re-run replaces it.
+- **The agent protocol file**, `docs/agent-protocol.md`: the per-repo values the
+  landing and loop skills read, in the format
+  [`docs/reference-protocol-file.md`](docs/reference-protocol-file.md) specifies.
+  Defaults come first, with the host and default branch detected from git; then
+  your organization's overlay, a file of the same labelled lines passed as
+  `--org-protocol <file>`; then what the repository's own file already says,
+  which always wins and is never rewritten. `doneness check` fails (exit 2) while
+  the file lacks a value the skills need or holds an invalid one. A repository
+  without the file passes.
 
 It never moves the repository, commits, pushes or touches CI files. Running the
 gate records a receipt in `refs/notes/doneness` (git notes are not pushed

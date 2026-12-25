@@ -33,6 +33,7 @@ func runAdopt(args []string) error {
 	agentsFile := fl.String("agents-file", "", "file for the agent rules block (default: CLAUDE.md, else AGENTS.md, else a new CLAUDE.md)")
 	shared := fl.Bool("shared", false, "install the hook in the committed .claude/settings.json (default: your .claude/settings.local.json)")
 	hookTimeout := fl.Duration("hook-timeout", 1800*time.Second, "Stop-hook timeout (minimum 60s); the gate stops 30s before it")
+	orgProtocol := fl.String("org-protocol", "", "your organization's overlay for docs/agent-protocol.md: the same labelled lines, which beat the defaults and lose to the repository's own file")
 	if err := fl.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -66,7 +67,7 @@ func runAdopt(args []string) error {
 
 	plan, err := adopt.Build(ctx, adopt.Options{
 		Root: root, Command: *cmd, AgentsFile: *agentsFile, Shared: *shared,
-		HookTimeout: *hookTimeout, Binary: bin,
+		HookTimeout: *hookTimeout, Binary: bin, OrgProtocol: *orgProtocol,
 	})
 	if err != nil {
 		return fail(err)

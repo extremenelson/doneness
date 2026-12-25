@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/extremenelson/doneness/internal/protocol"
 )
 
 // StatusOptions configures Status.
@@ -50,7 +52,7 @@ func Status(ctx context.Context, opts StatusOptions) (StatusReport, error) {
 
 	rep := StatusReport{Target: "working tree"}
 	var cfg Config
-	var cfgErr error
+	var cfgErr, protoErr error
 	if opts.Rev == "" {
 		tree, err := TreeHash(ctx, opts.Root)
 		if err != nil {
@@ -58,6 +60,7 @@ func Status(ctx context.Context, opts StatusOptions) (StatusReport, error) {
 		}
 		rep.Tree = tree
 		cfg, cfgErr = LoadConfig(opts.Root)
+		protoErr = protocol.CheckFile(opts.Root)
 	} else {
 		rep.Target = opts.Rev
 		tree, err := git(ctx, opts.Root, nil, nil, "rev-parse", "--verify", "--quiet", opts.Rev+"^{tree}")
@@ -66,11 +69,15 @@ func Status(ctx context.Context, opts StatusOptions) (StatusReport, error) {
 		}
 		rep.Tree = tree
 		cfg, cfgErr = configAt(ctx, opts.Root, opts.Rev)
+		protoErr = protocolAt(ctx, opts.Root, tree)
 	}
 	if cfgErr != nil {
 		rep.Problems = append(rep.Problems, "gate config: "+cfgErr.Error())
 	} else {
 		rep.Command = cfg.Gate.Command
+	}
+	if protoErr != nil {
+		rep.Problems = append(rep.Problems, "protocol file: "+protoErr.Error())
 	}
 
 	r, err := ReadReceipt(ctx, opts.Root, rep.Tree)
@@ -82,6 +89,8 @@ func Status(ctx context.Context, opts StatusOptions) (StatusReport, error) {
 	case r == nil:
 	case cfgErr != nil:
 		rep.Stale = "this tree has no valid gate config"
+	case protoErr != nil:
+		rep.Stale = "this tree's " + protocol.File + " is not valid"
 	case r.Command != cfg.Gate.Command || r.ConfigHash != cfg.Hash():
 		rep.Stale = "config drift: the receipt was made with a different gate config"
 	case r.Version != version:
@@ -137,6 +146,19 @@ func uncommittedConfig(ctx context.Context, root string) (string, error) {
 		return "uncommitted config: commit " + ConfigFile + " so new worktrees inherit the gate", nil
 	}
 	return "", nil
+}
+
+// protocolAt checks the protocol file in tree; a tree without one is fine.
+func protocolAt(ctx context.Context, root, tree string) error {
+	name, err := git(ctx, root, nil, nil, "ls-tree", "--full-tree", "--name-only", tree, "--", protocol.File)
+	if err != nil || name == "" {
+		return err
+	}
+	text, err := git(ctx, root, nil, nil, "cat-file", "blob", tree+":"+protocol.File)
+	if err != nil {
+		return err
+	}
+	return protocol.Check(protocol.File, []byte(text))
 }
 
 // DefaultBranch resolves the repository's default branch: origin/HEAD,

@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"runtime/debug"
 	"time"
+
+	"github.com/extremenelson/doneness/internal/protocol"
 )
 
 // Outcome is how a gate run ended.
@@ -19,7 +21,7 @@ const (
 	Pass        Outcome = iota // the check ran and passed
 	Cached                     // a receipt already proves this tree
 	Failed                     // the check exited non-zero
-	ConfigError                // no usable config, or the command was not found
+	ConfigError                // no usable config, an invalid protocol file, or the command was not found
 	TreeChanged                // the work tree changed while the check ran
 	TimedOut                   // the deadline passed (waiting for a slot or running)
 	Interrupted                // the gate was asked to stop (SIGINT/SIGTERM)
@@ -74,7 +76,7 @@ type Result struct {
 	ExitCode int           // the check's exit status, when it ran
 	Duration time.Duration // time spent running the check
 	Changed  []string      // paths that changed during the check (TreeChanged)
-	Detail   string        // one-line explanation of a non-pass outcome
+	Detail   string        // explanation of a non-pass outcome; one line, but for a list of problems
 	Warning  string        // non-fatal problem (e.g. receipt not recorded)
 }
 
@@ -118,6 +120,11 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		return Result{Outcome: ConfigError, Detail: err.Error()}, nil
 	}
 	res := Result{Command: cfg.Gate.Command}
+	// Before the cache: no receipt excuses an invalid protocol file.
+	if err := protocol.CheckFile(opts.Root); err != nil {
+		res.Outcome, res.Detail = ConfigError, err.Error()
+		return res, nil
+	}
 
 	pre, err := TreeHash(ctx, opts.Root)
 	if err != nil {

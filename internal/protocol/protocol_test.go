@@ -1,0 +1,385 @@
+package protocol
+
+import (
+	"bytes"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// valid is a complete file for a GitHub repository.
+const valid = "# Agent protocol: x\n\nFormat `v:3`.\n\n" +
+	"- **Gate:** `make check`\n" +
+	"- **Landing path:** a branch and a PR; no auto-merge. `/land-mr`.\n" +
+	"  **Target branch:** `main`.\n" +
+	"  **Commit subject:** the bead ID at the end,\n" +
+	"  in parentheses.\n" +
+	"  **Open the MR with:** a push and then `gh pr create`.\n" +
+	"  **MR body:** nothing required.\n" +
+	"  **Pre-push audit:** none.\n" +
+	"- **Host:** github\n" +
+	"- **Carve-outs:** none.\n" +
+	"- **Max agents:** 2, the gate is heavy\n" +
+	"- **Close contract:** the post-merge sweep closes it.\n"
+
+func readRepoFile(t *testing.T, rel string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", rel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestParse(t *testing.T) {
+	v := Parse([]byte(valid))
+	for k, want := range map[string]string{
+		Gate:          "`make check`",
+		LandingPath:   "a branch and a PR; no auto-merge. `/land-mr`.",
+		TargetBranch:  "`main`.",
+		CommitSubject: "the bead ID at the end,\nin parentheses.",
+		PrePushAudit:  "none.",
+		Host:          "github",
+	} {
+		if v[k] != want {
+			t.Errorf("%s = %q, want %q", k, v[k], want)
+		}
+	}
+	if v.Branch() != "main" || v.HostName() != "github" {
+		t.Errorf("Branch, HostName = %q, %q", v.Branch(), v.HostName())
+	}
+	if _, ok := v[Isolation]; ok {
+		t.Error("a key the file leaves out has a value")
+	}
+}
+
+// The files in use today must stay valid.
+func TestThisRepositorysFileIsValid(t *testing.T) {
+	if err := CheckFile(filepath.Join("..", "..")); err != nil {
+		t.Error(err)
+	}
+	if err := CheckFile(t.TempDir()); err != nil {
+		t.Errorf("a repository with no protocol file: %v", err)
+	}
+}
+
+func TestDefaultsMatchTheReference(t *testing.T) {
+	if !bytes.Contains(readRepoFile(t, "docs/reference-protocol-file.md"), append([]byte("```markdown\n"), append(defaultFile, "```\n"...)...)) {
+		t.Error("default.md differs from the default protocol block in docs/reference-protocol-file.md")
+	}
+}
+
+func TestCheck(t *testing.T) {
+	line := func(prefix string) string { // the line of valid that starts with prefix
+		for _, l := range strings.SplitAfter(valid, "\n") {
+			if strings.HasPrefix(l, prefix) {
+				return l
+			}
+		}
+		t.Fatalf("no line %q", prefix)
+		return ""
+	}
+	replace := func(prefix, with string) string { return strings.Replace(valid, line(prefix), with, 1) }
+	gitlab := func(target string) string {
+		f := strings.Replace(valid, "**Host:** github", "**Host:** gitlab", 1)
+		return strings.Replace(f, "a push and then `gh pr create`", "push options, `-o merge_request.create -o merge_request.target="+target+"`", 1)
+	}
+	landing := "- **Landing path:** direct, with `/ship-it`.\n- **Close contract:** x\n"
+	routine := "- **Loop auto-merge:** routine `scripts/arm.sh <n> <head-sha>`\n"
+	paths := "- **Routine paths:** `docs/*` and prose\n- **Carve-out paths:** `ci/*` `x`\n"
+
+	tests := []struct {
+		name, file string
+		want       string // "" for valid
+	}{
+		{"valid", valid, ""},
+		{"CRLF", strings.ReplaceAll(valid, "\n", "\r\n"), ""},
+		{"byte-order mark", bom + valid, ""},
+		{"no version stated", strings.Replace(valid, "Format `v:3`.", "", 1), ""},
+		{"older version", strings.Replace(valid, "v:3", "v:1", 1), ""},
+		{"newer version", strings.Replace(valid, "v:3", "v:4", 1), "format v:4, but this doneness knows up to v:3"},
+		{"empty file", "", "missing **Landing path:** (/bead-loop and /land-mr stop without it)"},
+		{"missing gate", replace("- **Gate", ""), "missing **Gate:** (/land-mr stops without it)"},
+		{"missing landing value", replace("  **MR body", ""), "missing **MR body:** (/land-mr stops without it)"},
+		{"missing close contract", replace("- **Close", ""), "missing **Close contract:**"},
+		{"another landing skill needs no /land-mr values", landing, ""},
+		{"a path is not a landing skill", strings.Replace(landing, "/ship-it", "/usr/bin/x", 1), "missing **Gate:**"},
+		{"empty value", replace("- **Gate", "- **Gate:**\n"), "line 5: **Gate:** has no value"},
+		{"value on the next line", replace("- **Gate", "- **Gate:**\n  `make check`\n"), ""},
+		{"value in a code block", replace("- **Gate", "- **Gate:**\n  ```sh\n  make check\n  ```\n"), ""},
+		{"template placeholder", replace("- **Gate", "- **Gate:** <the commands>\n"), "placeholder <the commands>"},
+		{"duplicate", valid + "- **Gate:** other\n", "**Gate:** appears 2 times (lines 5, 17)"},
+		{"label case", replace("- **Gate", "- **gate:** x\n"), "line 5: write the label exactly as **Gate:**"},
+		{"colon outside the bold", replace("- **Gate", "- **Gate**: x\n"), "line 5: write the label exactly as **Gate:**"},
+		{"unknown label", valid + "- **Notes:** hello\n", ""},
+		{"label in a code block", valid + "\n```\n- **Gate:** x\n```\n", ""},
+		{"branch with a space", replace("  **Target", "  **Target branch:** `my main`\n"), "must name one branch"},
+		{"host value", replace("- **Host", "- **Host:** bitbucket\n"), `must be gitlab or github, on the label's own line, not "bitbucket"`},
+		{"host twice", valid + "- **Host:** github\n", "**Host:** appears 2 times"},
+		{"host in a code block counts", valid + "\n```\n**Host:** gitlab\n```\n", "**Host:** appears 2 times"},
+		{"no host", replace("- **Host", ""), ""},
+		{"host against create", replace("- **Host", "- **Host:** gitlab\n"), "but Host is gitlab"},
+		{"push options on github", replace("  **Open", "  **Open the MR with:** `-o merge_request.create`\n"), "but Host is github"},
+		{"max none", replace("- **Max", "- **Max agents:** none.\n"), ""},
+		{"max range", replace("- **Max", "- **Max agents:** 2-3\n"), `must be a whole number from 1 to 999, or none, not "2-3"`},
+		{"max zero", replace("- **Max", "- **Max agents:** 0\n"), "whole number"},
+		{"max 1000", replace("- **Max", "- **Max agents:** 1000\n"), "whole number"},
+		{"max in prose too", valid + "\nAt most the maximum of agents.\n", "lines 15, 18 all hold both"},
+		{"max only in prose", replace("- **Max", "- **Notes:** max two agents\n"), "is not a **Max agents:** line"},
+		{"carve-outs block", valid + "- **Carve-outs block dispatch:** maybe\n", `must be yes or no, not "maybe"`},
+		{"carve-outs block with prose", valid + "- **Carve-outs block dispatch:** no. They are marked.\n", ""},
+		{"claim tool", valid + "- **Claim tool:** git\n", "must be bops or bd"},
+		{"issue sync", valid + "- **GitLab issue sync:** off\n", "must be configured or not configured"},
+		{"issue sync ok", valid + "- **GitLab issue sync:** not configured.\n", ""},
+		{"routine", valid + routine + paths, ""},
+		{"routine without paths", valid + routine, "routine also needs a **Routine paths:** line"},
+		{"routine without a sha", valid + "- **Loop auto-merge:** routine `arm <n>`\n" + paths, "<n> and <head-sha> once each"},
+		{"routine with a pipe", valid + "- **Loop auto-merge:** routine `arm <n> <head-sha> | tee x`\n" + paths, "one simple command"},
+		{"auto-merge value", valid + "- **Loop auto-merge:** always\n", "must be none or routine"},
+		{"wrapped globs", valid + "- **Routine paths:** `a`\n  `b`\n", "label's own line"},
+		{"no globs", valid + "- **Routine paths:** docs\n", "at least one glob"},
+		{"pools", valid + "- **Pools:** `laptop` (primary), `studio`\n", ""},
+		{"pools without a primary", valid + "- **Pools:** `laptop`, `studio`\n", "exactly one pool (primary), not 0"},
+		{"pool name", valid + "- **Pools:** `Laptop` (primary)\n", "may hold only"},
+		{"harness version", valid + "- **Harness version:** v0.1.0\n", ""},
+		{"harness version value", valid + "- **Harness version:** latest\n", `must be a release such as v1.2.3, or none, not "latest"`},
+		{"bare branch, then prose with backticks", replace("  **Target", "  **Target branch:** main (what `git symbolic-ref` prints).\n"), ""},
+		{"branch as prose", replace("  **Target", "  **Target branch:** the default branch.\n"), `must name one branch, not "the default branch."`},
+		{"push options at the target", gitlab("main"), ""},
+		{"push options at a second branch", gitlab("trunk"), `targets "trunk", but Target branch is "main"`},
+		{"push options at the template's mark", gitlab("<default branch>"), `targets "<default branch>", but Target branch is "main"`},
+		{"issue sync in backticks", valid + "- **GitLab issue sync:** `not configured`\n", ""},
+		{"landing skill by path", strings.Replace(landing, "/ship-it", ".claude/skills/ship-it/SKILL.md", 1), ""},
+		{"landing skill after the labels", "- **Landing path:** a branch.\n  **Target branch:** `main`.\n  Lands through `/ship-it`.\n- **Close contract:** x\n", ""},
+		{"a gate skill is not a landing skill", strings.Replace(landing, "/ship-it", "/verify", 1), "missing **Gate:**"},
+		{"commented-out duplicate", valid + "\n<!--\n- **Gate:** old\n-->\n", ""},
+		{"commented-out key", replace("- **Close", "<!-- - **Close contract:** x -->\n"), "missing **Close contract:**"},
+		{"comment inside an item", replace("  **MR body", "  <!-- **MR body:** old -->\n  **MR body:** new\n"), ""},
+		{"pools, then prose with backticks", valid + "- **Pools:** `laptop` (primary), `studio`. Set with `git config bead-loop.pool <name>`.\n", ""},
+		{"pools not first", valid + "- **Pools:** see `laptop` (primary)\n", "must name each pool"},
+		{"placeholder holding a placeholder", replace("- **Gate", "- **Gate:** <pattern, `refs/heads/<branch>`>\n"), "placeholder"},
+		{"landing label case", replace("  **Target", "  **Target Branch:** `main`\n"), "line 7: write the label exactly as **Target branch:**"},
+		{"landing label with the colon outside", replace("  **Pre-push", "  **Pre-push audit**: none\n"), "line 12: write the label exactly as **Pre-push audit:**"},
+		{"key in a numbered list", replace("- **Gate", "1. **Gate:** `make check`\n"), "line 5: **Gate:** is not read here"},
+		{"key nested in another item", replace("- **Gate", "- **Checks:** below\n  - **Gate:** `make check`\n"), "line 6: **Gate:** is not read here"},
+		{"key named again in prose", replace("- **Close", "- **Close contract:** see\n  **Gate:** above.\n"), ""},
+		{"landing labels unindented", strings.NewReplacer("  **Target branch:** `main`.\n  **Commit", "**Target branch:** `main`. **Commit").Replace(valid), ""},
+		{"landing values as nested bullets", strings.ReplaceAll(valid, "\n  **", "\n  - **"), ""},
+		{"empty nested bullet", strings.ReplaceAll(replace("  **MR body", "  **MR body:**\n"), "\n  **", "\n  - **"), "**MR body:** has no value"},
+		{"placeholder nested bullet", strings.ReplaceAll(replace("  **MR body", "  **MR body:** <where>\n"), "\n  **", "\n  - **"), "placeholder <where>"},
+		{"agents cannot land directly", strings.Replace(replace("  **Pre-push", ""), "a branch and a PR", "agents cannot land directly on main; a PR", 1), "missing **Pre-push audit:**"},
+		{"agents cannot land here", "- **Landing path:** agents cannot land here.\n- **Close contract:** x\n", ""},
+		{"target in parentheses", strings.Replace(gitlab("main"), "`-o merge_request.create -o merge_request.target=main`", "(-o merge_request.target=main).", 1), ""},
+		{"pools joined by and", valid + "- **Pools:** `studio` and `laptop` (primary)\n", ""},
+		{"two primaries joined by and", valid + "- **Pools:** `laptop` (primary) and `studio` (primary)\n", "exactly one pool (primary), not 2"},
+		{"branch named in prose", replace("  **Target", "  **Target branch:** the `develop` branch.\n"), "must name one branch, not \"the `develop` branch.\""},
+		{"host label with the colon outside, nested", replace("- **Host", "  **Host**: gitlab\n"), "write the label exactly as **Host:**"},
+		{"host in a numbered list", replace("- **Host", "1. **Host:** gitlab\n"), "**Host:** is not read here"},
+		{"NUL", valid + "\x00", "NUL byte"},
+		{"UTF-16", "\xff\xfe" + valid, "UTF-16"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := Check(File, []byte(tt.file))
+			switch {
+			case tt.want == "" && err != nil:
+				t.Errorf("got %v, want valid", err)
+			case tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)):
+				t.Errorf("got %v, want %q", err, tt.want)
+			case err != nil && !strings.HasPrefix(err.Error(), File+": "):
+				t.Errorf("%q does not name the file", err)
+			}
+		})
+	}
+}
+
+func TestCheckFileWhereDocsIsAFile(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "docs"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckFile(root); err != nil {
+		t.Errorf("a repository with no protocol file: %v", err)
+	}
+}
+
+func TestBranch(t *testing.T) {
+	for text, want := range map[string]string{
+		"`main`.": "main", "main. Never push to `release`.": "main", "main": "main",
+		"main (the default)": "main", "`release/1.x`, not `main`": "release/1.x", "": "",
+	} {
+		if got := (Values{TargetBranch: text}).Branch(); got != want {
+			t.Errorf("Branch of %q = %q, want %q", text, got, want)
+		}
+	}
+}
+
+func TestCheckReportsEveryProblem(t *testing.T) {
+	err := Check(File, []byte("- **Landing path:** `/land-mr`\n- **Host:** x\n"))
+	if err == nil {
+		t.Fatal("valid")
+	}
+	for _, want := range []string{"9 problems", "**Gate:**", "**Pre-push audit:**", "**Carve-outs:**", "**Close contract:**", "**Host:**"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("missing %q in:\n%v", want, err)
+		}
+	}
+}
+
+func TestOverlayRequiresNothing(t *testing.T) {
+	if err := CheckOverlay("org.md", []byte("- **Max agents:** 3\n")); err != nil {
+		t.Error(err)
+	}
+	for _, target := range []string{"`<default branch>`", "<default branch>", "`develop`"} {
+		text := "- **Landing path:** a branch.\n  **Target branch:** " + target + ".\n  **Open the MR with:** `-o merge_request.target=<default branch>`\n"
+		if err := CheckOverlay("org.md", []byte(text)); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := CheckOverlay("org.md", []byte("- **Max agents:** many\n")); err == nil || !strings.HasPrefix(err.Error(), "org.md: ") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestLayerOrder(t *testing.T) {
+	org := Parse([]byte("- **Max agents:** 3\n- **Blocking labels:** `frozen`\n"))
+	repo := Parse([]byte("- **Max agents:** 2\n"))
+	got := Layer(Defaults(), org, repo)
+	for k, want := range map[string]string{
+		MaxAgents:      "2",        // the repo beats the org
+		BlockingLabels: "`frozen`", // the org beats the defaults
+		CarveOuts:      "none.",    // the defaults fill the rest
+	} {
+		if got[k] != want {
+			t.Errorf("%s = %q, want %q", k, got[k], want)
+		}
+	}
+}
+
+func TestRenderRoundTrips(t *testing.T) {
+	v := Defaults()
+	v[Pools] = "`a` (primary)"
+	if got := Parse(Render("# x", v)); !maps.Equal(got, v) {
+		t.Errorf("got  %q\nwant %q", got, v)
+	}
+	// A value that opens with a block stays a block, on lines of its own.
+	v = Parse([]byte("- **Isolation:**\n  ```sh\n  git worktree add ../wt\n  ```\n- **Carve-outs:**\n  - CI files\n  - hook files\n- **Host:** github\n"))
+	want := "# x\n\n- **Isolation:**\n  ```sh\n  git worktree add ../wt\n  ```\n- **Host:** github\n- **Carve-outs:**\n  - CI files\n  - hook files\n"
+	if got := string(Render("# x", v)); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestFill(t *testing.T) {
+	add := Values{Gate: "other", MRBody: "two\nlines", Pools: "`a` (primary)"}
+	old := strings.Replace(valid, "  **MR body:** nothing required.\n", "", 1) + "\nTrailing prose.\n"
+	for name, eol := range map[string]string{"LF": "\n", "CRLF": "\r\n"} {
+		t.Run(name, func(t *testing.T) {
+			in := strings.ReplaceAll(old, "\n", eol)
+			got := string(Fill([]byte(in), add))
+			want := strings.ReplaceAll(strings.NewReplacer(
+				"  **Pre-push audit:** none.\n", "  **Pre-push audit:** none.\n  **MR body:** two\n  lines\n",
+				"sweep closes it.\n", "sweep closes it.\n- **Pools:** `a` (primary)\n",
+			).Replace(old), "\n", eol)
+			if got != want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, want)
+			}
+			if again := string(Fill([]byte(got), add)); again != got {
+				t.Errorf("a second Fill changed the file:\n%s", again)
+			}
+		})
+	}
+	for _, in := range []string{"", "# Title\n", "# Title", "- **Host:** github"} {
+		got := Fill([]byte(in), Values{LandingPath: "x", TargetBranch: "y"})
+		v := Parse(got)
+		if !strings.HasPrefix(string(got), in) || v[LandingPath] != "x" || v[TargetBranch] != "y" {
+			t.Errorf("Fill(%q) = %q", in, got)
+		}
+	}
+}
+
+// Fill never lands inside a paragraph or a comment.
+func TestFillKeepsParagraphsAndCommentsWhole(t *testing.T) {
+	const wrapped = "- **Close contract:** do not close\nthe bead at hand-off; `x` does.\n"
+	const add = "- **Carve-outs:** none.\n"
+	const comment = "\n<!-- examples\n- **Pools:** `a` (primary)\n-->\n"
+	for in, want := range map[string]string{
+		wrapped:               wrapped + add,
+		wrapped + "# Next\n":  wrapped + add + "# Next\n",
+		wrapped + "* other\n": wrapped + add + "* other\n",
+		wrapped + comment:     wrapped + add + comment,
+		"- **Gate:** a\n  <!-- revisit\nlater -->\n": "- **Gate:** a\n  <!-- revisit\nlater -->\n" + add,
+		"- **Gate:** a\n**Host:** github":            "- **Gate:** a\n**Host:** github\n" + add,
+	} {
+		got := string(Fill([]byte(in), Values{CarveOuts: "none."}))
+		if got != want {
+			t.Errorf("got:\n%s\nwant:\n%s", got, want)
+		}
+	}
+	if got := Parse([]byte(wrapped))[CloseContract]; got != "do not close\nthe bead at hand-off; `x` does." {
+		t.Errorf("Close contract = %q", got)
+	}
+}
+
+// Host and Max agents are read by skills/bead-loop/bin/bead-loop. This runs
+// that script on the same lines, so the two readings cannot drift apart.
+func TestAgreesWithTheBeadLoopScript(t *testing.T) {
+	script, err := filepath.Abs(filepath.Join("..", "..", "skills", "bead-loop", "bin", "bead-loop"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "p.md")
+	run := func(args ...string) string {
+		cmd := exec.Command("sh", append([]string{script}, args...)...)
+		cmd.Dir = filepath.Dir(file)
+		out, _ := cmd.CombinedOutput()
+		return string(out)
+	}
+	for _, text := range []string{
+		"- **Max agents:** none", "- **Max agents:** none.", "**Max agents:** 4, heavy", "    * **Max agents:** 999",
+		"- **Max agents:** 0", "- **Max agents:** 1000", "- **Max agents:** 2-3", "- **Max agents:** `2`", "- **Max agents:**",
+		"- **Max Agents:** 2", "- **Max agents**: 2", "Max agents: 2", "1. **Max agents:** 2", bom + "- **Max agents:** 3",
+		"- **Max agents:** 2 **Max agents:** 3", "- **Max agents:** 2\n- **Max agents:** 2",
+		"```\n- **Max agents:** 2\n```", "```\nx\n```\n- **Max agents:** 2", "~~~\n```\n~~~\n- **Max agents:** 2",
+		"max_agents", "MaxSubagents", "AgentsMax", "agents (max 2)", "maximal agent", "maxed agents", "--maxWorkers for an agent", "agentic maximal",
+		"- **Max agents:** 2\r", "at most 2 agents", "MAXIMUM of ten AGENTS",
+	} {
+		if err := os.WriteFile(file, []byte(text+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out := run("max-agents", file)
+		if !strings.HasPrefix(out, "max-agents=") {
+			t.Fatalf("%q: the script did not run: %s", text, out)
+		}
+		ours := maxAgentsProblem([]byte(text + "\n"))
+		if strings.Contains(out, "=invalid") != (ours != "") {
+			t.Errorf("%q: the script says %q, we say %q", text, strings.TrimSpace(out), ours)
+		}
+	}
+	for _, text := range []string{
+		"- **Host:** github", "**Host:** `gitlab`.", "  * **Host:** github, public", "- **Host:** GitHub", "- **Host:**",
+		"- **Host:** github\n- **Host:** github", "```\n- **Host:** gitlab\n```", "- **Host:** github;", "- **Host:** `github.`",
+	} {
+		if err := os.WriteFile(file, []byte(text+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out := strings.TrimSpace(run("host", "--protocol", file, "detect"))
+		host, problem := readHost([]byte(text + "\n"))
+		if ok := out == "host="+host; ok != (problem == "") {
+			t.Errorf("%q: the script says %q, we say %q %q", text, out, host, problem)
+		}
+	}
+}
+
+func TestMissing(t *testing.T) {
+	if got := Missing([]byte(valid)); len(got) != 0 {
+		t.Errorf("valid file is missing %q", got)
+	}
+	if got := Missing([]byte("- **Landing path:** `/other`\n")); !slices.Equal(got, []string{CloseContract}) {
+		t.Errorf("missing = %q", got)
+	}
+}

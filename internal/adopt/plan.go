@@ -24,6 +24,7 @@ type Options struct {
 	Shared      bool          // --shared: committed .claude/settings.json instead of local settings
 	HookTimeout time.Duration // --hook-timeout
 	Binary      string        // absolute path of this gate binary, for the local hook
+	OrgProtocol string        // --org-protocol: an org's overlay for the agent protocol file; "" for none
 }
 
 // Change is one file adopt writes.
@@ -93,6 +94,9 @@ func Build(ctx context.Context, opts Options) (*Plan, error) {
 		return nil, err
 	}
 	if err := p.addRules(opts); err != nil {
+		return nil, err
+	}
+	if err := p.addProtocol(ctx, opts); err != nil {
 		return nil, err
 	}
 
