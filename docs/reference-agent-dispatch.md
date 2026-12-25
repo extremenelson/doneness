@@ -827,6 +827,14 @@ The third and fourth fields are the bare letter `y` or `n`, never `carve-out y`.
 dn-abc1 | MR 123 opened | y | n | /review (converged) | 3 | none
 ```
 
+The fifth field names the review and, in brackets, how it ended. Write `(converged)` only when
+the last pass converged and nothing in the diff changed after it; otherwise write `(not
+converged)` or `(incomplete)`, with why. Never leave the result out.
+`handback` reads that field where the branch has an MR: anything it cannot read as converged
+prints `review=unfinished`, is recorded on the bead as a `review unfinished:` entry and keeps
+the orchestrator from arming the MR. It never stops the run or holds a slot. It is the
+agent's own word, not a read of the review log.
+
 Write an MR as `MR <n>`, never `!<n>`: step 5 records the line as a `handed back:` comment,
 and the merge read takes a bare `!<n>` in any comment as the bead's MR. The template used to
 read as labels (`carve-out y/n`). Read 2026-10-22 from the ledger's `stopped claiming:`

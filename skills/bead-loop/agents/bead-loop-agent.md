@@ -7,7 +7,7 @@ isolation: worktree
 
 # Loop agent rules
 
-Contract of these rules: 36
+Contract of these rules: 37
 Before anything else, compare that number with the brief's `Contract` line. If they differ, or
 there is no such line, the run and these rules are from different versions: change nothing and
 hand back with the status `stopped: rules mismatch`.
@@ -212,5 +212,8 @@ both before editing):
 Hand back with exactly one final line, and nothing after it, each <…> field replaced
 by its value:
 <id> | <status> | <carve-out: y or n> | <auto-merge armed: y or n> | <review used> | <tests added> | <new beads filed>
+The fifth field names the review and, in brackets, how it ended. Write `(converged)` only when
+the last pass converged and nothing in the diff changed after it; otherwise write `(not
+converged)` or `(incomplete)`, with why. Never leave the result out.
 The third and fourth fields are the bare letter y or n, never "carve-out y". For example:
 proj-abc1 | MR 123 opened | y | n | /review (converged) | 3 | none

@@ -978,6 +978,18 @@ a bead and its sub-bead share a branch suffix, which the git sources already had
   done, and a stop there would cost a run for a check whose only output is a report line.
   The agent says the check did not run, which is what step 7 already asks of a refused call.
 
+- **An MR whose review did not finish is flagged, not held.** `/land-mr` says to stop before
+  the push when a review does not converge, but in one run of 87 beads, 14 of the last
+  hand-backs had an MR open whose own report said the review was not converged or not
+  complete, and the loop handled each like any other. The report line already carried the
+  fact in a free-text field nobody had to read. Reading it in the script makes it an entry, a
+  tag and a line in step 6, so the person merging sees it. It holds no slot and re-dispatches
+  nothing, because several of the 14 were only a comment or test edit after the last pass, and
+  another agent run costs more than a look. It does keep the MR from being armed: an armed
+  MR's only reader is the agent's own review. Text that cannot be read as converged counts as
+  unfinished, since a false flag costs a look and a missed one an unreviewed merge. What it
+  cannot see: an agent that writes `(converged)` when the review was not.
+
 ### Arming auto-merge, where the protocol opts in
 
 Decided 2026-10-11, for such a repo only. Agents still never arm or merge: the
