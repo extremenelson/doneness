@@ -25,6 +25,8 @@
 #     about the repository the current directory is in, as the sweep's step 4 checks did, and
 #     `branch-release` asks git the same way, as the clean-tree release's block did;
 #     `source` asks git about the checkout the directory it is given is in, read-only;
+#     `agent-def` reads HOME and CLAUDE_CONFIG_DIR, to find the user's agent definitions, and
+#     `agent-prefs` asks git for origin's default branch's copy of the file it is given;
 #     `lint` asks bd, or reads the file it is given, and with --bops asks bops too;
 #     the `bops-*` subcommands and that call ask bops, capped by `timeout` or `gtimeout` at
 #     BEAD_LOOP_BOPS_CAP seconds; `host` reads the protocol file it is given and asks git
@@ -50,6 +52,13 @@ usage: bead-loop <subcommand> [arguments]
   version              print contract=<n>, the output contract SKILL.md was written for
   source <skill dir>   step 0's check of the skill's checkout: branch=, default=, dirty=,
                        ahead=, behind=, then source=ok, behind <n> or stop: <reasons>
+  agent-def <skill dir>
+                       step 0's check of the installed loop-agent definition: agent=ok, or
+                       agent=fallback: <why>
+  agent-rules <skill dir>
+                       the loop agent's rules, as step 4's fallback prompt pastes them
+  agent-prefs <file>   the protocol file's Agent preferences, as landed on origin's default
+                       branch: prefs=none, prefs=set: <text> or prefs=invalid: <why>
   new-label            print a fresh run label: run=loop-run:<UTC stamp>-<pid>
   label-check <label>  print label=ok, or fail with "run label is empty or malformed"
   scratch <label>      make the run's scratch directory and print scratch=<path>
@@ -175,7 +184,7 @@ EOF
 # or stranded; 31: handback; 32: handback's --carve and --target, its carve= line
 # and carve entry stop, and runstate's carve-disagree tag; 33: handback reading the MR
 # URL and sha from --file, its --mr and --sha now usage errors, and its bops-land=not run
-# reasons; 34: lint, and readback's unready).
+# reasons; 34: lint, and readback's unready; 35: agent-def, agent-rules and agent-prefs).
 # Not raised for
 # runstate printing `-` for an assignee bd answers as an empty string: that column
 # printed blank before, and `-` is the form SKILL.md already reads. Nor for branch-matches
@@ -188,7 +197,7 @@ EOF
 # assignee that is only white space, for the empty string's reason. Nor for host's GitLab calls
 # naming origin's project with -R and auth naming gitlab.com: every line is as before,
 # and an origin path that is not <group>/<project> is a did-NOT-run line, never a verdict.
-CONTRACT=34
+CONTRACT=35
 
 # The labels that keep a bead from dispatch before any protocol adds its own: step 2's
 # candidate list excludes them and the read-back reports `label` for them. One list, so the two
@@ -574,6 +583,197 @@ cmd_source() {
     echo "source=ok"
   else
     echo "source=behind $behind"
+  fi
+}
+
+# Step 0's choice of dispatch form, and the rules the fallback pastes. The rules every dispatched
+# agent follows have one home, agents/bead-loop-agent.md beside SKILL.md: a Claude Code agent
+# definition whose body is the agent's system prompt. `agent-def` says whether the harness would
+# load that same text for the name; `agent-rules` prints the body, for the prompt of a
+# general-purpose agent where it would not.
+AGENT_NAME=bead-loop-agent
+# agent_named <file>: does the file's frontmatter hold AGENT_NAME? The harness takes a
+# definition's identity from its name field alone, never from the file's name. YAML spells that
+# field many ways, so the name anywhere in the frontmatter counts: another agent's description
+# that mentions it costs a needless fallback, and a spelling passed over would cost the check.
+# So does a character escape or an escaped line end, either of which could spell the name.
+agent_named() {
+  LC_ALL=C awk -v n="$AGENT_NAME" '
+    NR == 1 { sub(/^\357\273\277/, ""); if ($0 !~ /^---[ \t\r]*$/) exit; next }
+    /^---[ \t\r]*$/ { exit }
+    index($0, n) || /\\([xuU]|\r?$)/ { ok = 1; exit }
+    END { exit !ok }' <"$1" 2>/dev/null
+}
+# agent_body <file>: the text after the frontmatter, the blank lines ahead of it dropped. Fails
+# where the frontmatter does not close or nothing but blank lines follows it.
+agent_body() {
+  LC_ALL=C awk '
+    NR == 1 { if ($0 !~ /^---[ \t\r]*$/) exit; next }
+    !body && /^---[ \t\r]*$/ { body = 1; next }
+    body && (some || /[^ \t\r]/) { some = 1; print }
+    END { exit !some }' <"$1" 2>/dev/null
+}
+# agent_own <subcommand> <skill dir>: set own to the skill's definition, or say it cannot be used.
+agent_own() {
+  own=$2/agents/$AGENT_NAME.md
+  if ! { [ -f "$own" ] && [ -r "$own" ] && agent_named "$own" && agent_body "$own" >/dev/null; }
+  then
+    printf '%s\n' "$1 did NOT run: no usable definition at $(arg_clean "$own")" >&2
+    exit 1
+  fi
+}
+# agents_in <directory>: the first definition of the name under it whose text is not the skill's
+# own goes to `bad`, and `seen` is set for any. Subfolders and links are followed, as the harness
+# follows them. The text is compared, not where a link leads, so a link into another checkout
+# passes only while it holds the same rules.
+agents_in() {
+  [ -d "$1" ] || return 0
+  files=$(find -L "$1" -type f -name '*.md' 2>/dev/null)
+  while IFS= read -r file; do
+    { [ -n "$file" ] && agent_named "$file"; } || continue
+    seen=yes
+    [ -n "$bad" ] || cmp -s "$file" "$own" || bad=$file
+  done <<EOF
+$files
+EOF
+}
+# Prints agent=ok, or agent=fallback: <why>. It reads the user's directory and every
+# .claude/agents from the current directory up to the repository's top, which are the places the
+# harness reads that a run can check. One definition that differs is a fallback wherever it is, so
+# which of two wins never matters. A managed or --agents definition, which would win over both,
+# is not seen, and a plugin's has a scoped name of its own.
+cmd_agent_def() {
+  [ "$#" -eq 1 ] || usage_error "agent-def takes one argument, the skill dir"
+  agent_own agent-def "$1"
+  user=${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/agents
+  seen=
+  bad=
+  agents_in "$user"
+  here=$(pwd -P)
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || top=$here
+  while :; do
+    agents_in "${here%/}/.claude/agents"
+    case $here in "$top" | / | '') break ;; esac
+    here=${here%/*}
+  done
+  if [ -n "$bad" ]; then
+    printf '%s\n' "agent=fallback: $(arg_clean "$bad") differs from the skill's copy"
+  elif [ -z "$seen" ]; then
+    printf '%s\n' "agent=fallback: no definition named $AGENT_NAME in $(arg_clean "$user") or this repo's .claude/agents"
+  else
+    echo "agent=ok"
+  fi
+}
+cmd_agent_rules() {
+  [ "$#" -eq 1 ] || usage_error "agent-rules takes one argument, the skill dir"
+  agent_own agent-rules "$1"
+  agent_body "$own"
+}
+
+# Step 0's read of the protocol file's `**Agent preferences:**` line, the owner's standing text
+# for every agent, which step 4 writes into each brief. prefs_of reads a protocol file on stdin
+# and prints prefs=none (no line, or the one word `none`), prefs=set: <text>, or prefs=invalid:
+# <why>. The value runs from the label over the lines indented deeper than it, joined by spaces.
+# A value cut short could say the opposite of what the owner wrote, so only a heading, a rule or
+# another **Label:** may follow it, blank lines between or not, and any other line is invalid. So
+# are a value ending in a colon or holding an HTML comment, and a label in a fence or a comment,
+# twice, or in another spelling.
+# Control bytes print as `?`, so the text cannot start a line of its own; other bytes are kept.
+prefs_of() {
+  LC_ALL=C tr -d '\000' | LC_ALL=C awk '
+    function indent(s) { match(s, /^[ \t]*/); return RLENGTH }
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+    function bad(why) { print "prefs=invalid: " why; done = 1; exit }
+    {
+      sub(/\r$/, "")
+      if (NR == 1) sub(/^\357\273\277/, "")
+      s = $0
+      sub(/^[ \t]+/, "", s)
+      fence = (s ~ /^(```|~~~)/)
+      blank = (s == "")
+      ends = (s ~ /^##?#?#?#?#?([ \t]|$)/ || s ~ /^([-*+][ \t]+)?\*\*[^*]+:\*\*/)
+      rule = s
+      gsub(/[ \t]/, "", rule)
+      if (rule ~ /^(---+|\*\*\*+|___+)$/) ends = 1
+      # The label, or one meant as it: the two words marked up in any way, or with a colon.
+      near = tolower(s)
+      sub(/^([-*+]|[0-9]+[.)])[ \t]+/, "", near)
+      near = (near ~ /^[#>*_][#>*_ \t]*agent[ \t]+preferences?/ || near ~ /^agent[ \t]+preferences?[ \t]*:/)
+    }
+    state == 1 && !blank && indent($0) <= at && !ends {
+      bad("line " NR " continues the value but is not indented under it")
+    }
+    state == 1 && (blank || indent($0) <= at) { state = blank ? 2 : 3 }
+    state == 1 && fence { bad("line " NR " puts a fenced code block in the value") }
+    state == 1 && /<!--/ { bad("line " NR " puts an HTML comment in the value") }
+    state == 1 { text = text " " trim($0); next }
+    state == 2 && !blank {
+      if (indent($0) > at || !ends) bad("line " NR " continues the value after a blank line")
+      state = 3
+    }
+    # A fence closes only on its own character, at least as long, with nothing after it.
+    fence && !remark {
+      match(s, /^(~+|`+)/)
+      if (!infence) { infence = RLENGTH; mark = substr(s, 1, 1) }
+      else if (substr(s, 1, 1) == mark && RLENGTH >= infence && substr(s, RLENGTH + 1) ~ /^[ \t]*$/)
+        infence = 0
+      next
+    }
+    near {
+      if (s !~ /^([-*+][ \t]+)?\*\*Agent preferences:\*\*/)
+        bad("line " NR " is not spelled **Agent preferences:**")
+      if (infence) bad("line " NR " is inside a fenced code block")
+      if (remark) bad("line " NR " is inside an HTML comment")
+      if (/<!--/) bad("line " NR " puts an HTML comment in the value")
+      if (first) bad("lines " first " and " NR " both hold the label")
+      first = NR
+      at = indent($0)
+      text = s
+      sub(/^([-*+][ \t]+)?\*\*Agent preferences:\*\*/, "", text)
+      text = trim(text)
+      state = 1
+    }
+    # remark: whether this line leaves an HTML comment open.
+    !infence {
+      while (i = index(s, remark ? "-->" : "<!--")) {
+        s = substr(s, i + (remark ? 3 : 4))
+        remark = !remark
+      }
+    }
+    END {
+      if (done) exit
+      text = trim(text)
+      if (first && text == "") print "prefs=invalid: line " first " holds nothing after the label"
+      else if (text ~ /:$/)
+        print "prefs=invalid: line " first " ends in a colon, so the text it introduces is not in the value"
+      else if (!first || tolower(text) ~ /^none\.?$/) print "prefs=none"
+      else print "prefs=set: " text
+    }' | LC_ALL=C tr '\001-\010\013-\037\177' '?'
+}
+# The line counts only as landed on origin's default branch, which every agent's branch starts
+# from. The working copy is read too, and a line that differs there is invalid, so an edit or a
+# commit nobody has landed is neither followed nor passed over in silence. No origin/HEAD reads
+# as no landed line. The caller fetches first.
+# max-agents, which step 1 runs on the same file, stops the run on a UTF-16 one.
+cmd_agent_prefs() {
+  [ "$#" -eq 1 ] || usage_error "agent-prefs takes one argument, the protocol file"
+  f=$1
+  case $f in -*) f=./$f ;; esac
+  if ! { [ -f "$f" ] && [ -r "$f" ]; }; then
+    printf '%s\n' "agent-prefs did NOT run: cannot read $(arg_clean "$1")" >&2
+    exit 1
+  fi
+  case $f in */*) dir=${f%/*} ;; *) dir=. ;; esac
+  now=$(prefs_of <"$f")
+  landed=$(git -C "${dir:-/}" show "refs/remotes/origin/HEAD:./${f##*/}" 2>/dev/null | prefs_of)
+  case $now in
+    prefs=*) ;;
+    *) echo "agent-prefs did NOT run: awk or tr failed" >&2; exit 1 ;;
+  esac
+  if [ "$now" != "$landed" ]; then
+    echo "prefs=invalid: the Agent preferences line differs from the one on origin's default branch"
+  else
+    printf '%s\n' "$now"
   fi
 }
 
@@ -5163,6 +5363,9 @@ shift
 case $sub in
   version) cmd_version "$@" ;;
   source) cmd_source "$@" ;;
+  agent-def) cmd_agent_def "$@" ;;
+  agent-rules) cmd_agent_rules "$@" ;;
+  agent-prefs) cmd_agent_prefs "$@" ;;
   new-label) cmd_new_label "$@" ;;
   label-check) cmd_label_check "$@" ;;
   scratch) cmd_scratch "$@" ;;

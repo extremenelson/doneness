@@ -12,8 +12,8 @@
 # cannot see those assignments, and naming them here keeps SC2154 on for every other lower-case
 # name, so a mistyped one is still caught; shellcheck never reports an upper-case name such as L.
 # A no-op at run time. Add a name here when a new case reads one set elsewhere.
-: "${bl-}" "${bsv-}" "${ctlq-}" "${ctlv-}" "${err-}" "${nl-}" "${out-}" "${root-}" "${skill-}" \
-  "${url-}" "${work-}"
+: "${agentdef-}" "${bl-}" "${bsv-}" "${ctlq-}" "${ctlv-}" "${err-}" "${nl-}" "${out-}" \
+  "${root-}" "${skill-}" "${url-}" "${work-}"
 
 # ---- report-line and handback-mrs --------------------------------------------------------------
 # Step 5's two hand-back checks. report-line reads text only, so it needs no shim. A report
@@ -772,12 +772,13 @@ lock_has() { lock_flat "$1" | grep -q -F -- "$2"; }
 lock_count() {
   lock_flat "$1" | P="$2" awk 'BEGIN { p = ENVIRON["P"]; if (p == "") { print -1; exit } } { s = $0; while ((i = index(s, p)) > 0) { n++; s = substr(s, i + length(p)) } } END { if (p != "") print n + 0 }'
 }
-# The lock retry reads only bd's own failure, never a veto's text, in both of SKILL.md's
-# copies, the agent prompt's and the orchestrator's.
-# shellcheck disable=SC2016  # the patterns are SKILL.md's text, matched literally
-if [ "$(lock_count "$skill" 'Only `bd`'"'"'s own failure triggers it, never')" -eq 2 ]
+# The lock retry reads only bd's own failure, never a veto's text, in the skill's two copies:
+# the agent definition's and SKILL.md's, which is the orchestrator's.
+# shellcheck disable=SC2016  # the patterns are the files' text, matched literally
+if [ "$(lock_count "$skill" 'Only `bd`'"'"'s own failure triggers it, never')" -eq 1 ] &&
+   [ "$(lock_count "$agentdef" 'Only `bd`'"'"'s own failure triggers it, never')" -eq 1 ]
 then pass
-else fail "SKILL.md's two lock-retry copies do not both limit the trigger to bd's own failure"; fi
+else fail "the skill's two lock-retry copies do not both limit the trigger to bd's own failure"; fi
 lock_lm=$root/skills/land-mr/SKILL.md
 lock_ref=$root/docs/reference-agent-dispatch.md
 lock_rat=$root/skills/bead-loop/RATIONALE.md
@@ -786,7 +787,7 @@ lock_bp=$root/skills/bead-prep/SKILL.md
 # the exit-124 and exit-3 exclusions fail-closed, and reads a failing command that is a lone
 # bd call by its merged output (decided 2026-12-02 by the owner).
 # shellcheck disable=SC2016  # the patterns are the files' text, matched literally
-for f in "$skill" "$lock_lm" "$lock_ref"; do
+for f in "$agentdef" "$lock_lm" "$lock_ref"; do
   for p in 'Only `bd`'"'"'s own failure triggers it, never' \
            'exits 124' 'exits 3 with nothing rejected' \
            'where the output quotes the lock sentence' \
@@ -795,10 +796,10 @@ for f in "$skill" "$lock_lm" "$lock_ref"; do
     else fail "the lock retry in $f lost: $p"; fi
   done
 done
-# The agent prompt's copy reports every re-run in the hand-back, and land-mr's step 7 report
+# The agent definition's copy reports every re-run in the hand-back, and land-mr's step 7 report
 # names every re-run.
-if lock_has "$skill" 'Report every re-run in the hand-back'; then pass
-else fail "SKILL.md's agent-prompt lock retry lost its re-run report"; fi
+if lock_has "$agentdef" 'Report every re-run in the hand-back'; then pass
+else fail "the agent definition's lock retry lost its re-run report"; fi
 if lock_has "$lock_lm" 'every locked-ledger re-run'; then pass
 else fail "$lock_lm's step 7 report does not name every locked-ledger re-run"; fi
 # A skill-script call that runs its bd calls one at a time and relays each one's own stderr
@@ -831,7 +832,7 @@ if lock_has "$lock_lm" 'on a `dolt: ` line'; then pass
 else fail "land-mr's unpublished count does not tie its lock re-run to bd where's own lines"; fi
 # No copy of the rule triggers on a veto's text or an exit 3's output any more, nor says one
 # retry clears every collision, matched whatever the letter case.
-for f in "$skill" "$lock_lm" "$lock_ref" "$lock_rat" "$lock_bp"; do
+for f in "$skill" "$agentdef" "$lock_lm" "$lock_ref" "$lock_rat" "$lock_bp"; do
   if lock_flat "$f" | grep -q -i -F -e 'whose message carries that text is covered too' \
        -e 'unless the exit 3' -e 'a hook or gate veto carrying that' \
        -e 'An exit 3 whose output quotes the lock sentence is the exception' \
@@ -2301,6 +2302,11 @@ for c in "--carve x" "--target master" "--carve x --carve y --target master" \
   then pass
   else fail "handback $c: want a usage error with nothing written, got $rc"; fi
 done
+# The agent definition is every agent's rules, so step 5's globs carve it as arming check 6 does.
+# shellcheck disable=SC2016  # the backticks are SKILL.md's markdown, matched literally
+if lock_has "$skill" '`skills/bead-loop/bin/*`, `skills/bead-loop/agents/*`, `docs/reference-agent-dispatch.md`'
+then pass
+else fail "SKILL.md step 5's carve globs do not name the agent definition"; fi
 if grep -q "bin/bead-loop' handback '<id>' '<run label>' '<branch>' --file '<that path>' --carve '<carve globs>' --target '<target>'" "$skill"
 then pass; else fail "SKILL.md step 5 does not pass --carve and --target to handback"; fi
 # Nothing copied from the hand-back goes on handback's command line: SKILL.md names no
