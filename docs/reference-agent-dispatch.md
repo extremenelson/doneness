@@ -588,6 +588,14 @@ standard (`reference-bead-standard.md`, "Claim, work, release, close").
   one before it. A fingerprint gate needs a review of the final tree, so a fix still costs
   one re-review, and that re-review diffs the whole branch again. On it, fix only what lies
   in the lines the fix touched, file the rest as follow-up beads, and stop.
+- **An owner's choice ends the review at that cycle** (decided 2026-12-25 by the owner). A
+  real finding on what this diff is for, whose fix is a choice the bead and the repo's docs
+  leave open, is not settled by another cycle. The agent picks no answer, stops with the
+  status `review not converged`, and puts an `Owner question:` part in the hand-back body:
+  the finding, one question, two to four options with their costs, and the option it would
+  take. The orchestrator shows it to the owner at once and carries on. A choice met before
+  the review is still the scope cap's, and one outside the diff's purpose is still a
+  follow-up bead.
 - **Count every finding in the review row, and pass the findings by file.** In the
   `gstack-review-log` row, count every finding, and pass the findings with
   `--findings <file>`, a file you write with the Write tool under `/tmp`, outside the

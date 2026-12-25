@@ -177,6 +177,18 @@ what lies in lines an earlier fix touched. If it ends with `converged: false`, s
 4 and report what is left. If the tree changes after it records, for any reason, invoke
 `/review` once more, and no more than once; if it changes again, stop and report.
 
+**A finding only the owner can settle ends the review at once.** That is a real finding,
+squarely what this diff is for, whose fix is a choice that the arguments, the bead and the
+repo's docs leave open: what the behaviour should be, how far the scope goes, or which known
+gap to accept. Another cycle cannot settle it. On whichever cycle it appears, pick no answer,
+fix nothing more and start no further cycle. Let the pass record its row with that finding
+`open` and `converged: false`, stop before step 4, and report the choice as an
+`Owner question:` part: the finding with its `file:line`, one question, two to four options with what
+each one costs, and the option you would take and why. Several such findings go in the one
+part, one question each. A fix that is only hard is not an owner's choice, and neither is one
+with a single correct answer: fix those. A choice outside what this diff is for is a
+follow-up bead and does not stop the review.
+
 Do not edit after the review. Some repos gate the commit on a fingerprint of the reviewed tree,
 and some require a review before every commit. Both hold when the review is last and one
 commit follows it.

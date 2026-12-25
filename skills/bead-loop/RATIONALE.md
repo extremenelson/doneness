@@ -881,6 +881,16 @@ a bead and its sub-bead share a branch suffix, which the git sources already had
   and no note form has been measured against the harness check (step 4's scope-cap rule).
   The `refusal` cause in the `needs land:` entry lets a later read tell it from a review that
   did not converge.
+- **A review that meets an owner's choice stops at that cycle and asks** (decided 2026-12-25
+  by the owner). Read that day from the public beads-ops ledger, over the 87 beads one run
+  dispatched and got back: the review of 8 did not converge on the first agent, and they took
+  about 18 agent-hours between them, where a bead one agent finished took a median of about
+  half an hour. At least 4 of the 8 (bops-tpt1, bops-a3lt, bops-tj2m, bops-csxs) moved only
+  once the owner had settled a design choice or the scope, after up to three cycles had been
+  spent on it. The status stays `review not converged`, so `report-line` and what
+  happens to the work are unchanged. The question is
+  shown and not waited on, because the run asks the user nothing once it has started. Not
+  yet read in a live run.
 - **The agent's branch at a clean-tree release** (decided 2026-10-12 by the owner). The branch name is deterministic, and a release left the
   agent's local branch behind. Two outcomes followed, both bad. With the worktree still
   there, step 3's stale check matches its branch and leaves the next claim claimed, hidden
