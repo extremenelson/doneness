@@ -393,7 +393,7 @@ with the Read tool, in pages with `offset` and `limit` if it is long.
      exit from either stops the skill.
    - **`/bead-loop`'s script**, reached as that skill reaches it:
      `(cd -P ~/.claude/skills/bead-loop && pwd -P)`, the parentheses included, prints
-     `<bl>`, and `'<bl>/bin/bead-loop' version` must print `contract=36`, the output this
+     `<bl>`, and `'<bl>/bin/bead-loop' version` must print `contract=37`, the output this
      step reads. No output, no executable, or another contract: say so, run neither read
      below, and pass `/dev/null` for both files and `--arg drop no` to the last call.
    - **The merge read**. Each row is `id !iid state source-branch head-sha landed-sha

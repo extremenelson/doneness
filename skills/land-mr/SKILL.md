@@ -408,6 +408,8 @@ The third and fourth fields are the bare letter `y` or `n`, never `carve-out y`.
 proj-abc1 | MR 123 opened | y | n | /review (converged) | 3 | none
 ```
 
+The review field says `(converged)` only when the last pass converged and nothing in the diff
+changed after it; otherwise it says `(not converged)` or `(incomplete)`, with why.
 Carve-out is `y` when the diff touches any of the protocol's carve-outs, and when unclear.
 Auto-merge armed is always `n`. Then stop.
 

@@ -864,6 +864,16 @@ expect "runstate: a carve-out disagreement entry is the carve-disagree tag" 0 \
   "$(lines 't-cdis in_progress A Teammate handed-back,carve-disagree' \
     "run=$L cap=none limit=none topic=none parent=none claimed=0 stranded=0 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T09:04:00Z")" ""
 
+# Its review unfinished entry is the review-unfinished tag, last, and moves no count either.
+mkbead runf t-runf in_progress 'A Teammate' '' \
+  2026-10-15T09:04:00Z "$L handed back: t-runf | MR 7 opened | n | n | /review (not converged) | 1 | none" \
+  2026-10-15T09:04:01Z "$L review unfinished: /review (not converged)"
+mklist runf
+run_rs runf 0 '' runstate "$L"
+expect "runstate: a review unfinished entry is the review-unfinished tag" 0 \
+  "$(lines 't-runf in_progress A Teammate handed-back,review-unfinished' \
+    "run=$L cap=none limit=none topic=none parent=none claimed=0 stranded=0 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T09:04:00Z")" ""
+
 # A stopped claiming entry alone sets stopped=yes; a held entry is no clock time.
 mkbead stopped t-stop in_progress 'A Teammate' '' \
   2026-10-15T09:00:00Z "$L held: waits on !5" \
@@ -1856,7 +1866,7 @@ if grep -q "^Contract: $want_contract\$" "$skill" &&
 else fail "the brief and the agent definition do not both name contract $want_contract"; fi
 # That works only if the number moves with the rules, so their checksum is kept beside it. When
 # this fails, raise CONTRACT for a change to rules that have landed, then write the new pair.
-ad_pin='36 1579097985'
+ad_pin='37 4089239999'
 ad_now="$want_contract $(cksum <"$agentdef" | cut -d ' ' -f 1)"
 if [ "$ad_now" = "$ad_pin" ]; then pass
 else fail "the agent definition changed: want contract and checksum $ad_pin, got $ad_now"; fi
