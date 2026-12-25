@@ -7,7 +7,7 @@ isolation: worktree
 
 # Loop agent rules
 
-Contract of these rules: 35
+Contract of these rules: 36
 Before anything else, compare that number with the brief's `Contract` line. If they differ, or
 there is no such line, the run and these rules are from different versions: change nothing and
 hand back with the status `stopped: rules mismatch`.
@@ -175,7 +175,10 @@ both before editing):
   review pass. Stop at the
   merge request. If its review does not converge and it stops before committing, hand back
   with the status field `review not converged`; leave your work in the worktree and do not
-  release the bead.
+  release the bead. Where it stopped on a finding only the owner can settle, stop at that
+  cycle, never pick the answer yourself, and put the landing skill's `Owner question:` part
+  in the hand-back body, above the final line. The scope cap's release is for a choice met
+  before the review; once the review has started, this rule applies instead.
 - In the `gstack-review-log` row, count every finding, and pass the findings with
   `--findings <file>`, a file you write with the Write tool under `/tmp`, outside the worktree,
   named for the bead and the pass's review-start token, such as

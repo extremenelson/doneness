@@ -184,7 +184,8 @@ EOF
 # or stranded; 31: handback; 32: handback's --carve and --target, its carve= line
 # and carve entry stop, and runstate's carve-disagree tag; 33: handback reading the MR
 # URL and sha from --file, its --mr and --sha now usage errors, and its bops-land=not run
-# reasons; 34: lint, and readback's unready; 35: agent-def, agent-rules and agent-prefs).
+# reasons; 34: lint, and readback's unready; 35: agent-def, agent-rules and agent-prefs; 36: no
+# output changed, only the agent's rules, for the owner question).
 # Not raised for
 # runstate printing `-` for an assignee bd answers as an empty string: that column
 # printed blank before, and `-` is the form SKILL.md already reads. Nor for branch-matches
@@ -197,7 +198,7 @@ EOF
 # assignee that is only white space, for the empty string's reason. Nor for host's GitLab calls
 # naming origin's project with -R and auth naming gitlab.com: every line is as before,
 # and an origin path that is not <group>/<project> is a did-NOT-run line, never a verdict.
-CONTRACT=35
+CONTRACT=36
 
 # The labels that keep a bead from dispatch before any protocol adds its own: step 2's
 # candidate list excludes them and the read-back reports `label` for them. One list, so the two

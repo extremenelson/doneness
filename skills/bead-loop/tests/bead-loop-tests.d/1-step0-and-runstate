@@ -1856,7 +1856,7 @@ if grep -q "^Contract: $want_contract\$" "$skill" &&
 else fail "the brief and the agent definition do not both name contract $want_contract"; fi
 # That works only if the number moves with the rules, so their checksum is kept beside it. When
 # this fails, raise CONTRACT for a change to rules that have landed, then write the new pair.
-ad_pin='35 3136348157'
+ad_pin='36 1579097985'
 ad_now="$want_contract $(cksum <"$agentdef" | cut -d ' ' -f 1)"
 if [ "$ad_now" = "$ad_pin" ]; then pass
 else fail "the agent definition changed: want contract and checksum $ad_pin, got $ad_now"; fi
@@ -1905,12 +1905,19 @@ for want in 'You are spawned: no human reads' 'you are in the main checkout. Nev
             'do not release the bead; whether the run goes on' \
             'database is locked by another dolt process' 'It runs the one review pass.' \
             'Stop at the merge request.' '`review not converged`' '`--findings <file>`' \
+            'stop at that cycle, never pick the answer yourself' \
             'Never merge: no `glab mr merge`, no auto-merge, no merge-when-pipeline-succeeds; on GitHub, no `gh pr merge`' \
             'Do not close the bead.' '`MR: <url> (<short sha>)`, word for word' \
             'change nothing and hand back with the status `stopped: rules mismatch`' \
             'Hand back with exactly one final line, and nothing after it'; do
   if grep -q -F -e "$want" "$work/ad-fold"; then pass
   else fail "the agent definition lost the rule: $want"; fi
+done
+# The owner question goes from the landing skill, through the agent, to the orchestrator under one
+# label: a copy that renamed it would drop the question without an error.
+for f in "$root/skills/land-mr/SKILL.md" "$agentdef" "$skill" "$root/docs/reference-agent-dispatch.md"; do
+  if tr '\n' ' ' <"$f" | tr -s ' ' | grep -q -F -e '`Owner question:`'; then pass
+  else fail "no \`Owner question:\` part in $f"; fi
 done
 # The hand-back line is the shared reference's template, and its example passes step 5's reader.
 rl_line=$(grep '^<id> | <status> | ' "$agentdef")
