@@ -1,0 +1,43 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write # create the GitHub release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Every action here is pinned to a commit: the job holds a token that can
+    # write releases, and what it builds is what people run.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0 # the tags, the history and origin/main
+          persist-credentials: false
+      - name: Check that the tag matches plugin.json
+        run: sh scripts/check-release-tag.sh "$GITHUB_REF_NAME"
+      - name: Check that the tagged commit is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          # A supported Go, for its security fixes. go.mod names the oldest one
+          # that works, which CI tests.
+          go-version: 1.27.x
+          cache: false # no dependencies, so no go.sum to key a cache on
+      - name: Check that a build reports the tag
+        run: |
+          go build -trimpath -buildvcs=true -o "$RUNNER_TEMP/doneness" .
+          version=$("$RUNNER_TEMP/doneness" version)
+          echo "built $version"
+          test "$version" = "$GITHUB_REF_NAME"
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.20.7 # ci.yml tests this version
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # Else goreleaser picks one itself when the commit has several tags.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}

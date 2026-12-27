@@ -18,14 +18,14 @@ _No open product items._
 
 ## Infrastructure
 
-### Release pipeline (goreleaser + Homebrew tap)
+### Homebrew tap (second half of the release pipeline)
 
-**What:** Add .goreleaser.yaml and a tag-triggered release workflow for darwin/linux amd64/arm64 binaries, then a Homebrew tap.
-**Why:** v1 installs only via `go install`, so non-Go users can't try it.
-**Pros:** Prebuilt binaries widen the audience past Go developers.
-**Cons:** Release plumbing to maintain (human ~2h / CC ~10min to start).
-**Context:** /plan-eng-review D1 deferred this out of v1; D19 tracked it. v0.1.0 ships as a plain tag. Start from goreleaser's Go template once the README demo exists.
-**Depends on / blocked by:** CI workflow (in v1, done). The naming decision is made (doneness).
+**What:** Publish a Homebrew tap from the release workflow. The first half is done: `.goreleaser.yaml` and `.github/workflows/release.yml` publish darwin/linux amd64/arm64 binaries for a tag.
+**Why:** Homebrew users could install and upgrade doneness without Go or a manual download.
+**Pros:** Widens the audience past Go developers.
+**Cons:** A second repository to maintain, and a token that can write to it.
+**Context:** /plan-eng-review D1 deferred the pipeline out of v1; D19 tracked it. The plugin and the binary share one version, so the first tag is `v` plus the version `plugin.json` holds when it is cut (see "Releasing" in the README).
+**Depends on / blocked by:** The first tagged release.
 **Priority:** P2
 
 ## Workflow
@@ -42,13 +42,13 @@ _No open product items._
 
 ## Completed
 
-### Decide the public name before v0.1.0
+### Decide the public name before the first tag
 
 **What:** Pick the public name (module path, binary, repo) for the tool before the first tag.
 **Why:** "newproj" describes the old scaffolder, not an enforced done-gate for agents. Every adopted repo's hook command names the binary, so renaming later breaks them.
 **Pros:** Settles install paths and hook commands before they spread to other repos.
 **Cons:** A product decision, not code; it needs a short naming session (human ~1h).
 **Context:** /plan-eng-review D22 (2026-11-07). D15 writes the absolute binary path into local settings, so a rename after release forces `adopt --apply` again everywhere. See docs/designs/agent-ready-gate.md Open Question 6.
-**Depends on / blocked by:** Nothing. Must land before tagging v0.1.0.
+**Depends on / blocked by:** Nothing. Must land before the first tag.
 **Priority:** P1
 **Completed:** 2026-11-09. Named **doneness** after two research rounds (donegate, notdone, doneproof and proofgate are taken by existing definition-of-done tools for agents; doneness was free on Homebrew, npm, crates, PyPI, GitHub and .dev). Commands flattened at the same time: `check`, `status`, `hook`, `adopt`, `new`.
