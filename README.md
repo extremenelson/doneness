@@ -27,6 +27,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `doneness new [flags] <name>` | Scaffold a new Go project with the gate already wired in. |
 | `doneness leak <mode>` | Find text a private denylist forbids before it is published (see below). |
 | `doneness metrics [--days N] [--json]` | How this repository's bead loop did (default 7 days): slot use, claim-to-MR and MR-to-merge times, rework, stranded hand-backs, gate refusals, each with its source. Needs bd, and gh or glab. Exits 0 when complete, 1 when printed without the host's data, 2 on an error. |
+| `doneness version` | Print this binary's version: the tag, for a released build. |
 
 ### Exit status
 
@@ -343,6 +344,40 @@ make guard-test  # the ledger guard end to end, with real bd, dolt and bops (slo
 ```
 
 Design and review notes: [`docs/designs/agent-ready-gate.md`](docs/designs/agent-ready-gate.md).
+
+### Releasing
+
+**The version rule.** The plugin and the binary share one version, the `version`
+in `plugins/doneness/.claude-plugin/plugin.json`, and one tag covers both: `v`
+plus that version. It never goes backwards. The first tag is whatever that file
+holds when it is cut.
+
+1. If the version in `plugin.json` is already tagged, raise it in a pull request
+   and merge that. A release that changes only the binary needs this too.
+2. Optionally, try the build. This needs
+   [goreleaser](https://goreleaser.com) v2, publishes nothing, and leaves the
+   archives and `checksums.txt` in `dist/`:
+
+   ```sh
+   goreleaser release --snapshot --clean
+   ```
+
+3. Tag the merged commit on `main`, once its CI is green, and push the tag:
+
+   ```sh
+   git switch main
+   git pull --ff-only
+   version=$(jq -r .version plugins/doneness/.claude-plugin/plugin.json)
+   git tag "v$version"
+   git push origin "v$version"
+   ```
+
+The tag starts [`.github/workflows/release.yml`](.github/workflows/release.yml).
+It fails before building if the tag is not `v` plus the version in `plugin.json`,
+or if the tagged commit is not on `main`. Otherwise it publishes a GitHub release
+with darwin and linux archives, for amd64 and arm64, and their checksums.
+`doneness version` in a released binary prints the tag. If a run fails while it
+uploads, delete the draft release it left before you run it again.
 
 ## License
 

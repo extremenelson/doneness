@@ -80,7 +80,9 @@ type Result struct {
 	Warning  string        // non-fatal problem (e.g. receipt not recorded)
 }
 
-// Version is this binary's module version, or "(devel)" for a local build.
+// Version is this binary's module version, as Go stamps it: the tag for a build
+// from a clean checkout of a tagged commit (every release) or `go install` at a
+// tag, a pseudo-version for another commit, "(devel)" with no stamp.
 func Version() string {
 	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" {
 		return bi.Main.Version

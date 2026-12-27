@@ -13,6 +13,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/extremenelson/doneness/internal/gate"
 )
 
 func main() {
@@ -47,6 +49,7 @@ commands:
   leak <mode>    find text a private denylist forbids, before it is published
   new <name>     scaffold a new Go project with the gate wired in
   metrics        report how this repository's bead loop is doing
+  version        print this binary's version
 
 Run doneness <command> -h for a command's flags.
 `
@@ -72,6 +75,9 @@ func run(args []string) error {
 		return runLeak(args[1:])
 	case "metrics":
 		return runMetrics(args[1:])
+	case "version", "--version":
+		fmt.Println(gate.Version())
+		return nil
 	case "help", "-h", "-help", "--help":
 		_, _ = io.WriteString(os.Stdout, usage)
 		return nil
