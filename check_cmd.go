@@ -76,6 +76,7 @@ func runCheck(args []string) error {
 	fl := newFlags("doneness check", "usage: doneness check [flags]\n\n"+
 		"Runs the check in "+gate.ConfigFile+" and records a receipt when it passes.\n"+
 		"Fails first, as a config error, if "+protocol.File+" exists and is not valid.\n"+
+		"Warns if that file pins another doneness version; the exit status stays the same.\n"+
 		"Exit status: 0 pass, 1 failed, 2 config error, 3 tree changed, 4 timed out.\n\nflags:")
 	budget := fl.Duration("budget", 0, "give up after this long, including the wait for a slot (0: no limit)")
 	noCache := fl.Bool("no-cache", false, "run the check even if a receipt already proves this tree")
@@ -88,6 +89,7 @@ func runCheck(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer warnPin(root) // last, where the check's output does not bury it
 	res, err := gate.Run(ctx, gate.Options{Root: root, NoCache: *noCache, Out: os.Stdout, Log: os.Stderr})
 	if err != nil {
 		return err
