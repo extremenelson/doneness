@@ -609,8 +609,9 @@ func TestLeakHookScansABopsWrite(t *testing.T) {
 	}
 }
 
-// An empty ref list means another program in a chained hook read git's
-// stdin first: pre-push says so rather than passing in silence.
+// An empty ref list means either a push with nothing to send or another
+// program in a chained hook that read git's stdin first. pre-push cannot tell
+// them apart, so it warns rather than passing in silence.
 func TestLeakPrePushWarnsOnEmptyStdin(t *testing.T) {
 	isolateGit(t)
 	repo := t.TempDir()

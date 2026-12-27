@@ -180,19 +180,52 @@ and field) and the denylist line that matched. It never prints the pattern or
 the matched text, so a report is safe in a public CI log. A path, key or ID
 that itself matches is withheld, and named by its position instead.
 
-**Wiring it in.** The pre-push hook is per clone, unless `core.hooksPath` is
-set globally, when the one hooks directory serves every repository on the
-machine and the lint would refuse pushes where the denylisted names belong.
-`git rev-parse --git-path hooks` names the directory git really runs hooks
-from, in a linked worktree and under `core.hooksPath` too:
+**Wiring it in.** The pre-push hook is per clone. Paste this in a working tree
+of the repository, the outer parentheses included: they keep a refusal from
+closing your shell. `git rev-parse --git-path hooks` names the directory git
+really runs hooks from, in a linked worktree and under `core.hooksPath` too:
 
 ```sh
+(
+no() { echo "pre-push hook not installed: $1" >&2; exit 1; }
+top=$(git rev-parse --show-toplevel) && cd "$top" || exit
 hd=$(git rev-parse --git-path hooks) || exit
+scope=$(git config --show-scope --get core.hooksPath) || [ $? -eq 1 ] || exit
+case $scope in
+''|local*|worktree*) ;;
+*) no "core.hooksPath is not set by this repository, so $hd may serve others too" ;;
+esac
+d=$hd
+until [ -d "$d" ]; do d=$(dirname "$d"); done
+[ "$(git -C "$d" rev-parse --is-inside-work-tree 2>/dev/null)" != true ] ||
+no "$hd is inside a working tree, where a commit or branch switch can change it"
 h="$hd/pre-push"
-mkdir -p "$hd"
-if [ -e "$h" ] || [ -L "$h" ]; then echo "a pre-push hook is already there: chain it by hand" >&2
-else printf '#!/bin/sh\nexec doneness leak pre-push "$@"\n' > "$h"; chmod +x "$h"; fi
+if [ -e "$h" ] || [ -L "$h" ]; then no "$h is already there: chain it by hand"; fi
+mkdir -p "$hd" && printf '#!/bin/sh\nexec doneness leak pre-push "$@"\n' > "$h" && chmod +x "$h"
+)
 ```
+
+It installs nothing in three cases, and says which:
+
+- **`core.hooksPath` comes from global or system config.** That one directory
+  serves every repository on the machine, and the lint would refuse pushes
+  where the denylisted names belong. To wire in this repository alone, give it
+  its own directory and paste the snippet again:
+  `git config --local core.hooksPath "$(git rev-parse --path-format=absolute --git-common-dir)/hooks"`.
+  The global hooks then no longer run here. The path is absolute, so set it
+  again if you move the repository, or its hooks stop running without a
+  warning. A `.git/hooks` that is a symlink to a shared directory has the same
+  machine-wide effect, and the snippet does not check for one.
+- **The hooks directory is inside a working tree**, as with a tracked
+  `.githooks`. The hook could be committed, or replaced by a branch switch. If
+  you accept that, chain it by hand: put `doneness leak pre-push "$@" || exit`
+  in that directory's `pre-push`, after the `#!/bin/sh` line, and make the file
+  executable. If the hook already runs something that reads stdin, use the form
+  below instead. If a hook manager generates the directory, as husky does
+  `.husky/_`, edit the manager's own hook file (`.husky/pre-push`), because it
+  rewrites the generated one. Once committed, the hook needs `doneness` on the
+  `PATH` of everyone who uses it.
+- **A `pre-push` hook is already there.** Chain it as below.
 
 Git hands the hook its ref list on stdin once, and whichever program reads it
 first leaves nothing for the next. So where a pre-push hook is already there
@@ -207,8 +240,9 @@ printf '%s\n' "$in" | doneness leak pre-push "$@" || exit
 printf '%s\n' "$in" | git lfs pre-push "$@"
 ```
 
-`git lfs install --force` rewrites this hook and drops the doneness line, so
-check it after reinstalling git-lfs. `doneness leak pre-push` warns when its
+`git lfs install --force` and `git lfs update --force` each rewrite this hook
+and drop the doneness line without a warning, so check the hook after running
+either. `doneness leak pre-push` warns when its
 stdin is empty: expected on a push with nothing to send, and otherwise the sign
 that something else read it first.
 
