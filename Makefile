@@ -5,7 +5,7 @@ SCRIPTS := $(wildcard bin/*)
 SCRIPT_DIR ?= $(HOME)/bin
 
 .DEFAULT_GOAL := help
-.PHONY: help build run test guard-test cover lint fmt tidy fix check install install-scripts clean
+.PHONY: help build run test guard-test contract-test cover lint fmt tidy fix check install install-scripts clean
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -21,6 +21,9 @@ test: ## Run tests with the race detector
 
 guard-test: ## Test the ledger guard and signal intake on real ledgers (needs the ledger tools; slow)
 	DONENESS_LEDGER_E2E=1 go test -count=1 -timeout 20m -run 'TestLedgerGuardEndToEnd|TestIntakeEndToEnd' -v .
+
+contract-test: ## Check the output read from the installed gstack, bd, dolt and bops (about a minute)
+	DONENESS_CONTRACT=1 go test -count=1 -timeout 15m -run '^TestContract$$' -v ./internal/contract
 
 cover: ## Run tests and open an HTML coverage report
 	go test -coverprofile=coverage.out ./...
@@ -43,7 +46,7 @@ check: ## Everything that must pass before a commit (read-only)
 	golangci-lint fmt --diff
 	go mod tidy -diff
 	golangci-lint run
-	go test -race ./...
+	DONENESS_CONTRACT= go test -race ./...
 
 install: ## Install doneness into $(go env GOBIN) or ~/go/bin
 	go install .

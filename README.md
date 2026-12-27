@@ -381,6 +381,21 @@ make guard-test  # the ledger guard and signal intake end to end, with real bd, 
 
 Design and review notes: [`docs/designs/agent-ready-gate.md`](docs/designs/agent-ready-gate.md).
 
+### After a tool upgrade
+
+```sh
+make contract-test
+```
+
+Run this after you upgrade gstack, bd, dolt or bops. It checks the output that
+the code and skills here read from each installed tool, and a failure names the
+tool and the field that changed. A tool that is not installed is reported as
+`SKIP` by name: it was not checked. `make check` does not run this suite.
+
+It works only on repositories and ledgers it makes in temporary directories, so
+a pass says nothing about a ledger that still needs a schema migration. It does
+not cover gh or glab, which need a login, or the message for a locked ledger.
+
 ### Releasing
 
 **The version rule.** The plugin and the binary share one version, the `version`
