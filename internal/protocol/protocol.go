@@ -110,6 +110,8 @@ type document struct {
 	// landing skill may be named anywhere in it.
 	landing string
 	written []writtenLabel
+	// openBlock is the 1-based line of a code block that is never closed, or 0.
+	openBlock int
 	// nested is the 1-based line of each scriptLabels key that only the script
 	// finds. Its value holds that line's text alone.
 	nested map[string]int
@@ -140,7 +142,8 @@ var (
 func parse(b []byte) *document {
 	text := strings.TrimPrefix(string(b), bom)
 	d := &document{lines: strings.Split(text, "\n"), values: Values{}, at: map[string][]int{}, nested: map[string]int{}}
-	fences, _ := fenced(strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n"), true)
+	fences, open := codeBlocks(d.lines)
+	d.openBlock = open
 	cur := -1
 	paragraph := false // the line before is text of the current item
 	comment := false   // inside an HTML comment that began a line
@@ -298,13 +301,10 @@ func dedent(text string) string {
 func indentOf(line string) int { return len(line) - len(strings.TrimLeft(line, " \t")) }
 
 // fenced marks the lines inside a fenced code block, its closing line
-// included and its opening line not, and reports whether the last block is
-// left open. It follows `bead-loop max-agents`, which takes no fence indented
-// more than three spaces; nested takes one at any depth, as in a nested list,
-// and knows that ```x``` is not one.
-func fenced(lines []string, nested bool) (in []bool, open bool) {
-	in = make([]bool, len(lines))
-	var char byte
+// included and its opening line not, by the rule `bead-loop max-agents` uses.
+func fenced(lines []string) []bool {
+	in := make([]bool, len(lines))
+	var open byte
 	size := 0
 	for i, l := range lines {
 		in[i] = size > 0
@@ -312,22 +312,77 @@ func fenced(lines []string, nested bool) (in []bool, open bool) {
 		for k := 0; k < 3 && strings.HasPrefix(s, " "); k++ {
 			s = s[1:]
 		}
-		if nested {
-			s = strings.TrimLeft(l, " \t")
-		}
 		if s == "" || (s[0] != '`' && s[0] != '~') {
 			continue
 		}
 		run := len(s) - len(strings.TrimLeft(s, s[:1]))
-		inline := nested && s[0] == '`' && strings.Contains(s[run:], "`")
 		switch {
-		case size == 0 && run >= 3 && !inline:
-			char, size = s[0], run
-		case size > 0 && s[0] == char && run >= size && strings.Trim(s[run:], " \t") == "":
+		case size == 0 && run >= 3:
+			open, size = s[0], run
+		case size > 0 && s[0] == open && run >= size && strings.Trim(s[run:], " \t") == "":
 			size = 0
 		}
 	}
-	return in, size > 0
+	return in
+}
+
+// codeBlocks marks the lines inside a fenced code block as markdown has them:
+// one may open at any depth, even on a list marker's own line, and ends with
+// the list item that holds it. A closing line counts as inside, an opening one
+// does not. open is the 1-based line of a block the last line is still in, or 0.
+func codeBlocks(lines []string) (in []bool, open int) {
+	in = make([]bool, len(lines))
+	items := []int{0} // the column where the text of each list item around starts
+	fence := ""       // the open block's marker
+	comment := false  // inside an HTML comment that began a line
+	for i, line := range lines {
+		s := strings.Trim(line, " \t\r")
+		if s == "" {
+			in[i] = fence != ""
+			continue
+		}
+		col := column(line[:indentOf(line)], 0)
+		if fence != "" && col >= items[len(items)-1] {
+			in[i] = true
+			mark := fenceMark.FindString(s)
+			if mark == s && mark[0] == fence[0] && len(mark) >= len(fence) {
+				fence = ""
+			}
+			continue
+		}
+		fence = ""
+		if comment || strings.HasPrefix(s, "<!--") {
+			comment = !strings.Contains(s, "-->")
+			continue
+		}
+		for col < items[len(items)-1] {
+			items = items[:len(items)-1]
+		}
+		for m := listMarker.FindString(s); m != ""; m = listMarker.FindString(s) {
+			col = column(m, col)
+			items = append(items, col)
+			s = s[len(m):]
+		}
+		if mark := fenceMark.FindString(s); mark != "" && (mark[0] == '~' || !strings.Contains(s[len(mark):], "`")) {
+			fence, open = mark, i+1
+		}
+	}
+	if fence == "" {
+		open = 0
+	}
+	return in, open
+}
+
+// column is where text that starts at column from ends; a tab goes to the next
+// multiple of four.
+func column(text string, from int) int {
+	for _, c := range text {
+		if c == '\t' {
+			from += 3 - from%4
+		}
+		from++
+	}
+	return from
 }
 
 // Changed is the first key whose value in the file b is not the one in want, ""

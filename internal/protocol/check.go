@@ -72,6 +72,10 @@ func check(path string, b []byte, partial, overlay bool) error {
 		add("written in format v:%d, but this doneness knows up to v:%d; upgrade doneness", v, Version)
 	}
 
+	if d.openBlock > 0 { // it may hide labels
+		add("line %d: opens a code block that is never closed", d.openBlock)
+	}
+
 	// Labels that name a key but not as the skills look for it. Where the key
 	// is also labelled properly, the other is prose.
 	misspelled := map[string]bool{}
@@ -254,7 +258,7 @@ func valueProblem(key, v string, all Values, host string) string {
 		return placeholderLeft + " " + v
 	}
 	// Such a block would run on over the lines after the value.
-	if _, open := fenced(strings.Split(asWritten, "\n")[1:], true); open {
+	if _, open := codeBlocks(strings.Split(asWritten, "\n")[1:]); open > 0 {
 		return "opens a code block that it does not close"
 	}
 	switch key {
@@ -498,10 +502,9 @@ func maxAgentsProblem(b []byte) string {
 	}
 	n := at[0]
 	line := lines[n-1]
-	inCode, _ := fenced(lines, false)
 	loc := maxStrict.FindStringIndex(line)
 	switch {
-	case inCode[n-1]:
+	case fenced(lines)[n-1]:
 		return fmt.Sprintf("line %d: the cap is inside a code block; move it out", n)
 	case loc == nil:
 		return fmt.Sprintf("line %d holds both \"max\" and \"agent\" but is not a **%s:** line; reword it, or write the label exactly", n, MaxAgents)

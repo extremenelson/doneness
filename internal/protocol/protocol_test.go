@@ -122,6 +122,11 @@ func TestCheck(t *testing.T) {
 		{"value in a code block", replace("- **Gate", "- **Gate:**\n  ```sh\n  make check\n  ```\n"), ""},
 		{"code block left open", replace("- **Close", "- **Close contract:**\n  ```\n  bd close\n"), "**Close contract:** opens a code block that it does not close"},
 		{"code block cut by an unindented line", replace("- **Close", "- **Close contract:**\n  ```\n  bd\nclose\n  ```\n"), "**Close contract:** opens a code block that it does not close"},
+		{"code block in a nested step", replace("- **Close", "- **Close contract:** steps:\n  - ```sh\n    bd close\n    ```\n  - then push\n") + "- **Claim tool:** git\n", "must be bops or bd"},
+		{"code blocks in numbered steps", "1. ```sh\n   npm ci\n   ```\n\n" + replace("- **Max", "") + "- **Claim tool:** git\n1. ```sh\n   make clean\n   ```\n", "must be bops or bd"},
+		{"code block left open in another item", "- **Notes:**\n  ```\n  x\n" + replace("- **Max", "- **Claim tool:** git\n"), "must be bops or bd"},
+		{"code block left open for good", valid + "\n```\n- **Claim tool:** bd\n", "line 18: opens a code block that is never closed"},
+		{"code fence in a comment", "<!--\n```\n-->\n" + valid + "- **Claim tool:** git\n", "must be bops or bd"},
 		{"three backticks inside a line", replace("- **Close", "- **Close contract:** see\n  ```bd close``` for it.\n") + "- **Claim tool:** git\n", "must be bops or bd"},
 		{"template placeholder", replace("- **Gate", "- **Gate:** <the commands>\n"), "placeholder <the commands>"},
 		{"duplicate", valid + "- **Gate:** other\n", "**Gate:** appears 2 times (lines 5, 17)"},
@@ -308,6 +313,38 @@ func TestRenderKeepsAValueWhereItWas(t *testing.T) {
 	}
 }
 
+func TestCodeBlocks(t *testing.T) {
+	for text, want := range map[string]string{ // x marks a line inside a block
+		"```\na\n```\nb":                      ".xx.",
+		"- ```\n  a\n  ```\n- b":              ".xx.",
+		"1. ```sh\n   a\n   ```\nb":           ".xx.",
+		"- 1. ```\n     a\n     ```\n  b":     ".xx.",
+		"- a\n  - b\n    ```\n    c\n    ```": "...xx",
+		"-\t```\n\ta\n\t```\n- b":             ".xx.",
+		"- a\n  ```\n  b\n\n  c\n- d":         "..xxx.", // the item's end is the block's
+		"- a\n  ```\n  b\n- ```\n  c\n  ```":  "..x.xx",
+		"````\n```\n````\n~~~\n```\n~~~":      ".xx.xx",
+		"```a``` b\nc":                        "..",
+		"<!--\n```\n-->\na":                   "....",
+		"```\n<!--\n```\na":                   ".xx.",
+		"```\na\nb":                           ".xx",
+	} {
+		in, _ := codeBlocks(strings.Split(text, "\n"))
+		got := ""
+		for _, b := range in {
+			got += map[bool]string{true: "x", false: "."}[b]
+		}
+		if got != want {
+			t.Errorf("%q: got %s, want %s", text, got, want)
+		}
+	}
+	for text, want := range map[string]int{"a\n```\nb": 2, "```\n```": 0, "- ```\n  a\nb": 0, "a": 0, "- a\n  ```": 2} {
+		if _, got := codeBlocks(strings.Split(text, "\n")); got != want {
+			t.Errorf("%q: open since line %d, want %d", text, got, want)
+		}
+	}
+}
+
 // However deep an overlay nests a value, its lines keep their text and their
 // indentation relative to one another.
 func TestParseKeepsAValuesShape(t *testing.T) {
@@ -375,7 +412,7 @@ func TestFillLeavesWhatFollowsAlone(t *testing.T) {
 func TestFillChangesNoValue(t *testing.T) {
 	shapes := []string{
 		"plain", "two\nlines", "two\n  indented", "\nbelow", "\n- a\n  - b\n- c", "- a\n- b", "3. three", "\n1. a\n2. b", "# x", "> q",
-		"\n```\ncode\n\n  deeper\n```", "text\n```\n- **Gate:** no\n```\nmore", "\n~~~~\n```\n~~~~", "a\n\nsecond paragraph", "a\n\n    indented code",
+		"\n```\ncode\n\n  deeper\n```", "steps:\n- ```sh\n  code\n  ```\n- then", "\n1. ```\n   code\n   ```", "text\n```\n- **Gate:** no\n```\nmore", "\n~~~~\n```\n~~~~", "a\n\nsecond paragraph", "a\n\n    indented code",
 		"\n| a |\n|---|", "ends in a rule\n\n---", "\n\ttab\n\t\ttabs",
 	}
 	const code = "\n  ```\n  x\n  ```\n"
@@ -386,6 +423,7 @@ func TestFillChangesNoValue(t *testing.T) {
 		"- All\n  - **Landing path:** x\n    - **Target branch:** y\n  - **Host:** github\n  - other\n- more\n",
 		"-  All\n\t- **Landing path:** x\n\t- **Host:** github\n\t- other\n", "**Landing path:** x\n**Host:** github\nprose\n",
 		"- **Landing path:** x\n**Target branch:** y\n**MR body:** z\n",
+		"1. ```sh\n   npm ci\n   ```\n- **Landing path:** x\n- **Host:** github\n1. ```sh\n   make clean\n   ```\n",
 	}
 	for _, in := range inputs {
 		for _, eol := range []string{"\n", "\r\n"} {

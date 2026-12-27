@@ -237,6 +237,32 @@ func TestProtocolNestedBlocks(t *testing.T) {
 	}
 }
 
+// A complete file is left alone, whatever code blocks stand around its lines.
+func TestProtocolLeavesACompleteFileAlone(t *testing.T) {
+	isolate(t)
+	const step = "1. ```sh\n   npm ci\n   ```\n"
+	const own = "- **Gate:** `true`\n- **Landing path:** a branch. `/land-mr`\n  **Target branch:** `release`.\n  **Commit subject:** x\n" +
+		"  **Open the MR with:** a push and then `gh pr create`.\n  **MR body:** x\n  **Pre-push audit:** none.\n- **Carve-outs:** migrations\n- **Close contract:** x\n"
+	for _, text := range []string{own, step + "\n" + own, step + "\n" + own + step, own + step} {
+		root := repo(t, makeRepo)
+		files(t, root, map[string]string{protocol.File: text})
+		if c := change(build(t, Options{Root: root, Binary: fakeBin(t)}), protocol.File); c != nil {
+			t.Errorf("%q becomes:\n%s", text, c.New)
+		}
+	}
+}
+
+// adopt writes nothing when a value would not read back as it was meant.
+func TestProtocolStopsWhenAValueWouldChange(t *testing.T) {
+	isolate(t)
+	root := repo(t, makeRepo)
+	files(t, root, map[string]string{protocol.File: "- **Landing path:** `/ship-it`\n  <!-- never closed\n"})
+	_, err := Build(context.Background(), Options{Root: root, HookTimeout: time.Hour, Binary: fakeBin(t)})
+	if err == nil || !strings.Contains(err.Error(), "without changing how **Close contract:** reads") {
+		t.Errorf("err = %v", err)
+	}
+}
+
 // The script reads these at any depth, so there too the repo's value wins.
 func TestProtocolKeepsNestedValues(t *testing.T) {
 	isolate(t)

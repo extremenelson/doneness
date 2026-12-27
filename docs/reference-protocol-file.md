@@ -302,17 +302,18 @@ a private ledger, never a public one: in a public repo either would name the oth
 
 **`doneness check` does the mechanical part** for the repo it runs in: it fails on a
 required key that is missing, on a label that is misspelled or given twice, on a value
-outside its key's parse shape, and on a code block that a value leaves open. It cannot judge
+outside its key's parse shape, and on a code block that is never closed. It cannot judge
 prose, so a Gate or Carve-outs line need only hold something. It reads Host, Max agents and
 Agent preferences by the `bead-loop` script's own rules, but does not ask whether the Agent
 preferences line has landed on origin, which is a fact about the branch and not the file. A
 file need not say which `v:` it is written in; one that says a newer version than doneness
-knows fails. `doneness adopt` writes the file, resolving harness defaults, then an org's overlay (`--org-protocol <file>`, the same
-labelled lines, none required), then the repo's own file, which wins. An overlay's Host, Max
-agents and Agent preferences must be list items of their own, not nested in another, though
-the script reads a repo's file more loosely. An overlay may write `<default branch>`, as the
-default protocol does, where each repo's own branch belongs. The skills read only the repo's
-file, so an overlay changes nothing until adopt writes it there.
+knows fails. `doneness adopt` writes the file, resolving harness defaults, then an org's
+overlay (`--org-protocol <file>`, the same labelled lines, none required), then the repo's
+own file, which wins. An overlay's Host, Max agents and Agent preferences must be list items
+of their own, not nested in another, though the script reads a repo's file more loosely. An
+overlay may write `<default branch>`, as the default protocol does, where each repo's own
+branch belongs. The skills read only the repo's file, so an overlay changes nothing until
+adopt writes it there.
 
 Both accept one line that is not a key of `v:4`, because no skill reads it:
 `- **Harness version:**`, a release such as `v1.2.3`, or `none`. It is optional, and adopt
