@@ -28,6 +28,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `doneness leak <mode>` | Find text a private denylist forbids before it is published (see below). |
 | `doneness intake` | Open a bead from an alarm, failed deploy or error spike, or add a repeat to it ([`docs/signal-intake.md`](docs/signal-intake.md)). |
 | `doneness metrics [--days N] [--json]` | How this repository's bead loop did (default 7 days): slot use, claim-to-MR and MR-to-merge times, rework, stranded hand-backs, gate refusals, each with its source. Needs bd, and gh or glab. Exits 0 when complete, 1 when printed without the host's data, 2 on an error. |
+| `doneness upgrade [--bead <id>] [<version>]` | Move the doneness version this repository pins, in one commit on a new branch ([Pinning a version](#pinning-a-version)). |
 | `doneness version` | Print this binary's version: the tag, for a released build. |
 
 ### Exit status
@@ -39,6 +40,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `adopt` | plan shown, or READY | NOT READY (files written, but the gate is red or your protocol file lacks lines) | error | | | |
 | `leak` | clean, or no denylist (warns) | found | usage or setup error; in `hook` mode, block | | | |
 | `intake` | all recorded | some not recorded | bad payload or setup error | | | |
+| `upgrade` | committed, or already pinned | | error; nothing changed | | | |
 
 "Command not found" is detected from the shell's exit 127 on a best-effort
 basis: a tool missing inside `make` or later in an `&&` chain shows up as an
@@ -98,6 +100,48 @@ It never moves the repository, commits, pushes or touches CI files. Running the
 gate records a receipt in `refs/notes/doneness` (git notes are not pushed
 by default) and keeps state under `$XDG_STATE_HOME/doneness`
 (`~/.local/state/doneness` by default).
+
+## Pinning a version
+
+A new doneness can change what a repository's gate does. To say which release a
+repository expects, add a line to its `docs/agent-protocol.md`:
+
+```markdown
+- **Harness version:** v1.2.3
+```
+
+`doneness check` then warns when it is another version. It also warns when it is a
+local build, not a release, because such a build cannot be compared with a pin. The pin is a declaration only: it never changes the exit status, and doneness
+never looks for, downloads or runs another version. With no such line, or `none`,
+there is no warning.
+
+`doneness upgrade` moves the pin to the latest GitHub release, or to the version
+you name. It changes that one line, in one commit on a new branch. Your checkout
+stays as it is, uncommitted work included; `git switch` to the branch when you
+want it:
+
+```sh
+git fetch origin
+doneness upgrade --bead proj-12          # the latest release
+doneness upgrade --bead proj-12 v1.3.0   # a named one, not looked up
+```
+
+- The branch starts at `origin/<target branch>`, as last fetched, else at the local
+  target branch. The target comes from the protocol file; with none there, it is the
+  current commit. `--branch` replaces the default name,
+  `chore/harness-<version>-<bead suffix>`.
+- The bead ID goes in parentheses at the end of the commit subject. `--bead` is
+  required when the protocol's **Commit subject** mentions a bead.
+- It commits in a temporary work tree, and your commit hooks run there, on a
+  detached HEAD and without your ignored files, such as `node_modules`. If one
+  refuses or adds to the commit, or anything else fails, there is no new branch.
+  Hooks do not run at all if `core.hooksPath` is a relative path to an ignored
+  directory.
+- It refuses to move the pin back to a latest release that is older; name the
+  version to do that.
+- It does not add a missing line: write the first pin yourself.
+- It stops at the commit. It pushes nothing, opens no pull request, and installs
+  neither the binary nor the plugin; it prints how to install the binary.
 
 ## How the gate works
 

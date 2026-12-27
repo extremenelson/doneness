@@ -107,6 +107,16 @@ func TestTaggedBuildReportsTag(t *testing.T) {
 			t.Fatalf("go build: %v\n%s", err, out)
 		}
 		reportsTag(t, bin)
+
+		// One binary, two repositories: only the other pin gets a warning.
+		for pin, warns := range map[string]bool{tag: false, "v0.0.1": true} {
+			check := exec.Command(bin, "check")
+			check.Dir = pinnedRepo(t, "true", pinnedFile("- **Harness version:** "+pin+"\n"))
+			out, err := check.CombinedOutput()
+			if err != nil || strings.Contains(string(out), "pins doneness "+pin+", but this is "+tag) != warns {
+				t.Errorf("check with pin %s: %v, want warning = %v:\n%s", pin, err, warns, out)
+			}
+		}
 	})
 
 	// The real release build, short of publishing.

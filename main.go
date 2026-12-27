@@ -3,8 +3,9 @@
 // `doneness check` runs its check, `doneness status` reports whether a tree
 // is proven, `doneness hook` is the Claude Code Stop hook, `doneness leak` finds
 // text a private denylist forbids before it is published, `doneness new`
-// scaffolds a Go project with all of it wired in, and `doneness metrics`
-// reports how a repository's bead loop is doing.
+// scaffolds a Go project with all of it wired in, `doneness metrics` reports how
+// a repository's bead loop is doing, and `doneness upgrade` moves the doneness
+// version a repository pins.
 package main
 
 import (
@@ -50,6 +51,7 @@ commands:
   intake         open or update a bead from an alarm, failed deploy or error spike
   new <name>     scaffold a new Go project with the gate wired in
   metrics        report how this repository's bead loop is doing
+  upgrade        move the doneness version this repository pins, on a new branch
   version        print this binary's version
 
 Run doneness <command> -h for a command's flags.
@@ -78,6 +80,8 @@ func run(args []string) error {
 		return runIntake(args[1:])
 	case "metrics":
 		return runMetrics(args[1:])
+	case "upgrade":
+		return runUpgrade(args[1:])
 	case "version", "--version":
 		fmt.Println(gate.Version())
 		return nil
