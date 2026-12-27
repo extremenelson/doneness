@@ -198,6 +198,45 @@ func TestProtocolOverlayRoundTrips(t *testing.T) {
 	}
 }
 
+// A block an overlay nests under a landing value arrives whole, the file is
+// valid (protocolOf checks it), and a second adopt changes nothing.
+func TestProtocolNestedBlocks(t *testing.T) {
+	isolate(t)
+	const partial = "# Ours\n\n- **Gate:** `true`\n- **Carve-outs:** none.\n- **Close contract:** x\n- **Landing path:** a branch. `/land-mr`\n- **Blocking labels:** `frozen`\n"
+	blocks := map[string][]string{
+		"code block": {"```", "Summary", "  Test plan", "```"},
+		"list":       {"- a summary", "  that wraps", "- a test plan"},
+	}
+	for name, block := range blocks {
+		for _, marker := range []string{"  ", "    "} { // where the nested bullet starts
+			for _, own := range []string{"", partial} {
+				t.Run(name+marker+own[:min(6, len(own))], func(t *testing.T) {
+					pad := "\n" + marker + "  "
+					org := "- **Landing path:** a branch. `/land-mr`\n" + marker + "- **MR body:**" + pad + strings.Join(block, pad) + "\n- **Host:** github\n- **Claim tool:** bd\n"
+					root := repo(t, makeRepo)
+					if own != "" {
+						files(t, root, map[string]string{protocol.File: own})
+					}
+					text, v := protocolOf(t, root, org)
+					if want := "\n" + strings.Join(block, "\n"); v[protocol.MRBody] != want {
+						t.Errorf("MR body = %q, want %q", v[protocol.MRBody], want)
+					}
+					if want := "  **MR body:**\n  " + strings.Join(block, "\n  ") + "\n"; !strings.Contains(text, want) {
+						t.Errorf("no\n%s\nin:\n%s", want, text)
+					}
+					if own != "" && v[protocol.BlockingLabels] != "`frozen`" {
+						t.Errorf("the repo's Blocking labels = %q", v[protocol.BlockingLabels])
+					}
+					files(t, root, map[string]string{protocol.File: text})
+					if c := change(build(t, Options{Root: root, Binary: fakeBin(t), OrgProtocol: overlay(t, org)}), protocol.File); c != nil {
+						t.Errorf("a second adopt changes the file:\n%s", c.New)
+					}
+				})
+			}
+		}
+	}
+}
+
 // The script reads these at any depth, so there too the repo's value wins.
 func TestProtocolKeepsNestedValues(t *testing.T) {
 	isolate(t)

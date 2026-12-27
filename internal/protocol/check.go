@@ -253,6 +253,10 @@ func valueProblem(key, v string, all Values, host string) string {
 	if placeholderRe.MatchString(v) {
 		return placeholderLeft + " " + v
 	}
+	// Such a block would run on over the lines after the value.
+	if _, open := fenced(strings.Split(asWritten, "\n")[1:], true); open {
+		return "opens a code block that it does not close"
+	}
 	switch key {
 	case TargetBranch:
 		b := all.Branch()
@@ -494,9 +498,10 @@ func maxAgentsProblem(b []byte) string {
 	}
 	n := at[0]
 	line := lines[n-1]
+	inCode, _ := fenced(lines, false)
 	loc := maxStrict.FindStringIndex(line)
 	switch {
-	case fenced(lines)[n-1]:
+	case inCode[n-1]:
 		return fmt.Sprintf("line %d: the cap is inside a code block; move it out", n)
 	case loc == nil:
 		return fmt.Sprintf("line %d holds both \"max\" and \"agent\" but is not a **%s:** line; reword it, or write the label exactly", n, MaxAgents)

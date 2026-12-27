@@ -69,8 +69,10 @@ func (p *Plan) addProtocol(ctx context.Context, opts Options) error {
 	fillBranch(org, branch)
 
 	var text []byte
+	var want protocol.Values
 	if len(old) == 0 {
-		text = protocol.Render(protocolHeader(name), protocol.Layer(defaults, org))
+		want = protocol.Layer(defaults, org)
+		text = protocol.Render(protocolHeader(name), want)
 	} else {
 		// A line the file leaves out has a meaning of its own, so add only
 		// what the org states and what the skills cannot do without.
@@ -81,6 +83,11 @@ func (p *Plan) addProtocol(ctx context.Context, opts Options) error {
 			}
 		}
 		text = protocol.Fill(old, add)
+		want = protocol.Layer(add, protocol.Parse(old))
+	}
+	// The file must say what the layers do, whatever shape their text has.
+	if k := protocol.Changed(text, want); k != "" {
+		return fmt.Errorf("%s: cannot add the missing values without changing how **%s:** reads; add them by hand, or simplify its text", protocol.File, k)
 	}
 	if err := protocol.Check(protocol.File, text); err != nil {
 		if len(old) > 0 {

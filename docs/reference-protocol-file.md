@@ -301,13 +301,13 @@ reading privately, not in this file, and file a mismatch that needs a decision a
 a private ledger, never a public one: in a public repo either would name the other repo.
 
 **`doneness check` does the mechanical part** for the repo it runs in: it fails on a
-required key that is missing, on a label that is misspelled or given twice, and on a value
-outside its key's parse shape. It cannot judge prose, so a Gate or Carve-outs line need only
-hold something. It reads Host, Max agents and Agent preferences by the `bead-loop` script's
-own rules, but does not ask whether the Agent preferences line has landed on origin, which
-is a fact about the branch and not the file. A file need not say which `v:` it is written
-in; one that says a newer version than doneness knows fails. `doneness adopt` writes the
-file, resolving harness defaults, then an org's overlay (`--org-protocol <file>`, the same
+required key that is missing, on a label that is misspelled or given twice, on a value
+outside its key's parse shape, and on a code block that a value leaves open. It cannot judge
+prose, so a Gate or Carve-outs line need only hold something. It reads Host, Max agents and
+Agent preferences by the `bead-loop` script's own rules, but does not ask whether the Agent
+preferences line has landed on origin, which is a fact about the branch and not the file. A
+file need not say which `v:` it is written in; one that says a newer version than doneness
+knows fails. `doneness adopt` writes the file, resolving harness defaults, then an org's overlay (`--org-protocol <file>`, the same
 labelled lines, none required), then the repo's own file, which wins. An overlay's Host, Max
 agents and Agent preferences must be list items of their own, not nested in another, though
 the script reads a repo's file more loosely. An overlay may write `<default branch>`, as the

@@ -120,6 +120,9 @@ func TestCheck(t *testing.T) {
 		{"empty value", replace("- **Gate", "- **Gate:**\n"), "line 5: **Gate:** has no value"},
 		{"value on the next line", replace("- **Gate", "- **Gate:**\n  `make check`\n"), ""},
 		{"value in a code block", replace("- **Gate", "- **Gate:**\n  ```sh\n  make check\n  ```\n"), ""},
+		{"code block left open", replace("- **Close", "- **Close contract:**\n  ```\n  bd close\n"), "**Close contract:** opens a code block that it does not close"},
+		{"code block cut by an unindented line", replace("- **Close", "- **Close contract:**\n  ```\n  bd\nclose\n  ```\n"), "**Close contract:** opens a code block that it does not close"},
+		{"three backticks inside a line", replace("- **Close", "- **Close contract:** see\n  ```bd close``` for it.\n") + "- **Claim tool:** git\n", "must be bops or bd"},
 		{"template placeholder", replace("- **Gate", "- **Gate:** <the commands>\n"), "placeholder <the commands>"},
 		{"duplicate", valid + "- **Gate:** other\n", "**Gate:** appears 2 times (lines 5, 17)"},
 		{"label case", replace("- **Gate", "- **gate:** x\n"), "line 5: write the label exactly as **Gate:**"},
@@ -301,6 +304,130 @@ func TestRenderKeepsAValueWhereItWas(t *testing.T) {
 		}
 		if got := string(Render("# x", Parse([]byte(line+"\n")))); got != "# x\n\n"+line+"\n" {
 			t.Errorf("got:\n%s\nwant:\n%s", got, line)
+		}
+	}
+}
+
+// However deep an overlay nests a value, its lines keep their text and their
+// indentation relative to one another.
+func TestParseKeepsAValuesShape(t *testing.T) {
+	fence := []string{"```md", "## Summary", "", "  - deeper", "<!-- why -->", "```"}
+	list := []string{"- a summary", "  that wraps", "- a test plan"}
+	nest := func(pad string, lines []string) string {
+		return "\n" + pad + strings.ReplaceAll(strings.Join(lines, "\n"+pad), pad+"\n", "\n")
+	}
+	for _, pad := range []string{"    ", "      ", "        ", "\t\t"} {
+		for name, lines := range map[string][]string{"fence": fence, "list": list} {
+			v := Parse([]byte("- **Landing path:** a branch.\n  - **MR body:**" + nest(pad, lines) + "\n  - **Pre-push audit:** none.\n"))
+			if want := "\n" + strings.Join(lines, "\n"); v[MRBody] != want {
+				t.Errorf("%s under %q: got %q, want %q", name, pad, v[MRBody], want)
+			}
+			if v[PrePushAudit] != "none." || v[LandingPath] != "a branch." {
+				t.Errorf("%s under %q: the values beside it are %q, %q", name, pad, v[LandingPath], v[PrePushAudit])
+			}
+			v = Parse([]byte("- **Landing path:** a branch.\n  - **MR body:** holds" + nest(pad, lines) + "\n"))
+			if want := "holds\n" + strings.Join(lines, "\n"); v[MRBody] != want {
+				t.Errorf("%s under %q, after text: got %q, want %q", name, pad, v[MRBody], want)
+			}
+		}
+	}
+	for text, want := range map[string]Values{
+		"- **Landing path:** x\n  1. **MR body:** a\n  2. **Pre-push audit:** b\n": {LandingPath: "x", MRBody: "a", PrePushAudit: "b"},
+		"- **Carve-outs:** at most\n  3.\n":                                        {CarveOuts: "at most\n3."},
+		"- **Carve-outs:**\n  <!-- note --> CI files\n  and hooks\n":               {CarveOuts: "\nCI files\nand hooks"},
+		"- **Carve-outs:** a\n  <!-- one\ntwo --> b\n  c\n":                        {CarveOuts: "a\n\nb\nc"}, // a comment leaves a blank line
+	} {
+		if got := Parse([]byte(text)); !maps.Equal(got, want) {
+			t.Errorf("%q: got %q, want %q", text, got, want)
+		}
+	}
+}
+
+// A line that Fill adds takes nothing that follows it into its own value.
+func TestFillLeavesWhatFollowsAlone(t *testing.T) {
+	const fenced = "- **Carve-outs:**\n  ```\n  ci/\n  ```\n"
+	for in, want := range map[string]string{
+		"- Values\n  - **Gate:** a\n  - other\n":         "- Values\n  - **Gate:** a\n  - **Pools:** x\n  - other\n",
+		fenced + "Prose.\n":                              fenced + "- **Pools:** x\n\nProse.\n",
+		fenced + "- **Notes:** y\n":                      fenced + "- **Pools:** x\n- **Notes:** y\n",
+		"- **Landing path:**\n  ```\n  a\n  ```\nEnd.\n": "- **Landing path:**\n  ```\n  a\n  ```\n  **MR body:** z\n- **Pools:** x\n\nEnd.\n",
+	} {
+		add := Values{Pools: "x"}
+		if strings.Contains(in, "Landing") {
+			add[MRBody] = "z"
+		}
+		got := Fill([]byte(in), add)
+		if string(got) != want {
+			t.Errorf("got:\n%s\nwant:\n%s", got, want)
+		}
+		if k := Changed(got, Layer(add, Parse([]byte(in)))); k != "" {
+			t.Errorf("%s changed in:\n%s", k, got)
+		}
+	}
+	const landing = "- **Landing path:**\n  ```\n  a\n  ```\nEnd.\n"
+	if got := string(Fill([]byte(landing), Values{MRBody: "z"})); got != strings.Replace(landing, "End.", "  **MR body:** z\n\nEnd.", 1) {
+		t.Errorf("a landing value before prose:\n%s", got)
+	}
+}
+
+// Every shape of value, in every shape of file: what was there and what was
+// added both read back as they were, and a second Fill does nothing.
+func TestFillChangesNoValue(t *testing.T) {
+	shapes := []string{
+		"plain", "two\nlines", "two\n  indented", "\nbelow", "\n- a\n  - b\n- c", "- a\n- b", "3. three", "\n1. a\n2. b", "# x", "> q",
+		"\n```\ncode\n\n  deeper\n```", "text\n```\n- **Gate:** no\n```\nmore", "\n~~~~\n```\n~~~~", "a\n\nsecond paragraph", "a\n\n    indented code",
+		"\n| a |\n|---|", "ends in a rule\n\n---", "\n\ttab\n\t\ttabs",
+	}
+	const code = "\n  ```\n  x\n  ```\n"
+	inputs := []string{
+		"", "# Title\n", "# Title\n\nProse", valid, strings.TrimSuffix(valid, "\n"), valid + "\nProse.\n", valid + "* other\n", valid + "---\nx\n",
+		"- **Landing path:** x\n", "- **Landing path:** x\n- **Host:** github\n", "- **Host:** github\n- **Landing path:** x\n\nProse.\n",
+		"- **Landing path:**" + code + "Prose.\n", "- **Landing path:** x\n- **Carve-outs:**" + code + "Prose.\n",
+		"- All\n  - **Landing path:** x\n    - **Target branch:** y\n  - **Host:** github\n  - other\n- more\n",
+		"-  All\n\t- **Landing path:** x\n\t- **Host:** github\n\t- other\n", "**Landing path:** x\n**Host:** github\nprose\n",
+		"- **Landing path:** x\n**Target branch:** y\n**MR body:** z\n",
+	}
+	for _, in := range inputs {
+		for _, eol := range []string{"\n", "\r\n"} {
+			in := strings.ReplaceAll(in, "\n", eol)
+			for _, shape := range shapes {
+				// Each value as Parse would give it.
+				v := Parse(Render("# x", Values{Isolation: shape}))[Isolation]
+				add := Values{LandingPath: v, CommitSubject: v, PrePushAudit: v, Isolation: v, AgentPreferences: v, IssueSync: v}
+				got := Fill([]byte(in), add)
+				if k := Changed(got, Layer(add, Parse([]byte(in)))); k != "" {
+					t.Errorf("%q into %q changes %s:\n%s", v, in, k, got)
+				}
+				if again := Fill(got, add); !bytes.Equal(again, got) {
+					t.Errorf("%q into %q: a second Fill changed the file:\n%s", v, in, again)
+				}
+				kept, lines := 0, strings.SplitAfter(string(got), "\n")
+				for _, l := range strings.SplitAfter(strings.TrimRight(in, "\r\n"), "\n") {
+					for kept < len(lines) && strings.TrimRight(lines[kept], "\r\n") != strings.TrimRight(l, "\r\n") {
+						kept++
+					}
+					kept++
+				}
+				if kept > len(lines) {
+					t.Errorf("%q into %q: a line of the file is gone or moved:\n%s", v, in, got)
+				}
+			}
+		}
+	}
+}
+
+func TestChanged(t *testing.T) {
+	for _, tt := range []struct {
+		want Values
+		key  string
+	}{
+		{Values{Gate: "a", Pools: "b"}, ""},
+		{Values{Gate: "a\nc", Pools: "b"}, Gate},
+		{Values{Gate: "a", Pools: "b", Host: "github"}, Host},
+		{Values{Gate: "a"}, Pools},
+	} {
+		if got := Changed([]byte("- **Gate:** a\n- **Pools:** b\n"), tt.want); got != tt.key {
+			t.Errorf("%q: got %q, want %q", tt.want, got, tt.key)
 		}
 	}
 }

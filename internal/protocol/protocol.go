@@ -130,8 +130,8 @@ var (
 	// of a line, in any kind of list, and a landing value's anywhere.
 	anyLabel = regexp.MustCompile(`(?i)(?:^[ \t]*(?:(?:[-*+]|[0-9]+[.)])[ \t]+)?\*\*[ \t]*(` + strings.Join(keys, "|") +
 		`)|\*\*[ \t]*(` + strings.Join(landingKeys, "|") + `))[ \t]*(:[ \t]*\*\*|\*\*[ \t]*:)`)
-	// bullet is the marker of the next nested bullet, left at a value's end.
-	bullet = regexp.MustCompile(`(?:^|\n)[ \t]*[-*+][ \t]*$`)
+	// marker is the list marker of the next landing label, left at a value's end.
+	marker = regexp.MustCompile(`(?:^|\n)[ \t]*(?:[-*+]|[0-9]+[.)])[ \t]*$`)
 	// blockStart is a line that ends the paragraph before it: a list item,
 	// heading, quote, table row, code fence or thematic break.
 	blockStart = regexp.MustCompile("^[ \t]*(?:[-*+][ \t]|[0-9]+[.)][ \t]|#{1,6}(?:[ \t]|$)|>|\\||```|~~~|(?:-{3,}|\\*{3,}|_{3,})$)")
@@ -140,10 +140,11 @@ var (
 func parse(b []byte) *document {
 	text := strings.TrimPrefix(string(b), bom)
 	d := &document{lines: strings.Split(text, "\n"), values: Values{}, at: map[string][]int{}, nested: map[string]int{}}
-	fences := fenced(strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n"))
+	fences, _ := fenced(strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n"), true)
 	cur := -1
 	paragraph := false // the line before is text of the current item
 	comment := false   // inside an HTML comment that began a line
+	commentPad := ""   // the indentation of that line
 	inItem := false    // that comment began inside the current item
 	for i, line := range d.lines {
 		line = strings.TrimRight(line, " \t\r")
@@ -158,12 +159,16 @@ func parse(b []byte) *document {
 		inside := cur >= 0 && indent > d.items[cur].indent
 		if comment || !fences[i] && strings.HasPrefix(line[indent:], "<!--") {
 			if !comment {
-				inItem = inside
+				inItem, commentPad = inside, line[:indent]
 			}
-			comment = !strings.Contains(line, "-->")
+			_, after, closed := strings.Cut(line, "-->")
+			comment = !closed
 			paragraph = false
 			if inItem { // a blank line keeps the line count
-				d.items[cur].text = append(d.items[cur].text, "")
+				if after = strings.TrimSpace(after); after != "" {
+					after = commentPad + after
+				}
+				d.items[cur].text = append(d.items[cur].text, after)
 				d.items[cur].end = i + 1
 			} else {
 				cur = -1
@@ -217,7 +222,7 @@ func (d *document) addItem(it item) {
 	if it.malformed || !slices.Contains(keys, it.key) {
 		return
 	}
-	body := it.body()
+	body := strings.Join(it.text, "\n")
 	if it.key != LandingPath && !isLanding(it.key) {
 		d.set(it.key, body, it.start+1)
 		return
@@ -235,54 +240,71 @@ func (d *document) addItem(it item) {
 		first = at[0][0]
 	}
 	if it.key == LandingPath {
-		d.set(LandingPath, body[:first], it.start+1)
+		text := body[:first]
+		if len(at) > 0 {
+			text = marker.ReplaceAllString(text, "")
+		}
+		d.set(LandingPath, text, it.start+1)
 	}
 	for i, m := range at {
-		end := len(body)
+		text := body[m[1]:]
 		if i+1 < len(at) {
-			end = at[i+1][0]
+			text = marker.ReplaceAllString(body[m[1]:at[i+1][0]], "")
 		}
-		d.set(body[m[2]:m[3]], body[m[1]:end], it.start+1+strings.Count(body[:m[0]], "\n"))
+		d.set(body[m[2]:m[3]], text, it.start+1+strings.Count(body[:m[0]], "\n"))
 	}
 }
 
-func (d *document) set(key, value string, line int) {
+// set records the text after key's label, without the indentation that the
+// lines below the label share.
+func (d *document) set(key, text string, line int) {
 	d.at[key] = append(d.at[key], line)
-	if _, ok := d.values[key]; !ok {
-		value = bullet.ReplaceAllString(value, "")
-		text := strings.TrimSpace(value)
-		if before, _, _ := strings.Cut(value, text); strings.Contains(before, "\n") {
-			text = "\n" + text
-		}
-		d.values[key] = text
+	if _, ok := d.values[key]; ok {
+		return
 	}
+	first, rest, _ := strings.Cut(strings.TrimRight(text, " \t\n"), "\n")
+	first = strings.TrimSpace(first)
+	if first == "" {
+		rest = strings.TrimLeft(rest, "\n") // blank lines
+	}
+	if rest != "" {
+		first += "\n" + dedent(rest)
+	}
+	d.values[key] = first
 }
 
-// body is the item's text without the indentation its continuation lines share.
-func (it item) body() string {
-	shared := -1
-	for _, l := range it.text[1:] {
-		if n := indentOf(l); l != "" && (shared < 0 || n < shared) {
-			shared = n
+// dedent removes the indentation that every line of text has.
+func dedent(text string) string {
+	lines := strings.Split(text, "\n")
+	shared, found := "", false
+	for _, l := range lines {
+		pad := l[:indentOf(l)]
+		if pad == l { // blank
+			continue
+		}
+		if !found {
+			shared, found = pad, true
+		}
+		for !strings.HasPrefix(pad, shared) {
+			shared = shared[:len(shared)-1]
 		}
 	}
-	out := []string{it.text[0]}
-	for _, l := range it.text[1:] {
-		if l != "" {
-			l = l[shared:]
-		}
-		out = append(out, l)
+	for i, l := range lines {
+		lines[i] = strings.TrimPrefix(l, shared)
 	}
-	return strings.Join(out, "\n")
+	return strings.Join(lines, "\n")
 }
 
 func indentOf(line string) int { return len(line) - len(strings.TrimLeft(line, " \t")) }
 
 // fenced marks the lines inside a fenced code block, its closing line
-// included and its opening line not, by the rule `bead-loop max-agents` uses.
-func fenced(lines []string) []bool {
-	in := make([]bool, len(lines))
-	var open byte
+// included and its opening line not, and reports whether the last block is
+// left open. It follows `bead-loop max-agents`, which takes no fence indented
+// more than three spaces; nested takes one at any depth, as in a nested list,
+// and knows that ```x``` is not one.
+func fenced(lines []string, nested bool) (in []bool, open bool) {
+	in = make([]bool, len(lines))
+	var char byte
 	size := 0
 	for i, l := range lines {
 		in[i] = size > 0
@@ -290,33 +312,50 @@ func fenced(lines []string) []bool {
 		for k := 0; k < 3 && strings.HasPrefix(s, " "); k++ {
 			s = s[1:]
 		}
+		if nested {
+			s = strings.TrimLeft(l, " \t")
+		}
 		if s == "" || (s[0] != '`' && s[0] != '~') {
 			continue
 		}
 		run := len(s) - len(strings.TrimLeft(s, s[:1]))
+		inline := nested && s[0] == '`' && strings.Contains(s[run:], "`")
 		switch {
-		case size == 0 && run >= 3:
-			open, size = s[0], run
-		case size > 0 && s[0] == open && run >= size && strings.Trim(s[run:], " \t") == "":
+		case size == 0 && run >= 3 && !inline:
+			char, size = s[0], run
+		case size > 0 && s[0] == char && run >= size && strings.Trim(s[run:], " \t") == "":
 			size = 0
 		}
 	}
-	return in
+	return in, size > 0
+}
+
+// Changed is the first key whose value in the file b is not the one in want, ""
+// when they all agree. adopt asks it of what it is about to write.
+func Changed(b []byte, want Values) string {
+	got := Parse(b)
+	for _, k := range keys {
+		text, ok := got[k]
+		if wanted, stated := want[k]; ok != stated || text != wanted {
+			return k
+		}
+	}
+	return ""
 }
 
 // Render writes v as a protocol file under header, keys in the format's order.
 func Render(header string, v Values) []byte {
-	return []byte(strings.TrimRight(header, "\n") + "\n\n" + strings.Join(topLevel(v), "\n") + "\n")
+	return []byte(strings.TrimRight(header, "\n") + "\n\n" + strings.Join(topLevel(v, ""), "\n") + "\n")
 }
 
 // topLevel renders the list items for v; landing values go in Landing path's.
-func topLevel(v Values) []string {
+func topLevel(v Values, indent string) []string {
 	var out []string
 	for _, k := range keys {
 		if text, ok := v[k]; ok && !isLanding(k) {
-			out = append(out, labelled("- ", k, text)...)
+			out = append(out, labelled(indent+"- ", k, text)...)
 			if k == LandingPath {
-				out = append(out, landing(v, "  ")...)
+				out = append(out, landing(v, indent+"  ")...)
 			}
 		}
 	}
@@ -340,7 +379,7 @@ func labelled(prefix, key, text string) []string {
 		sep = ""
 	}
 	lines := strings.Split(prefix+"**"+key+":**"+sep+text, "\n")
-	pad := strings.Repeat(" ", len(prefix))
+	pad := strings.ReplaceAll(prefix, "-", " ")
 	for i := 1; i < len(lines); i++ {
 		if lines[i] != "" {
 			lines[i] = pad + lines[i]
@@ -366,26 +405,29 @@ func Fill(b []byte, add Values) []byte {
 	}
 	lines := slices.Clone(d.lines)
 	end := 0 // where the last known item ends
-	landingAt, landingIndent := -1, 0
-	prefsAt, prefsIndent := -1, 0
+	landingAt, prefsAt := -1, -1
+	// Each line added is indented as the item beside it is, so that what
+	// follows that item does not end up inside the new one.
+	var tailPad, landingPad, prefsPad string
 	for _, it := range d.items {
 		if it.malformed || !slices.Contains(keys, it.key) {
 			continue
 		}
-		end = max(end, it.end)
+		pad := d.lines[it.start][:it.indent]
+		end, tailPad = it.end, pad
 		if it.key == LandingPath && landingAt < 0 {
-			landingAt, landingIndent = it.end, it.indent
+			landingAt, landingPad = it.end, pad
 		}
 		if !isLanding(it.key) { // those belong to the item before them
-			prefsAt, prefsIndent = it.start, it.indent
+			prefsAt, prefsPad = it.start, pad
 		}
 	}
 	var prefs []string
 	if text, ok := missing[AgentPreferences]; ok && prefsAt >= 0 {
-		prefs = labelled(strings.Repeat(" ", prefsIndent)+"- ", AgentPreferences, text)
+		prefs = labelled(prefsPad+"- ", AgentPreferences, text)
 		delete(missing, AgentPreferences)
 	}
-	tail := topLevel(missing)
+	tail := topLevel(missing, tailPad)
 	if end == 0 {
 		end = len(strings.Split(strings.TrimRight(strings.Join(lines, "\n"), " \t\r\n"), "\n"))
 		tail = append([]string{""}, tail...)
@@ -397,6 +439,13 @@ func Fill(b []byte, add Values) []byte {
 	insert := func(at int, add []string) {
 		if len(add) == 0 {
 			return
+		}
+		if at < len(lines) {
+			// Text right below would read on as part of what is added.
+			next := strings.TrimRight(lines[at], " \t\r")
+			if next != "" && !labelLine.MatchString(next) && !blockStart.MatchString(next) && !strings.HasPrefix(strings.TrimLeft(next, " \t"), "<!--") {
+				add = append(add, "")
+			}
 		}
 		for i := range add {
 			add[i] += eol
@@ -413,7 +462,7 @@ func Fill(b []byte, add Values) []byte {
 		insert(prefsAt, prefs)
 	}
 	if landingAt >= 0 {
-		insert(landingAt, landing(missing, strings.Repeat(" ", landingIndent+2)))
+		insert(landingAt, landing(missing, landingPad+"  "))
 	}
 	if prefsAt < landingAt {
 		insert(prefsAt, prefs)
