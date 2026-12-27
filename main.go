@@ -2,8 +2,9 @@
 // enforced definition of done. `doneness adopt` retrofits a repository,
 // `doneness check` runs its check, `doneness status` reports whether a tree
 // is proven, `doneness hook` is the Claude Code Stop hook, `doneness leak` finds
-// text a private denylist forbids before it is published, and `doneness new`
-// scaffolds a Go project with all of it wired in.
+// text a private denylist forbids before it is published, `doneness new`
+// scaffolds a Go project with all of it wired in, and `doneness metrics`
+// reports how a repository's bead loop is doing.
 package main
 
 import (
@@ -12,6 +13,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/extremenelson/doneness/internal/gate"
 )
 
 func main() {
@@ -46,6 +49,8 @@ commands:
   leak <mode>    find text a private denylist forbids, before it is published
   intake         open or update a bead from an alarm, failed deploy or error spike
   new <name>     scaffold a new Go project with the gate wired in
+  metrics        report how this repository's bead loop is doing
+  version        print this binary's version
 
 Run doneness <command> -h for a command's flags.
 `
@@ -71,6 +76,11 @@ func run(args []string) error {
 		return runLeak(args[1:])
 	case "intake":
 		return runIntake(args[1:])
+	case "metrics":
+		return runMetrics(args[1:])
+	case "version", "--version":
+		fmt.Println(gate.Version())
+		return nil
 	case "help", "-h", "-help", "--help":
 		_, _ = io.WriteString(os.Stdout, usage)
 		return nil

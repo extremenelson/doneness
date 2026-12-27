@@ -26,6 +26,12 @@ jobs:
       - uses: golangci/golangci-lint-action@v8
         with:
           version: v2.15.0
+      # On PATH, it lets the release test build the real archives. Keep the
+      # version the one release.yml runs.
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.20.7
+          install-only: true
       # The scaffold tests use `git worktree add --orphan` (git 2.42+).
       - run: git --version
       - run: make check
