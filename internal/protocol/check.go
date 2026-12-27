@@ -68,11 +68,12 @@ func check(path string, b []byte, partial bool) error {
 		add("written in format v:%d, but this doneness knows up to v:%d; upgrade doneness", v, Version)
 	}
 
-	// Labels that name a key but not as the skills look for it.
+	// Labels that name a key but not as the skills look for it. Where the key
+	// is also labelled properly, the other is prose.
 	misspelled := map[string]bool{}
 	for _, it := range d.items {
 		for _, k := range keys {
-			if strings.EqualFold(strings.TrimSpace(it.key), k) && (it.malformed || it.key != k) {
+			if len(d.at[k]) == 0 && strings.EqualFold(strings.TrimSpace(it.key), k) && (it.malformed || it.key != k) {
 				misspelled[k] = true
 				add("line %d: write the label exactly as **%s:**", it.start+1, k)
 			}

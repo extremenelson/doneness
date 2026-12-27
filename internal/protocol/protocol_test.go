@@ -179,6 +179,7 @@ func TestCheck(t *testing.T) {
 		{"branch named in prose", replace("  **Target", "  **Target branch:** the `develop` branch.\n"), "must name one branch, not \"the `develop` branch.\""},
 		{"host label with the colon outside, nested", replace("- **Host", "  **Host**: gitlab\n"), "write the label exactly as **Host:**"},
 		{"host in a numbered list", replace("- **Host", "1. **Host:** gitlab\n"), "**Host:** is not read here"},
+		{"key also in later prose", valid + "\n## Notes\n\n**Gate**: CI runs it too.\n", ""},
 		{"NUL", valid + "\x00", "NUL byte"},
 		{"UTF-16", "\xff\xfe" + valid, "UTF-16"},
 	}
