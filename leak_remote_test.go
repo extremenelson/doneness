@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,9 +35,22 @@ func installEnv(t *testing.T) (bin string) {
 	return bin
 }
 
+// remotesBd is a bd whose ledger has the Dolt remotes json lists and no
+// backup destination.
 func remotesBd(json string) func(context.Context, string, ...string) ([]byte, error) {
+	return backupBd(json, `{"backup":{},"dolt":{"configured":false}}`, nil)
+}
+
+// backupBd is remotesBd with the answer to `bd backup status --json`.
+func backupBd(remotes, status string, statusErr error) func(context.Context, string, ...string) ([]byte, error) {
 	return func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		return []byte(json), nil
+		switch strings.Join(args, " ") {
+		case "dolt remote list --json":
+			return []byte(remotes), nil
+		case "--sandbox --readonly backup status --json":
+			return []byte(status), statusErr
+		}
+		return nil, fmt.Errorf("unexpected bd %q", args)
 	}
 }
 
@@ -116,6 +131,77 @@ func TestLeakInstallRefusals(t *testing.T) {
 	out, err = runInstall(t, remotesBd(`[{"name":"o","url":"git+ssh://h2/r.git"}]`), "--apply", "--bin", bin)
 	if code(err) != 2 || !strings.Contains(out, "not a symlink") {
 		t.Errorf("a file in the link's place = %v:\n%s", err, out)
+	}
+}
+
+// TestLeakInstallBackupDestination checks that install reports a backup
+// destination that is not a local directory, or that it cannot read, and
+// exits 1, on a ledger whose guard is otherwise in place.
+func TestLeakInstallBackupDestination(t *testing.T) {
+	bin := installEnv(t)
+	const remotes = `[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`
+	if out, err := runInstall(t, remotesBd(remotes), "--apply", "--bin", bin); err != nil {
+		t.Fatalf("apply = %v:\n%s", err, out)
+	}
+	dest := func(url string) string {
+		return `{"backup":{},"dolt":{"configured":true,"backup_url":"` + url + `","backup_name":"default"}}`
+	}
+	for _, tc := range []struct {
+		name, status string
+		statusErr    error
+		want         string // "" for a check that passes with no backup line
+	}{
+		{"none", `{"dolt":{"configured":false}}`, nil, ""},
+		{"a local directory", dest("file:///mnt/usb/beads"), nil, ""},
+		{"DoltHub", dest("https://doltremoteapi.dolthub.com/o/r"), nil, "UNGUARDED backup: https://doltremoteapi.dolthub.com/o/r is not"},
+		{"cloud storage", dest("gs://bucket/beads"), nil, "UNGUARDED backup: gs://bucket/beads is not"},
+		{"a file URL with a host", dest("file://nas/share/beads"), nil, "UNGUARDED backup: file://nas/share/beads is not"},
+		{"a URL with a password", dest("https://user:zebrafish/1?2@h.example/o/r"), nil, "UNGUARDED backup: (URL withheld, as it may hold a credential) is not"},
+		{"a URL with a query", dest("https://h.example/o/r?user=a@b.example&sig=EXAMPLE"), nil, "UNGUARDED backup: (URL withheld, as it may hold a credential) is not"},
+		{"a denylisted name", dest("https://zebrafish-42.example/o/r"), nil, "UNGUARDED backup: (URL withheld) is not"},
+		{"a destination with no URL", `{"dolt":{"configured":true}}`, nil, "UNREAD    backup:"},
+		{"no Dolt answer", `{"backup":{}}`, nil, "UNREAD    backup:"},
+		{"not JSON", `No backup`, nil, "UNREAD    backup:"},
+		{"bd fails", "", errors.New("zebrafish-42 is locked"), "UNREAD    backup:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mode := range []string{"--check", "--apply"} {
+				out, err := runInstall(t, backupBd(remotes, tc.status, tc.statusErr), mode, "--bin", bin)
+				if strings.Contains(out, "zebrafish") {
+					t.Errorf("%s printed a denylisted name:\n%s", mode, out)
+				}
+				if tc.want == "" {
+					if err != nil || strings.Contains(out, "backup") {
+						t.Errorf("%s = %v, want a pass with no backup line:\n%s", mode, err, out)
+					}
+					continue
+				}
+				if code(err) != 1 || !strings.Contains(out, tc.want) {
+					t.Errorf("%s = %v, want exit 1 and %q:\n%s", mode, err, tc.want, out)
+				}
+			}
+		})
+	}
+}
+
+// TestLeakInstallBackupWithoutRemote checks that a ledger with no Dolt
+// remote still has its remote backup reported.
+func TestLeakInstallBackupWithoutRemote(t *testing.T) {
+	bin := installEnv(t)
+	bd := backupBd(`[]`, `{"dolt":{"configured":true,"backup_url":"gs://bucket/beads"}}`, nil)
+	out, err := runInstall(t, bd, "--check", "--bin", bin)
+	if code(err) != 2 || !strings.Contains(out, "UNGUARDED backup: gs://bucket/beads is not") || !strings.Contains(out, "no Dolt remote") {
+		t.Errorf("check = %v, want exit 2, the backup and the missing remote:\n%s", err, out)
+	}
+}
+
+// TestLeakInstallHidesURLCredentials checks that a remote's URL that holds
+// credentials is not printed.
+func TestLeakInstallHidesURLCredentials(t *testing.T) {
+	bin := installEnv(t)
+	out, err := runInstall(t, remotesBd(`[{"name":"hub","url":"https://user:EXAMPLE@h.example/o/r"}]`), "--check", "--bin", bin)
+	if code(err) != 1 || strings.Contains(out, "EXAMPLE") || !strings.Contains(out, "UNGUARDED hub: (URL withheld, as it may hold a credential) is not") {
+		t.Errorf("check = %v, want exit 1 and the URL withheld:\n%s", err, out)
 	}
 }
 

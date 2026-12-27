@@ -170,8 +170,9 @@ denylist, or one with no patterns, every mode warns once and passes.
 Three further modes — `beads`, `install` and `hook` — guard a beads ledger
 published from the same workspace. They need bd, Dolt and bops on `PATH`, and
 they are the author's own tooling rather than part of the gate:
-[`docs/leak-ledger.md`](docs/leak-ledger.md) documents them, and what they do
-and do not promise.
+[`docs/leak-ledger.md`](docs/leak-ledger.md) documents them, what they do
+and do not promise, and bd's other ways to publish a ledger (backups, exports,
+tracker syncs) with how to turn each off.
 
 A finding names the place (`file:line`, a short commit and file, or a bead
 and field) and the denylist line that matched. It never prints the pattern or
