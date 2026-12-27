@@ -19,8 +19,8 @@ run: ## Run without building a binary (make run ARGS="-flat demo")
 test: ## Run tests with the race detector
 	go test -race ./...
 
-guard-test: ## Prove the ledger guard refuses a leak on every publish path (needs the ledger tools; slow)
-	DONENESS_LEDGER_E2E=1 go test -count=1 -timeout 20m -run TestLedgerGuardEndToEnd -v .
+guard-test: ## Test the ledger guard and signal intake on real ledgers (needs the ledger tools; slow)
+	DONENESS_LEDGER_E2E=1 go test -count=1 -timeout 20m -run 'TestLedgerGuardEndToEnd|TestIntakeEndToEnd' -v .
 
 cover: ## Run tests and open an HTML coverage report
 	go test -coverprofile=coverage.out ./...

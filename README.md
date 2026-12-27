@@ -26,6 +26,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `doneness hook` | The Claude Code Stop hook (installed by `adopt` and `new`; you don't run it by hand). |
 | `doneness new [flags] <name>` | Scaffold a new Go project with the gate already wired in. |
 | `doneness leak <mode>` | Find text a private denylist forbids before it is published (see below). |
+| `doneness intake` | Open a bead from an alarm, failed deploy or error spike, or add a repeat to it ([`docs/signal-intake.md`](docs/signal-intake.md)). |
 
 ### Exit status
 
@@ -35,6 +36,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `status` | proven | not proven | error | | | |
 | `adopt` | plan shown, or READY | NOT READY (files written, but the gate is red or your protocol file lacks lines) | error | | | |
 | `leak` | clean, or no denylist (warns) | found | usage or setup error; in `hook` mode, block | | | |
+| `intake` | all recorded | some not recorded | bad payload or setup error | | | |
 
 "Command not found" is detected from the shell's exit 127 on a best-effort
 basis: a tool missing inside `make` or later in an `&&` chain shows up as an
@@ -338,7 +340,7 @@ needed to use the gate.
 ```sh
 make check   # read-only: format diff, go.mod diff, lint, tests with -race
 make fix     # rewrite formatting and go.mod/go.sum
-make guard-test  # the ledger guard end to end, with real bd, dolt and bops (slow)
+make guard-test  # the ledger guard and signal intake end to end, with real bd, dolt and bops (slow)
 ```
 
 Design and review notes: [`docs/designs/agent-ready-gate.md`](docs/designs/agent-ready-gate.md).
