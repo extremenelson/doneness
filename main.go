@@ -47,6 +47,7 @@ commands:
   status [<rev>] is the working tree (or <rev>) proven? never runs the check
   hook           the Claude Code Stop hook (installed by adopt and new)
   leak <mode>    find text a private denylist forbids, before it is published
+  intake         open or update a bead from an alarm, failed deploy or error spike
   new <name>     scaffold a new Go project with the gate wired in
   metrics        report how this repository's bead loop is doing
   version        print this binary's version
@@ -73,6 +74,8 @@ func run(args []string) error {
 		return runNew(args[1:])
 	case "leak":
 		return runLeak(args[1:])
+	case "intake":
+		return runIntake(args[1:])
 	case "metrics":
 		return runMetrics(args[1:])
 	case "version", "--version":
