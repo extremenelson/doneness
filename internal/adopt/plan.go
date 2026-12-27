@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/extremenelson/doneness/internal/gate"
+	"github.com/extremenelson/doneness/internal/protocol"
 )
 
 // Options configures Build.
@@ -43,6 +44,7 @@ type Plan struct {
 	CommandSource string
 	HookFile      string // where the Stop hook goes
 	Changes       []Change
+	Paste         []protocol.Paste // what the protocol file lacks; adopt does not edit one that exists
 	SideEffects   []string
 	Warnings      []string
 	exclude       *excludeEdit
@@ -272,7 +274,11 @@ func (p *Plan) Write(ctx context.Context, w io.Writer) error {
 		fmt.Fprintf(&b, "  %s: %s\n", e.Name, e.Reason)
 	}
 	b.WriteString("\n")
-	if len(p.Changes) == 0 {
+	switch {
+	case len(p.Changes) > 0:
+	case len(p.Paste) > 0:
+		b.WriteString("files: no changes\n")
+	default:
 		b.WriteString("files: no changes (already adopted)\n")
 	}
 	for _, c := range p.Changes {
@@ -286,6 +292,13 @@ func (p *Plan) Write(ctx context.Context, w io.Writer) error {
 		b.WriteString(d)
 	}
 	if len(p.Changes) > 0 {
+		b.WriteString("\n")
+	}
+	if len(p.Paste) > 0 {
+		fmt.Fprintf(&b, "%s exists, so adopt does not edit it. To finish, add these lines to it yourself, in this order:\n", protocol.File)
+		for _, l := range p.Paste {
+			fmt.Fprintf(&b, "\n%s:\n\n%s\n", l.Where, strings.Join(l.Lines, "\n"))
+		}
 		b.WriteString("\n")
 	}
 	for _, s := range p.SideEffects {

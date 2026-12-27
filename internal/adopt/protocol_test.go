@@ -4,6 +4,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -11,22 +14,86 @@ import (
 	"github.com/extremenelson/doneness/internal/protocol"
 )
 
-// protocolOf adopts root and returns the planned protocol file's text and
-// values, having checked that it is valid.
+// protocolOf adopts root and returns the protocol file's text and values: the
+// one adopt plans, or root's own once the lines adopt prints are pasted where
+// it says. Either is valid, and leaves a second adopt nothing to do.
 func protocolOf(t *testing.T, root, org string) (string, protocol.Values) {
 	t.Helper()
 	o := Options{Root: root, Binary: fakeBin(t)}
 	if org != "" {
 		o.OrgProtocol = overlay(t, org)
 	}
-	c := change(build(t, o), protocol.File)
-	if c == nil {
-		t.Fatal("no protocol file planned")
+	path := filepath.Join(root, protocol.File)
+	old, err := os.ReadFile(path)
+	isNew := os.IsNotExist(err)
+	p := build(t, o)
+	c := change(p, protocol.File)
+	var text string
+	switch {
+	case isNew && (c == nil || len(p.Paste) > 0):
+		t.Fatalf("no protocol file planned, but %+v", p.Paste)
+	case isNew:
+		text = string(c.New)
+		defer func() { _ = os.Remove(path) }()
+	case c != nil:
+		t.Fatalf("adopt edits the repository's own file:\n%s", c.New)
+	default:
+		text = paste(t, string(old), p.Paste)
+		defer files(t, root, map[string]string{protocol.File: string(old)})
 	}
-	if err := protocol.Check(c.Rel, c.New); err != nil {
-		t.Fatalf("%v\n%s", err, c.New)
+	if err := protocol.Check(protocol.File, []byte(text)); err != nil {
+		t.Fatalf("%v\n%s", err, text)
 	}
-	return string(c.New), protocol.Parse(c.New)
+	files(t, root, map[string]string{protocol.File: text})
+	if p := build(t, o); change(p, protocol.File) != nil || len(p.Paste) > 0 {
+		t.Errorf("a second adopt wants %+v in:\n%s", p.Paste, text)
+	}
+	return text, protocol.Parse([]byte(text))
+}
+
+var placeRe = regexp.MustCompile(`^(directly above|at the end of the \*\*Landing path:\*\* item that starts on) line ([0-9]+)`)
+
+// paste does by hand what adopt asks for.
+func paste(t *testing.T, text string, pastes []protocol.Paste) string {
+	t.Helper()
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	added := map[int][]string{} // by the index of the line they go above
+	for _, p := range pastes {
+		m := placeRe.FindStringSubmatch(p.Where)
+		if m == nil {
+			if !strings.HasPrefix(p.Where, "at the end of the file") {
+				t.Fatalf("where is %q?", p.Where)
+			}
+			added[len(lines)] = append([]string{""}, p.Lines...)
+			continue
+		}
+		at, err := strconv.Atoi(m[2])
+		if err != nil {
+			t.Fatal(err)
+		}
+		at--
+		if m[1] != "directly above" {
+			start, code := lines[at], false
+			pad := len(start) - len(strings.TrimLeft(start, " "))
+			for at++; at < len(lines); at++ {
+				l := lines[at]
+				fence := strings.HasPrefix(l, "```")
+				if !code && !fence && len(l)-len(strings.TrimLeft(l, " ")) <= pad {
+					break
+				}
+				code = code != fence
+			}
+		}
+		added[at] = append(slices.Clone(p.Lines), added[at]...)
+	}
+	var out []string
+	for i := 0; i <= len(lines); i++ {
+		out = append(out, added[i]...)
+		if i < len(lines) {
+			out = append(out, lines[i])
+		}
+	}
+	return strings.Join(out, "\n") + "\n"
 }
 
 func overlay(t *testing.T, text string) string {
@@ -170,8 +237,8 @@ func TestProtocolLayers(t *testing.T) {
 	if v[protocol.BlockingLabels] != "`frozen`" || v.Branch() != "develop" {
 		t.Errorf("the org's values are not in the file: %q", v)
 	}
-	if !strings.HasPrefix(text, "# Ours\n\n- **Max agents:** 2\n- **Carve-outs:** `infra/`\n") || !strings.HasSuffix(text, "\n\nOur prose.\n") {
-		t.Errorf("the repo's own text changed:\n%s", text)
+	if n := strings.Count(text, "**Max agents:**"); n != 1 {
+		t.Errorf("Max agents appears %d times:\n%s", n, text)
 	}
 	// An optional key nobody set keeps the meaning of its absence.
 	if _, ok := v[protocol.Isolation]; ok {
@@ -198,8 +265,56 @@ func TestProtocolOverlayRoundTrips(t *testing.T) {
 	}
 }
 
-// A block an overlay nests under a landing value arrives whole, the file is
-// valid (protocolOf checks it), and a second adopt changes nothing.
+// adopt never writes to a protocol file that exists. It prints what the file
+// lacks and where that goes (protocolOf checks that it fits there).
+func TestProtocolNeverEditsAnExistingFile(t *testing.T) {
+	isolate(t)
+	const complete = "- **Gate:** `true`\n- **Landing path:** `/ship-it`\n- **Close contract:** x\n"
+	const org = "- **Pools:** `a` (primary)\n"
+	tests := []struct {
+		name, own, org string
+		want           []string // what adopt prints; none when nothing is missing
+	}{
+		{"partial", "# Ours\n\n- **Gate:** `true`\n- **Landing path:** a branch. `/land-mr`\n  **MR body:** x\n\nProse.\n", "",
+			[]string{"directly above line 4:\n\n- **Carve-outs:** none.\n- **Close contract:** ", "at the end of the **Landing path:** item that starts on line 4:\n\n  **Target branch:** `main`"}},
+		{"unindented code block below a label", "- **Landing path:** `/ship-it`\n- **Gate:** run this before every commit:\n```sh\nmake check\n```\n", "",
+			[]string{"directly above line 2:\n\n- **Close contract:** "}},
+		{"only the overlay has it", complete, org, []string{"directly above line 3:\n\n" + org}},
+		{"the file wins", complete + "- **Pools:** `b` (primary)\n", org, nil},
+		{"complete", complete, "", nil},
+		{"no labelled line", "# Ours\n", "", []string{"at the end of the file, after a blank line:\n\n- **Gate:** "}},
+		{"empty", "", "", []string{"at the end of the file, after a blank line:\n\n- **Gate:** "}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := repo(t, makeRepo)
+			files(t, root, map[string]string{protocol.File: tt.own})
+			protocolOf(t, root, tt.org)
+			p := build(t, Options{Root: root, Binary: fakeBin(t), OrgProtocol: overlay(t, tt.org)})
+			var out strings.Builder
+			if err := p.Write(context.Background(), &out); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("no %q in:\n%s", want, out.String())
+				}
+			}
+			if printed := strings.Contains(out.String(), "add these lines"); printed != (tt.want != nil) {
+				t.Errorf("asks for lines: %v:\n%s", printed, out.String())
+			}
+			if err := p.Apply(); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(filepath.Join(root, protocol.File)); err != nil || string(got) != tt.own {
+				t.Errorf("the file is now %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// A block an overlay nests under a landing value arrives whole, and the file
+// is valid (protocolOf checks it).
 func TestProtocolNestedBlocks(t *testing.T) {
 	isolate(t)
 	const partial = "# Ours\n\n- **Gate:** `true`\n- **Carve-outs:** none.\n- **Close contract:** x\n- **Landing path:** a branch. `/land-mr`\n- **Blocking labels:** `frozen`\n"
@@ -227,18 +342,14 @@ func TestProtocolNestedBlocks(t *testing.T) {
 					if own != "" && v[protocol.BlockingLabels] != "`frozen`" {
 						t.Errorf("the repo's Blocking labels = %q", v[protocol.BlockingLabels])
 					}
-					files(t, root, map[string]string{protocol.File: text})
-					if c := change(build(t, Options{Root: root, Binary: fakeBin(t), OrgProtocol: overlay(t, org)}), protocol.File); c != nil {
-						t.Errorf("a second adopt changes the file:\n%s", c.New)
-					}
 				})
 			}
 		}
 	}
 }
 
-// A complete file is left alone, whatever code blocks stand around its lines.
-func TestProtocolLeavesACompleteFileAlone(t *testing.T) {
+// A complete file needs nothing, whatever code blocks stand around its lines.
+func TestProtocolCompleteFileNeedsNothing(t *testing.T) {
 	isolate(t)
 	const step = "1. ```sh\n   npm ci\n   ```\n"
 	const own = "- **Gate:** `true`\n- **Landing path:** a branch. `/land-mr`\n  **Target branch:** `release`.\n  **Commit subject:** x\n" +
@@ -246,19 +357,19 @@ func TestProtocolLeavesACompleteFileAlone(t *testing.T) {
 	for _, text := range []string{own, step + "\n" + own, step + "\n" + own + step, own + step} {
 		root := repo(t, makeRepo)
 		files(t, root, map[string]string{protocol.File: text})
-		if c := change(build(t, Options{Root: root, Binary: fakeBin(t)}), protocol.File); c != nil {
-			t.Errorf("%q becomes:\n%s", text, c.New)
+		if p := build(t, Options{Root: root, Binary: fakeBin(t)}); change(p, protocol.File) != nil || len(p.Paste) > 0 {
+			t.Errorf("%q needs %+v", text, p.Paste)
 		}
 	}
 }
 
-// adopt writes nothing when a value would not read back as it was meant.
+// adopt asks for no line that would not read as it is meant where it goes.
 func TestProtocolStopsWhenAValueWouldChange(t *testing.T) {
 	isolate(t)
 	root := repo(t, makeRepo)
-	files(t, root, map[string]string{protocol.File: "- **Landing path:** `/ship-it`\n  <!-- never closed\n"})
+	files(t, root, map[string]string{protocol.File: "# Ours\n\n<!-- never closed\n"})
 	_, err := Build(context.Background(), Options{Root: root, HookTimeout: time.Hour, Binary: fakeBin(t)})
-	if err == nil || !strings.Contains(err.Error(), "without changing how **Close contract:** reads") {
+	if err == nil || !strings.Contains(err.Error(), "without changing how **Gate:** reads") {
 		t.Errorf("err = %v", err)
 	}
 }

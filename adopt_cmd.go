@@ -13,12 +13,13 @@ import (
 
 	"github.com/extremenelson/doneness/internal/adopt"
 	"github.com/extremenelson/doneness/internal/gate"
+	"github.com/extremenelson/doneness/internal/protocol"
 )
 
 // runAdopt is `doneness adopt`: retrofit the current repository with the
 // done-gate. It prints a plan (dry run) unless --apply is given. Exit status:
-// 0 dry run or READY, 1 NOT READY (applied, but the gate is red), 2 usage or
-// setup error.
+// 0 dry run or READY, 1 NOT READY (applied, but the gate is red or the protocol
+// file lacks lines that adopt printed), 2 usage or setup error.
 func runAdopt(args []string) error {
 	fl := flag.NewFlagSet("doneness adopt", flag.ContinueOnError)
 	fl.Usage = func() {
@@ -90,6 +91,12 @@ func runAdopt(args []string) error {
 	}
 	if !res.Outcome.Passed() {
 		fmt.Printf("\nNOT READY: gate is %s: %s\n", res.Outcome, res.Detail)
+	}
+	if len(plan.Paste) > 0 {
+		fmt.Printf("\nNOT READY: add the lines above to %s and run adopt again.\n", protocol.File)
+		return exitCode(1)
+	}
+	if !res.Outcome.Passed() {
 		fmt.Println("The files stay written: fix the check (or pass --cmd) and run `doneness check`.")
 		return exitCode(1)
 	}

@@ -811,6 +811,54 @@ func TestAdoptCommand(t *testing.T) {
 		}
 	})
 
+	t.Run("an existing protocol file: NOT READY until the lines are in it", func(t *testing.T) {
+		repo := setup(t, "true")
+		org := filepath.Join(t.TempDir(), "org.md")
+		path := filepath.Join(repo, protocol.File)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const landing, pools = "- **Landing path:** `/ship-it`\n", "- **Pools:** `a` (primary)\n"
+		if err := os.WriteFile(org, []byte(pools), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, tt := range []struct {
+			own    string
+			code   int
+			has    []string
+			hasNot string
+		}{
+			{landing, 1, []string{pools + "- **Close contract:** ", "gate is config-error", "NOT READY: add the lines above to " + protocol.File}, "\nREADY"},
+			// The gate passes: only the overlay asks for this one.
+			{landing + "- **Close contract:** x\n", 1, []string{"directly above line 2:\n\n" + pools, "NOT READY: add the lines above to " + protocol.File}, "\nREADY"},
+			{landing + pools + "- **Close contract:** x\n", 0, []string{"\nREADY: commit "}, "NOT READY"},
+		} {
+			if err := os.WriteFile(path, []byte(tt.own), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			dry := captureStdout(t, func() { err = run([]string{"adopt", "--org-protocol", org}) })
+			if c := code(t, err); c != 0 || strings.Contains(dry, pools) != (tt.code == 1) {
+				t.Errorf("dry run: exit %d:\n%s", c, dry)
+			}
+			out := captureStdout(t, func() { err = run([]string{"adopt", "--org-protocol", org, "--apply"}) })
+			if c := code(t, err); c != tt.code {
+				t.Errorf("exit %d, want %d:\n%s", c, tt.code, out)
+			}
+			for _, want := range tt.has {
+				if !strings.Contains(out, want) {
+					t.Errorf("no %q in:\n%s", want, out)
+				}
+			}
+			if strings.Contains(out, tt.hasNot) {
+				t.Errorf("%q in:\n%s", tt.hasNot, out)
+			}
+			if got := readFile(t, path); got != tt.own {
+				t.Errorf("adopt changed the file:\n%s", got)
+			}
+		}
+	})
+
 	t.Run("apply, gate red: NOT READY, files kept", func(t *testing.T) {
 		repo := setup(t, "false")
 		var err error

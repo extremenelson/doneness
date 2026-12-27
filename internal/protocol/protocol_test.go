@@ -380,36 +380,9 @@ func TestParseKeepsAValuesShape(t *testing.T) {
 	}
 }
 
-// A line that Fill adds takes nothing that follows it into its own value.
-func TestFillLeavesWhatFollowsAlone(t *testing.T) {
-	const fenced = "- **Carve-outs:**\n  ```\n  ci/\n  ```\n"
-	for in, want := range map[string]string{
-		"- Values\n  - **Gate:** a\n  - other\n":         "- Values\n  - **Gate:** a\n  - **Pools:** x\n  - other\n",
-		fenced + "Prose.\n":                              fenced + "- **Pools:** x\n\nProse.\n",
-		fenced + "- **Notes:** y\n":                      fenced + "- **Pools:** x\n- **Notes:** y\n",
-		"- **Landing path:**\n  ```\n  a\n  ```\nEnd.\n": "- **Landing path:**\n  ```\n  a\n  ```\n  **MR body:** z\n- **Pools:** x\n\nEnd.\n",
-	} {
-		add := Values{Pools: "x"}
-		if strings.Contains(in, "Landing") {
-			add[MRBody] = "z"
-		}
-		got := Fill([]byte(in), add)
-		if string(got) != want {
-			t.Errorf("got:\n%s\nwant:\n%s", got, want)
-		}
-		if k := Changed(got, Layer(add, Parse([]byte(in)))); k != "" {
-			t.Errorf("%s changed in:\n%s", k, got)
-		}
-	}
-	const landing = "- **Landing path:**\n  ```\n  a\n  ```\nEnd.\n"
-	if got := string(Fill([]byte(landing), Values{MRBody: "z"})); got != strings.Replace(landing, "End.", "  **MR body:** z\n\nEnd.", 1) {
-		t.Errorf("a landing value before prose:\n%s", got)
-	}
-}
-
-// Every shape of value, in every shape of file: what was there and what was
-// added both read back as they were, and a second Fill does nothing.
-func TestFillChangesNoValue(t *testing.T) {
+// Every shape of value, in every shape of file: once the lines are added, what
+// was there and what was added both read as they were, and nothing is missing.
+func TestPastesChangeNoValue(t *testing.T) {
 	shapes := []string{
 		"plain", "two\nlines", "two\n  indented", "\nbelow", "\n- a\n  - b\n- c", "- a\n- b", "3. three", "\n1. a\n2. b", "# x", "> q",
 		"\n```\ncode\n\n  deeper\n```", "steps:\n- ```sh\n  code\n  ```\n- then", "\n1. ```\n   code\n   ```", "text\n```\n- **Gate:** no\n```\nmore", "\n~~~~\n```\n~~~~", "a\n\nsecond paragraph", "a\n\n    indented code",
@@ -426,28 +399,17 @@ func TestFillChangesNoValue(t *testing.T) {
 		"1. ```sh\n   npm ci\n   ```\n- **Landing path:** x\n- **Host:** github\n1. ```sh\n   make clean\n   ```\n",
 	}
 	for _, in := range inputs {
-		for _, eol := range []string{"\n", "\r\n"} {
-			in := strings.ReplaceAll(in, "\n", eol)
+		for _, in := range []string{in, bom + strings.ReplaceAll(in, "\n", "\r\n")} {
 			for _, shape := range shapes {
 				// Each value as Parse would give it.
 				v := Parse(Render("# x", Values{Isolation: shape}))[Isolation]
 				add := Values{LandingPath: v, CommitSubject: v, PrePushAudit: v, Isolation: v, AgentPreferences: v, IssueSync: v}
-				got := Fill([]byte(in), add)
+				_, got := Pastes([]byte(in), add)
 				if k := Changed(got, Layer(add, Parse([]byte(in)))); k != "" {
 					t.Errorf("%q into %q changes %s:\n%s", v, in, k, got)
 				}
-				if again := Fill(got, add); !bytes.Equal(again, got) {
-					t.Errorf("%q into %q: a second Fill changed the file:\n%s", v, in, again)
-				}
-				kept, lines := 0, strings.SplitAfter(string(got), "\n")
-				for _, l := range strings.SplitAfter(strings.TrimRight(in, "\r\n"), "\n") {
-					for kept < len(lines) && strings.TrimRight(lines[kept], "\r\n") != strings.TrimRight(l, "\r\n") {
-						kept++
-					}
-					kept++
-				}
-				if kept > len(lines) {
-					t.Errorf("%q into %q: a line of the file is gone or moved:\n%s", v, in, got)
+				if again, _ := Pastes(got, add); len(again) > 0 {
+					t.Errorf("%q into %q: still missing %+v in:\n%s", v, in, again, got)
 				}
 			}
 		}
@@ -490,88 +452,30 @@ func TestOverlayReportsNestedLabels(t *testing.T) {
 	}
 }
 
-// Only a label, a heading or a rule may follow Agent preferences.
-func TestFillPutsAgentPreferencesBeforeALabel(t *testing.T) {
-	add := Values{AgentPreferences: "Be brief;\nbe kind.", MRBody: "x", Pools: "`a` (primary)"}
-	const line = "- **Agent preferences:** Be brief;\n  be kind.\n"
-	noBody := strings.Replace(valid, "  **MR body:** nothing required.\n", "", 1)
-	for _, in := range []string{
-		noBody, noBody + "\nTrailing prose.\n", noBody + "* other\n", noBody + "\n<!-- note -->\n",
-		strings.ReplaceAll(noBody+"\nTrailing prose.\n", "\n", "\r\n"),
-		strings.ReplaceAll(noBody, "\n- ", "\n  - ") + "\nTrailing prose.\n",
-	} {
-		got := Fill([]byte(in), add)
-		if err := Check(File, got); err != nil {
-			t.Errorf("%v\n%s", err, got)
-		}
-		for k, want := range add {
-			if v := Parse(got)[k]; strings.ReplaceAll(v, "\r", "") != want {
-				t.Errorf("%s = %q, want %q", k, v, want)
-			}
-		}
-	}
-	// The Landing path is the only item, so both insertions meet there.
-	in := "- **Landing path:** `/ship-it`\n\nProse.\n"
-	want := line + "- **Landing path:** `/ship-it`\n  **MR body:** x\n- **Pools:** `a` (primary)\n\nProse.\n"
-	if got := string(Fill([]byte(in), add)); got != want {
-		t.Errorf("got:\n%s\nwant:\n%s", got, want)
-	}
-	// Beside it, the landing values still go inside the Landing path item.
-	in = "- **Landing path:** `/ship-it`\n- **Close contract:** x\n\nProse.\n"
-	want = "- **Landing path:** `/ship-it`\n  **MR body:** x\n" + line + "- **Close contract:** x\n- **Pools:** `a` (primary)\n\nProse.\n"
-	if got := string(Fill([]byte(in), add)); got != want {
-		t.Errorf("got:\n%s\nwant:\n%s", got, want)
-	}
-}
-
-func TestFill(t *testing.T) {
-	add := Values{Gate: "other", MRBody: "two\nlines", Pools: "`a` (primary)"}
-	old := strings.Replace(valid, "  **MR body:** nothing required.\n", "", 1) + "\nTrailing prose.\n"
-	for name, eol := range map[string]string{"LF": "\n", "CRLF": "\r\n"} {
-		t.Run(name, func(t *testing.T) {
-			in := strings.ReplaceAll(old, "\n", eol)
-			got := string(Fill([]byte(in), add))
-			want := strings.ReplaceAll(strings.NewReplacer(
-				"  **Pre-push audit:** none.\n", "  **Pre-push audit:** none.\n  **MR body:** two\n  lines\n",
-				"sweep closes it.\n", "sweep closes it.\n- **Pools:** `a` (primary)\n",
-			).Replace(old), "\n", eol)
-			if got != want {
-				t.Errorf("got:\n%s\nwant:\n%s", got, want)
-			}
-			if again := string(Fill([]byte(got), add)); again != got {
-				t.Errorf("a second Fill changed the file:\n%s", again)
-			}
-		})
-	}
-	for _, in := range []string{"", "# Title\n", "# Title", "- **Host:** github"} {
-		got := Fill([]byte(in), Values{LandingPath: "x", TargetBranch: "y"})
-		v := Parse(got)
-		if !strings.HasPrefix(string(got), in) || v[LandingPath] != "x" || v[TargetBranch] != "y" {
-			t.Errorf("Fill(%q) = %q", in, got)
-		}
-	}
-}
-
-// Fill never lands inside a paragraph or a comment.
-func TestFillKeepsParagraphsAndCommentsWhole(t *testing.T) {
-	const wrapped = "- **Close contract:** do not close\nthe bead at hand-off; `x` does.\n"
-	const add = "- **Carve-outs:** none.\n"
-	const comment = "\n<!-- examples\n- **Pools:** `a` (primary)\n-->\n"
+// Where the lines go, furthest down first, and how they are indented there.
+func TestPastes(t *testing.T) {
+	add := Values{AgentPreferences: "Be brief;\nbe kind.", MRBody: "x"}
+	const prefs = "- **Agent preferences:** Be brief;\n  be kind."
+	const body = "  **MR body:** x"
 	for in, want := range map[string]string{
-		wrapped:               wrapped + add,
-		wrapped + "# Next\n":  wrapped + add + "# Next\n",
-		wrapped + "* other\n": wrapped + add + "* other\n",
-		wrapped + comment:     wrapped + add + comment,
-		"- **Gate:** a\n  <!-- revisit\nlater -->\n": "- **Gate:** a\n  <!-- revisit\nlater -->\n" + add,
-		"- **Gate:** a\n**Host:** github":            "- **Gate:** a\n**Host:** github\n" + add,
+		"- **Landing path:** `/x`\n\nProse.\n":                          "end 1:" + body + "|above 1:" + prefs,
+		"- **Landing path:** `/x`\n- **Close contract:** x\n\nProse.\n": "above 2:" + prefs + "|end 1:" + body,
+		"- **Gate:** a\n- **Landing path:** `/x`\n  <!-- why\nso -->\n": "end 2:" + body + "|above 2:" + prefs,
+		"- **Landing path:**\n  ```\n  a\n  ```\nEnd.\n":                "end 1, with a blank line after them:" + body + "\n|above 1:" + prefs,
+		"- All\n  - **Landing path:** x\n":                              "end 2:  " + body + "|above 2:  " + strings.ReplaceAll(prefs, "\n", "\n  "),
 	} {
-		got := string(Fill([]byte(in), Values{CarveOuts: "none."}))
-		if got != want {
-			t.Errorf("got:\n%s\nwant:\n%s", got, want)
+		var got []string
+		pastes, _ := Pastes([]byte(in), add)
+		for _, p := range pastes {
+			where := strings.NewReplacer("at the end of the **Landing path:** item that starts on line", "end", "directly above line", "above").Replace(p.Where)
+			got = append(got, where+":"+strings.Join(p.Lines, "\n"))
+		}
+		if got := strings.Join(got, "|"); got != want {
+			t.Errorf("%q: got:\n%s\nwant:\n%s", in, got, want)
 		}
 	}
-	if got := Parse([]byte(wrapped))[CloseContract]; got != "do not close\nthe bead at hand-off; `x` does." {
-		t.Errorf("Close contract = %q", got)
+	if got := Parse([]byte("- **Close contract:** do not close\nthe bead at hand-off; `x` does.\n"))[CloseContract]; got != "do not close\nthe bead at hand-off; `x` does." {
+		t.Errorf("a paragraph that goes on unindented: %q", got)
 	}
 }
 

@@ -45,8 +45,8 @@ func CheckFile(root string) error {
 // file b, which path names in the message.
 func Check(path string, b []byte) error { return check(path, b, false, false) }
 
-// CheckPresent is Check for a repository's file that adopt has yet to fill in:
-// nothing is reported as missing.
+// CheckPresent is Check without the missing values, which adopt says how to
+// add.
 func CheckPresent(path string, b []byte) error { return check(path, b, true, false) }
 
 // CheckOverlay is Check for an org's overlay: the same lines in the same
@@ -89,7 +89,7 @@ func check(path string, b []byte, partial, overlay bool) error {
 	}
 
 	// A key labelled only where its value is not read. Without this it would
-	// pass for missing, and adopt would write a second value beside it. Host,
+	// pass for missing, and adopt would ask for a second value beside it. Host,
 	// Max agents and Agent preferences are read by rules of their own, and the
 	// last two report every such line themselves.
 	host, hostProblem := readHost(b)

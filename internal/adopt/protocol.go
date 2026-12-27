@@ -17,14 +17,16 @@ import (
 // addProtocol plans the agent protocol file. Its values come from three
 // layers, later ones winning: the harness defaults (with this repository's
 // host and default branch detected), the org's overlay, and what the file
-// already says. A line the file has is never changed. The skills read only
-// this file, so the layers are resolved into it here.
+// already says. A file that exists is never changed: what it lacks goes in
+// p.Paste, for a person to add. The skills read only this file, so the layers
+// are resolved into it here.
 func (p *Plan) addProtocol(ctx context.Context, opts Options) error {
 	path := filepath.Join(opts.Root, filepath.FromSlash(protocol.File))
 	old, err := readOptional(path)
 	if err != nil {
 		return err
 	}
+	isNew := old == nil
 	org := protocol.Values{}
 	if opts.OrgProtocol != "" {
 		b, err := os.ReadFile(opts.OrgProtocol)
@@ -37,8 +39,8 @@ func (p *Plan) addProtocol(ctx context.Context, opts Options) error {
 		org = protocol.Parse(b)
 	}
 
-	// Before filling anything in: a label that is there but cannot be read
-	// must not get a second value beside it.
+	// Before anything else: a label that is there but cannot be read must not
+	// get a second value beside it.
 	if err := protocol.CheckPresent(protocol.File, old); err != nil {
 		return fmt.Errorf("%w\nfix the file, then run adopt again", err)
 	}
@@ -70,11 +72,11 @@ func (p *Plan) addProtocol(ctx context.Context, opts Options) error {
 
 	var text []byte
 	var want protocol.Values
-	if len(old) == 0 {
+	if isNew {
 		want = protocol.Layer(defaults, org)
 		text = protocol.Render(protocolHeader(name), want)
 	} else {
-		// A line the file leaves out has a meaning of its own, so add only
+		// A line the file leaves out has a meaning of its own, so ask only for
 		// what the org states and what the skills cannot do without.
 		add := protocol.Layer(org)
 		for _, k := range missing {
@@ -82,7 +84,7 @@ func (p *Plan) addProtocol(ctx context.Context, opts Options) error {
 				add[k] = defaults[k]
 			}
 		}
-		text = protocol.Fill(old, add)
+		p.Paste, text = protocol.Pastes(old, add)
 		want = protocol.Layer(add, protocol.Parse(old))
 	}
 	// The file must say what the layers do, whatever shape their text has.
@@ -90,12 +92,14 @@ func (p *Plan) addProtocol(ctx context.Context, opts Options) error {
 		return fmt.Errorf("%s: cannot add the missing values without changing how **%s:** reads; add them by hand, or simplify its text", protocol.File, k)
 	}
 	if err := protocol.Check(protocol.File, text); err != nil {
-		if len(old) > 0 {
-			return fmt.Errorf("%w\nfix the file, then run adopt again", err)
+		if !isNew {
+			return fmt.Errorf("with the missing values added, %w\nfix the file, then run adopt again", err)
 		}
 		return fmt.Errorf("cannot write a valid protocol file: %w", err)
 	}
-	p.add(Change{Path: path, Rel: protocol.File, Old: old, New: text})
+	if isNew {
+		p.add(Change{Path: path, Rel: protocol.File, New: text})
+	}
 	return nil
 }
 
@@ -123,7 +127,7 @@ func fillBranch(v protocol.Values, branch string) {
 	}
 }
 
-// needsBranch reports whether adopt will write a value that names the default
+// needsBranch reports whether adopt will state a value that names the default
 // branch, so that a repository that needs none is not stopped for want of it.
 func needsBranch(old []byte, missing []string, org protocol.Values) bool {
 	if len(old) == 0 || slices.Contains(missing, protocol.TargetBranch) || slices.Contains(missing, protocol.OpenMR) {
@@ -149,7 +153,7 @@ func protocolHeader(name string) string {
 	return title + fmt.Sprintf(`
 
 The values the landing and loop skills read for this repository. Format `+"`v:%d`"+`.
-Written by `+"`doneness adopt`"+`, which keeps every line already here; `+"`doneness check`"+`
+Written once by `+"`doneness adopt`"+`, which does not edit it again; `+"`doneness check`"+`
 fails while a value is missing or invalid.
 `, protocol.Version)
 }

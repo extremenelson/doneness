@@ -7,6 +7,7 @@ package protocol
 
 import (
 	_ "embed"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -386,7 +387,7 @@ func column(text string, from int) int {
 }
 
 // Changed is the first key whose value in the file b is not the one in want, ""
-// when they all agree. adopt asks it of what it is about to write.
+// when they all agree. adopt asks it of what it is about to write or ask for.
 func Changed(b []byte, want Values) string {
 	got := Parse(b)
 	for _, k := range keys {
@@ -443,11 +444,17 @@ func labelled(prefix, key, text string) []string {
 	return lines
 }
 
-// Fill adds the values of add that the file b does not label, and changes no
-// line b already has: landing values at the end of the Landing path item, Agent
-// preferences before the last item, since only a label, a heading or a rule may
-// follow it, and the rest after the last item.
-func Fill(b []byte, add Values) []byte {
+// Paste is lines for a person to add to a protocol file, and where they go.
+type Paste struct {
+	Where string
+	Lines []string
+	at    int // the index of the line they go above
+}
+
+// Pastes lists what to add to the file b so that it labels every value of add,
+// the place furthest down first, so that adding one leaves the line numbers of
+// the next right. text is b with all of them added, to check that they fit.
+func Pastes(b []byte, add Values) (pastes []Paste, text []byte) {
 	d := parse(b)
 	missing := Values{}
 	for k, v := range add {
@@ -456,75 +463,51 @@ func Fill(b []byte, add Values) []byte {
 		}
 	}
 	if len(missing) == 0 {
-		return b
+		return nil, b
 	}
-	lines := slices.Clone(d.lines)
-	end := 0 // where the last known item ends
-	landingAt, prefsAt := -1, -1
-	// Each line added is indented as the item beside it is, so that what
-	// follows that item does not end up inside the new one.
-	var tailPad, landingPad, prefsPad string
-	for _, it := range d.items {
+	// Landing values go in the Landing path item. The rest go above the last
+	// labelled line: a label ends any value, even one that may not be followed
+	// by prose, and the lines above it are left together.
+	var path, last *item
+	for i := range d.items {
+		it := &d.items[i]
 		if it.malformed || !slices.Contains(keys, it.key) {
 			continue
 		}
-		pad := d.lines[it.start][:it.indent]
-		end, tailPad = it.end, pad
-		if it.key == LandingPath && landingAt < 0 {
-			landingAt, landingPad = it.end, pad
+		if it.key == LandingPath && path == nil {
+			path = it
 		}
-		if !isLanding(it.key) { // those belong to the item before them
-			prefsAt, prefsPad = it.start, pad
+		if last == nil || !isLanding(it.key) { // those belong to the item before them
+			last = it
 		}
 	}
-	var prefs []string
-	if text, ok := missing[AgentPreferences]; ok && prefsAt >= 0 {
-		prefs = labelled(prefsPad+"- ", AgentPreferences, text)
-		delete(missing, AgentPreferences)
+	if last == nil {
+		end := len(strings.Split(strings.TrimRight(strings.Join(d.lines, "\n"), " \t\r\n"), "\n"))
+		pastes = append(pastes, Paste{Where: "at the end of the file, after a blank line", Lines: topLevel(missing, ""), at: end})
+	} else if lines := topLevel(missing, d.lines[last.start][:last.indent]); len(lines) > 0 {
+		pastes = append(pastes, Paste{Where: fmt.Sprintf("directly above line %d", last.start+1), Lines: lines, at: last.start})
 	}
-	tail := topLevel(missing, tailPad)
-	if end == 0 {
-		end = len(strings.Split(strings.TrimRight(strings.Join(lines, "\n"), " \t\r\n"), "\n"))
-		tail = append([]string{""}, tail...)
-	}
-	eol := ""
-	if strings.HasSuffix(d.lines[0], "\r") {
-		eol = "\r"
-	}
-	insert := func(at int, add []string) {
-		if len(add) == 0 {
-			return
-		}
-		if at < len(lines) {
-			// Text right below would read on as part of what is added.
-			next := strings.TrimRight(lines[at], " \t\r")
-			if next != "" && !labelLine.MatchString(next) && !blockStart.MatchString(next) && !strings.HasPrefix(strings.TrimLeft(next, " \t"), "<!--") {
-				add = append(add, "")
+	if path != nil {
+		if lines := landing(missing, d.lines[path.start][:path.indent]+"  "); len(lines) > 0 {
+			where := fmt.Sprintf("at the end of the **%s:** item that starts on line %d", LandingPath, path.start+1)
+			if path.end < len(d.lines) {
+				// Text right below would read on as part of what is added.
+				if next := strings.TrimSpace(d.lines[path.end]); next != "" && !labelLine.MatchString(next) {
+					where += ", with a blank line after them"
+					lines = append(lines, "")
+				}
 			}
+			pastes = append(pastes, Paste{Where: where, Lines: lines, at: path.end})
 		}
-		for i := range add {
-			add[i] += eol
+	}
+	slices.SortStableFunc(pastes, func(a, b Paste) int { return b.at - a.at })
+	out := slices.Clone(d.lines)
+	for _, p := range pastes {
+		lines := p.Lines
+		if last == nil {
+			lines = append([]string{""}, lines...)
 		}
-		if at == len(lines) { // no newline ended the file
-			lines[at-1] += eol
-			add = append(add, "")
-		}
-		lines = slices.Insert(lines, at, add...)
+		out = slices.Insert(out, p.at, lines...)
 	}
-	// The later position first, so the earlier ones stay right.
-	insert(end, tail)
-	if prefsAt >= landingAt {
-		insert(prefsAt, prefs)
-	}
-	if landingAt >= 0 {
-		insert(landingAt, landing(missing, landingPad+"  "))
-	}
-	if prefsAt < landingAt {
-		insert(prefsAt, prefs)
-	}
-	out := strings.Join(lines, "\n")
-	if strings.HasPrefix(string(b), bom) {
-		out = bom + out
-	}
-	return []byte(out)
+	return pastes, []byte(strings.Join(out, "\n"))
 }
