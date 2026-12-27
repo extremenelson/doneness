@@ -73,7 +73,7 @@ func check(path string, b []byte, partial bool) error {
 	misspelled := map[string]bool{}
 	for _, it := range d.items {
 		for _, k := range keys {
-			if len(d.at[k]) == 0 && strings.EqualFold(strings.TrimSpace(it.key), k) && (it.malformed || it.key != k) {
+			if len(d.at[k]) == 0 && k != AgentPreferences && strings.EqualFold(strings.TrimSpace(it.key), k) && (it.malformed || it.key != k) {
 				misspelled[k] = true
 				add("line %d: write the label exactly as **%s:**", it.start+1, k)
 			}
@@ -81,13 +81,13 @@ func check(path string, b []byte, partial bool) error {
 	}
 
 	// A key labelled only where its value is not read. Without this it would
-	// pass for missing, and adopt would write a second value beside it. Host
-	// and Max agents are read by rules of their own; Max agents' reports every
-	// such line itself.
+	// pass for missing, and adopt would write a second value beside it. Host,
+	// Max agents and Agent preferences are read by rules of their own, and the
+	// last two report every such line themselves.
 	host, hostProblem := readHost(b)
 	hostRead := host != "" || hostProblem != ""
 	for _, w := range d.written {
-		if len(d.at[w.key]) > 0 || misspelled[w.key] || w.key == Host && hostRead || w.key == MaxAgents {
+		if len(d.at[w.key]) > 0 || misspelled[w.key] || w.key == Host && hostRead || w.key == MaxAgents || w.key == AgentPreferences {
 			continue
 		}
 		misspelled[w.key] = true
@@ -117,6 +117,10 @@ func check(path string, b []byte, partial bool) error {
 			}
 		case k == MaxAgents:
 			if p := maxAgentsProblem(b); p != "" {
+				add("%s", p)
+			}
+		case k == AgentPreferences:
+			if p := agentPrefsProblem(b); p != "" {
 				add("%s", p)
 			}
 		case len(at) == 0:

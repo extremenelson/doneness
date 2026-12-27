@@ -28,6 +28,9 @@ bl=${BEAD_LOOP:-$root/skills/bead-loop/bin/bead-loop}
 case $bl in /*) ;; *) bl=$PWD/$bl ;; esac
 # shellcheck disable=SC2034  # read by the parts this file sources
 skill=$root/skills/bead-loop/SKILL.md
+# The loop agent's definition, the one home of the rules every dispatched agent follows.
+# shellcheck disable=SC2034  # read by the parts this file sources
+agentdef=$root/skills/bead-loop/agents/bead-loop-agent.md
 [ -x "$bl" ] || { printf '%s\n' "not executable: $bl" >&2; exit 1; }
 
 work=''
@@ -154,7 +157,8 @@ ctlq='a?labels=ok?arm=0?[2Kz'
 # 6,372-line file `shellcheck -s sh` peaked at 3.48 GB, enough to get a CI job killed. Each part
 # is a whole run of sections, cut between them, and none was rewritten:
 #   1-step0-and-runstate        usage, label-check, version, new-label, scratch, stale and
-#                               branch-matches, runstate and entry
+#                               branch-matches, runstate and entry, source, agent-def,
+#                               agent-rules and agent-prefs, the brief
 #   2-reads                     census, default-cap and max-agents, merge-read and other-runs,
 #                               closed-mrs, ready
 #   3-handback-and-claims       report-line and handback-mrs, claim, readback, has-label and

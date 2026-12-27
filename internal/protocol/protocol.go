@@ -15,8 +15,8 @@ import (
 const (
 	// File is the protocol file's path, relative to the repository's top level.
 	File = "docs/agent-protocol.md"
-	// Version is the newest format version this package knows, written `v:3`.
-	Version = 3
+	// Version is the newest format version this package knows, written `v:4`.
+	Version = 4
 )
 
 // The keys of the format, spelled as their labels are.
@@ -39,10 +39,12 @@ const (
 	CarveOutPaths  = "Carve-out paths"
 	Pools          = "Pools"
 	ClaimTool      = "Claim tool"
-	IssueSync      = "GitLab issue sync"
-	CloseContract  = "Close contract"
+	// AgentPreferences is the owner's standing text for every dispatched agent.
+	AgentPreferences = "Agent preferences"
+	IssueSync        = "GitLab issue sync"
+	CloseContract    = "Close contract"
 	// HarnessVersion pins the harness release a repository runs. No skill
-	// reads it, so it is not one of the keys of v:3.
+	// reads it, so it is not one of the keys of v:4.
 	HarnessVersion = "Harness version"
 )
 
@@ -50,7 +52,7 @@ const (
 var keys = []string{
 	Gate, Isolation, LandingPath, TargetBranch, CommitSubject, OpenMR, MRBody, PrePushAudit,
 	Host, CarveOuts, CarveOutsBlock, BlockingLabels, MaxAgents, LoopAutoMerge, RoutinePaths,
-	CarveOutPaths, Pools, ClaimTool, IssueSync, CloseContract, HarnessVersion,
+	CarveOutPaths, Pools, ClaimTool, AgentPreferences, IssueSync, CloseContract, HarnessVersion,
 }
 
 // landingKeys are the values labelled inside the Landing path item.

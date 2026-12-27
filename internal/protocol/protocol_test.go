@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -101,7 +102,11 @@ func TestCheck(t *testing.T) {
 		{"byte-order mark", bom + valid, ""},
 		{"no version stated", strings.Replace(valid, "Format `v:3`.", "", 1), ""},
 		{"older version", strings.Replace(valid, "v:3", "v:1", 1), ""},
-		{"newer version", strings.Replace(valid, "v:3", "v:4", 1), "format v:4, but this doneness knows up to v:3"},
+		{"newer version", strings.Replace(valid, "v:3", "v:5", 1), "format v:5, but this doneness knows up to v:4"},
+		{"current version", strings.Replace(valid, "v:3", "v:4", 1), ""},
+		{"agent preferences", valid + "- **Agent preferences:** Fix small findings here;\n  file the rest.\n", ""},
+		{"agent preferences cut short", valid + "- **Agent preferences:** Never touch these:\n", "ends in a colon"},
+		{"agent preferences misspelled", valid + "- **Agent Preferences:** Be brief.\n", "write the label exactly as **Agent preferences:**"},
 		{"empty file", "", "missing **Landing path:** (/bead-loop and /land-mr stop without it)"},
 		{"missing gate", replace("- **Gate", ""), "missing **Gate:** (/land-mr stops without it)"},
 		{"missing landing value", replace("  **MR body", ""), "missing **MR body:** (/land-mr stops without it)"},
@@ -372,6 +377,57 @@ func TestAgreesWithTheBeadLoopScript(t *testing.T) {
 		host, problem := readHost([]byte(text + "\n"))
 		if ok := out == "host="+host; ok != (problem == "") {
 			t.Errorf("%q: the script says %q, we say %q %q", text, out, host, problem)
+		}
+	}
+}
+
+// The same for Agent preferences, which the script reads as landed on origin's
+// default branch: each text is a file of one commit that origin/HEAD names, so
+// only the text decides.
+func TestAgentPreferencesAgreeWithTheBeadLoopScript(t *testing.T) {
+	script, err := filepath.Abs(filepath.Join("..", "..", "skills", "bead-loop", "bin", "bead-loop"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	dir := t.TempDir()
+	run := func(name string, args ...string) string {
+		cmd := exec.Command(name, args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %q: %v\n%s", name, args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	const l = "- **Agent preferences:** "
+	texts := []string{
+		"", l + "none.", l + "Be brief.", "**Agent preferences:** Be brief.", "  * **Agent preferences:** Be brief.",
+		l + "File beads for\n  nothing small.", l + "a\n\n- **Pools:** x", l + "a\n- **Pools:** x", l + "a\n\n## Notes\nProse.", l + "a\n---",
+		bom + l + "a", l + "a\r\n  b\r", "- **Agent preferences:**\n  Be brief.", "- **Agent preferences:**\n  - Be brief.\n  - Be kind.",
+		"- **Agent preferences:**", l + "Never touch:", l + "a\nb", l + "a\n- b", l + "a\n\n  b", l + "a\n\nb",
+		l + "a\n" + l + "b", l + "a <!-- b -->", l + "a\n  <!-- b -->", "<!--\n" + l + "a\n-->", "<!-- a --> <!--\n-->\n" + l + "b",
+		"```\n" + l + "a\n```", "```sh\nx\n```\n" + l + "a", "````\n```\n" + l + "a\n````", "~~~\n```\n~~~\n" + l + "a", l + "a\n  ```\n  b\n  ```",
+		"- **Agent Preferences:** a", "- **Agent preferences**: a", "1. **Agent preferences:** a", "Agent preferences: a", "## Agent preferences",
+		"> **Agent preferences:** a", "__Agent preferences:__ a", "- **Agent  preferences:** a", "Our agent preferences are below.",
+	}
+	for i, text := range texts {
+		if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(i)+".md"), []byte(text+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("git", "init", "-q")
+	run("git", "add", "-A")
+	run("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "x")
+	run("git", "update-ref", "refs/remotes/origin/HEAD", "HEAD")
+	for i, text := range texts {
+		out := run("sh", script, "agent-prefs", strconv.Itoa(i)+".md")
+		if !strings.HasPrefix(out, "prefs=") || strings.Contains(out, "differs from the one on origin") {
+			t.Fatalf("%q: the script did not judge the text: %s", text, out)
+		}
+		if ours := agentPrefsProblem([]byte(text + "\n")); strings.HasPrefix(out, "prefs=invalid") != (ours != "") {
+			t.Errorf("%q: the script says %q, we say %q", text, out, ours)
 		}
 	}
 }
