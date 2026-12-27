@@ -138,10 +138,11 @@ branch, follows "For `/land-mr`:" on its line and each of the others starts its 
 needs its label, and an unlabelled value is missing. **Three keys are matched by a script;
 the rest are read by a model.** `bead-loop max-agents` matches Max agents,
 `bead-loop host` matches Host and `bead-loop agent-prefs` matches Agent preferences,
-mechanically, each by rules of its own: see their rows. For the rest, the label as spelled here is the contract, and
-no script checks it; those keys reach `bin/bead-loop` only as literals the orchestrator
-passes, such as `--exclude-label`, `--pool` or `--routine`. Every key in the table is read
-by at least one skill.
+mechanically, each by rules of its own: see their rows. For the rest, the label as spelled
+here is the contract, and no skill's script checks it (`doneness check` does, below); those
+keys reach `bin/bead-loop` only as literals the orchestrator passes, such as
+`--exclude-label`, `--pool` or `--routine`. Every key in the table is read by at least one
+skill.
 
 **`/land-mr`'s values, and the `/land-mr` rule.** `/land-mr` step 0 reads Gate, Landing
 path, the five Landing path values, Carve-outs and Close contract, and stops on any it finds
@@ -298,6 +299,29 @@ protocol](#the-default-protocol-for-a-repo-with-none), so read each omitted key 
 table's **Missing** column, not its Default. A reading changes no rule here. Record a
 reading privately, not in this file, and file a mismatch that needs a decision as a bead in
 a private ledger, never a public one: in a public repo either would name the other repo.
+
+**`doneness check` does the mechanical part** for the repo it runs in: it fails on a
+required key that is missing, on a label that is misspelled or given twice, on a value
+outside its key's parse shape, and on a code block that is never closed. It cannot judge
+prose, so a Gate or Carve-outs line need only hold something. It reads Host, Max agents and
+Agent preferences by the `bead-loop` script's own rules, but does not ask whether the Agent
+preferences line has landed on origin, which is a fact about the branch and not the file. A
+file need not say which `v:` it is written in; one that says a newer version than doneness
+knows fails.
+
+**`doneness adopt` writes the file for a repo with none**: the harness defaults, under an
+org's overlay (`--org-protocol <file>`, the same labelled lines, none required). It never
+edits a file that exists. There it prints the lines the file lacks, those only the overlay
+gives and the required ones, with the place for each, and it does not report READY until a
+person has added them. A value the file already has wins over the overlay's. The skills read
+only the repo's file, so an overlay reaches an existing file only that way. An overlay's
+Host, Max agents and Agent preferences must be list items of their own, not nested in
+another, though the script reads a repo's file more loosely. An overlay may write
+`<default branch>`, as the default protocol does, where each repo's own branch belongs.
+
+Both accept one line that is not a key of `v:4`, because no skill reads it:
+`- **Harness version:**`, a release such as `v1.2.3`, or `none`. It is optional, and adopt
+writes it, or asks for it, only where the overlay gives one.
 
 ## Version history
 

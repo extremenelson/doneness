@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/extremenelson/doneness/internal/gate"
+	"github.com/extremenelson/doneness/internal/protocol"
 	"github.com/extremenelson/doneness/internal/scaffold"
 )
 
@@ -447,6 +448,73 @@ func TestCheckCommandExitCodes(t *testing.T) {
 	}
 }
 
+// TestCheckValidatesProtocolFile: an invalid protocol file fails check with
+// exit 2 and a message naming each problem, even over a cached pass, and
+// status does not call the tree proven.
+func TestCheckValidatesProtocolFile(t *testing.T) {
+	isolateGit(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("DONENESS_SLOTS", "1")
+	repo := t.TempDir()
+	gitOut(t, repo, "init", "-q")
+	if err := gate.WriteConfig(repo, gate.Config{Gate: gate.Gate{Command: "true"}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(repo)
+	if err := run([]string{"adopt", "--apply"}); err != nil {
+		t.Fatalf("adopt --apply: %v", err)
+	}
+	goodTree, err := gate.TreeHash(context.Background(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(repo, protocol.File)
+	text := readFile(t, path)
+	bad := strings.NewReplacer("- **Carve-outs:** none.\n", "", "**Max agents:** none.", "**Max agents:** lots").Replace(text)
+	if err := os.WriteFile(path, []byte(bad), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitOut(t, repo, "add", "-A")
+	gitOut(t, repo, "commit", "-q", "-m", "bad protocol")
+	// Give the bad tree the good one's receipt, as a doneness from before this
+	// check would have.
+	badTree, err := gate.TreeHash(context.Background(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitOut(t, repo, "notes", "--ref", gate.NotesRef, "copy", goodTree, badTree)
+
+	res, err := gate.Run(context.Background(), gate.Options{Root: repo})
+	if err != nil || res.Outcome != gate.ConfigError {
+		t.Fatalf("Run = %+v, %v; want a config error", res, err)
+	}
+	for _, want := range []string{protocol.File + ": 2 problems", "missing **Carve-outs:** (/land-mr stops without it)", `**Max agents:** must be a whole number from 1 to 999, or none, not "lots"`} {
+		if !strings.Contains(res.Detail, want) {
+			t.Errorf("detail lacks %q:\n%s", want, res.Detail)
+		}
+	}
+	var ec exitCode
+	if err := run([]string{"check"}); !errors.As(err, &ec) || ec != 2 {
+		t.Errorf("check = %v, want exit 2", err)
+	}
+	for _, rev := range []string{"", "HEAD"} {
+		rep, err := gate.Status(context.Background(), gate.StatusOptions{Root: repo, Rev: rev})
+		if err != nil || rep.Proven || !strings.Contains(strings.Join(rep.Problems, "\n"), "protocol file: "+protocol.File) {
+			t.Errorf("status %q = %+v, %v; want the protocol file reported", rev, rep, err)
+		}
+		if !strings.Contains(rep.Stale, protocol.File+" is not valid") {
+			t.Errorf("status %q: stale = %q", rev, rep.Stale)
+		}
+	}
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"check"}); err != nil {
+		t.Errorf("check on the repaired file: %v", err)
+	}
+}
+
 func TestCheckCommandOutsideRepo(t *testing.T) {
 	isolateGit(t)
 	t.Chdir(t.TempDir())
@@ -712,15 +780,82 @@ func TestAdoptCommand(t *testing.T) {
 		if c := code(t, err); c != 0 {
 			t.Fatalf("exit %d:\n%s", c, out)
 		}
-		if !strings.Contains(out, "READY: commit .doneness.json, CLAUDE.md so new worktrees inherit the gate.") {
+		if !strings.Contains(out, "READY: commit .doneness.json, CLAUDE.md, docs/agent-protocol.md so new worktrees inherit the gate.") {
 			t.Errorf("output:\n%s", out)
 		}
 		if _, err := gate.LoadConfig(repo); err != nil {
 			t.Errorf("config not written: %v", err)
 		}
+		if err := protocol.Check(protocol.File, []byte(readFile(t, filepath.Join(repo, protocol.File)))); err != nil {
+			t.Errorf("the protocol file is not valid: %v", err)
+		}
 		rep, err := gate.Status(context.Background(), gate.StatusOptions{Root: repo})
 		if err != nil || !rep.Proven {
 			t.Errorf("after READY, status = %+v, %v; want proven", rep, err)
+		}
+	})
+
+	t.Run("--org-protocol reaches the file", func(t *testing.T) {
+		repo := setup(t, "true")
+		org := filepath.Join(t.TempDir(), "org.md")
+		if err := os.WriteFile(org, []byte("- **Max agents:** 3\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		out := captureStdout(t, func() { err = run([]string{"adopt", "--org-protocol", org, "--apply"}) })
+		if c := code(t, err); c != 0 {
+			t.Fatalf("exit %d:\n%s", c, out)
+		}
+		if got := protocol.Parse([]byte(readFile(t, filepath.Join(repo, protocol.File))))[protocol.MaxAgents]; got != "3" {
+			t.Errorf("Max agents = %q, want the overlay's 3", got)
+		}
+	})
+
+	t.Run("an existing protocol file: NOT READY until the lines are in it", func(t *testing.T) {
+		repo := setup(t, "true")
+		org := filepath.Join(t.TempDir(), "org.md")
+		path := filepath.Join(repo, protocol.File)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const landing, pools = "- **Landing path:** `/ship-it`\n", "- **Pools:** `a` (primary)\n"
+		if err := os.WriteFile(org, []byte(pools), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, tt := range []struct {
+			own    string
+			code   int
+			has    []string
+			hasNot string
+		}{
+			{landing, 1, []string{pools + "- **Close contract:** ", "gate is config-error", "NOT READY: add the lines above to " + protocol.File + " and run adopt again with the same flags."}, "\nREADY"},
+			// The gate passes: only the overlay asks for this one.
+			{landing + "- **Close contract:** x\n", 1, []string{"directly above line 2:\n\n" + pools, "NOT READY: add the lines above to " + protocol.File}, "\nREADY"},
+			{landing + pools + "- **Close contract:** x\n", 0, []string{"\nREADY: commit .doneness.json, CLAUDE.md, docs/agent-protocol.md so"}, "NOT READY"},
+		} {
+			if err := os.WriteFile(path, []byte(tt.own), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			dry := captureStdout(t, func() { err = run([]string{"adopt", "--org-protocol", org}) })
+			if c := code(t, err); c != 0 || strings.Contains(dry, pools) != (tt.code == 1) {
+				t.Errorf("dry run: exit %d:\n%s", c, dry)
+			}
+			out := captureStdout(t, func() { err = run([]string{"adopt", "--org-protocol", org, "--apply"}) })
+			if c := code(t, err); c != tt.code {
+				t.Errorf("exit %d, want %d:\n%s", c, tt.code, out)
+			}
+			for _, want := range tt.has {
+				if !strings.Contains(out, want) {
+					t.Errorf("no %q in:\n%s", want, out)
+				}
+			}
+			if strings.Contains(out, tt.hasNot) {
+				t.Errorf("%q in:\n%s", tt.hasNot, out)
+			}
+			if got := readFile(t, path); got != tt.own {
+				t.Errorf("adopt changed the file:\n%s", got)
+			}
 		}
 	})
 

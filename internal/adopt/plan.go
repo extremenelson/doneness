@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/extremenelson/doneness/internal/gate"
+	"github.com/extremenelson/doneness/internal/protocol"
 )
 
 // Options configures Build.
@@ -24,6 +25,7 @@ type Options struct {
 	Shared      bool          // --shared: committed .claude/settings.json instead of local settings
 	HookTimeout time.Duration // --hook-timeout
 	Binary      string        // absolute path of this gate binary, for the local hook
+	OrgProtocol string        // --org-protocol: an org's overlay for the agent protocol file; "" for none
 }
 
 // Change is one file adopt writes.
@@ -40,8 +42,10 @@ type Plan struct {
 	Detection     Detection
 	Command       string
 	CommandSource string
-	HookFile      string // where the Stop hook goes
+	HookFile      string   // where the Stop hook goes
+	Files         []string // every file adopt relies on, changed or not, for display
 	Changes       []Change
+	Paste         []protocol.Paste // what the protocol file lacks; adopt does not edit one that exists
 	SideEffects   []string
 	Warnings      []string
 	exclude       *excludeEdit
@@ -93,6 +97,9 @@ func Build(ctx context.Context, opts Options) (*Plan, error) {
 		return nil, err
 	}
 	if err := p.addRules(opts); err != nil {
+		return nil, err
+	}
+	if err := p.addProtocol(ctx, opts); err != nil {
 		return nil, err
 	}
 
@@ -244,8 +251,10 @@ func withRulesBlock(old []byte, block string) []byte {
 	return []byte(s + block)
 }
 
-// add records a change unless it would leave the file as it is.
+// add records a file adopt relies on, and the change to it unless that would
+// leave it as it is.
 func (p *Plan) add(c Change) {
+	p.Files = append(p.Files, c.Rel)
 	if c.Old != nil && bytes.Equal(c.Old, c.New) {
 		return
 	}
@@ -268,7 +277,11 @@ func (p *Plan) Write(ctx context.Context, w io.Writer) error {
 		fmt.Fprintf(&b, "  %s: %s\n", e.Name, e.Reason)
 	}
 	b.WriteString("\n")
-	if len(p.Changes) == 0 {
+	switch {
+	case len(p.Changes) > 0:
+	case len(p.Paste) > 0:
+		b.WriteString("files: no changes\n")
+	default:
 		b.WriteString("files: no changes (already adopted)\n")
 	}
 	for _, c := range p.Changes {
@@ -282,6 +295,13 @@ func (p *Plan) Write(ctx context.Context, w io.Writer) error {
 		b.WriteString(d)
 	}
 	if len(p.Changes) > 0 {
+		b.WriteString("\n")
+	}
+	if len(p.Paste) > 0 {
+		fmt.Fprintf(&b, "%s exists, so adopt does not edit it. To finish, add these lines to it yourself, in this order:\n", protocol.File)
+		for _, l := range p.Paste {
+			fmt.Fprintf(&b, "\n%s:\n\n%s\n", l.Where, strings.Join(l.Lines, "\n"))
+		}
 		b.WriteString("\n")
 	}
 	for _, s := range p.SideEffects {

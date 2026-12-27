@@ -31,9 +31,9 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 
 | Command | 0 | 1 | 2 | 3 | 4 | 130 |
 |---|---|---|---|---|---|---|
-| `check` | pass (or cached pass) | check failed | config error, incl. command not found | the check changed the tree | timed out | interrupted |
+| `check` | pass (or cached pass) | check failed | config error, incl. command not found or an invalid protocol file | the check changed the tree | timed out | interrupted |
 | `status` | proven | not proven | error | | | |
-| `adopt` | plan shown, or READY | NOT READY (files written, gate red) | error | | | |
+| `adopt` | plan shown, or READY | NOT READY (files written, but the gate is red or your protocol file lacks lines) | error | | | |
 | `leak` | clean, or no denylist (warns) | found | usage or setup error; in `hook` mode, block | | | |
 
 "Command not found" is detected from the shell's exit 127 on a best-effort
@@ -78,6 +78,17 @@ With `--apply` it writes:
 - **A rules block** in `CLAUDE.md` (else `AGENTS.md`, else a new `CLAUDE.md`)
   between `<!-- doneness:begin ... -->` and `<!-- doneness:end -->` markers. A
   re-run replaces it.
+- **The agent protocol file**, `docs/agent-protocol.md`: the per-repo values the
+  landing and loop skills read, in the format
+  [`docs/reference-protocol-file.md`](docs/reference-protocol-file.md) specifies.
+  Its values are defaults, with the host and default branch detected from git,
+  under your organization's overlay, a file of the same labelled lines passed as
+  `--org-protocol <file>`. Adopt writes the file only when there is none, and
+  never edits one that exists. There it prints the lines still missing, from the
+  defaults and the overlay, and where each goes. You add them, and adopt says
+  NOT READY until they are in; what the file already says wins over both.
+  `doneness check` fails (exit 2) while the file lacks a value the skills need or
+  holds an invalid one. A repository without the file passes.
 
 It never moves the repository, commits, pushes or touches CI files. Running the
 gate records a receipt in `refs/notes/doneness` (git notes are not pushed

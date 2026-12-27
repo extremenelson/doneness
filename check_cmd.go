@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/extremenelson/doneness/internal/gate"
+	"github.com/extremenelson/doneness/internal/protocol"
 )
 
 // newFlags returns a flag set whose -h output starts with usage.
@@ -74,6 +75,7 @@ func repoRoot(ctx context.Context) (string, error) {
 func runCheck(args []string) error {
 	fl := newFlags("doneness check", "usage: doneness check [flags]\n\n"+
 		"Runs the check in "+gate.ConfigFile+" and records a receipt when it passes.\n"+
+		"Fails first, as a config error, if "+protocol.File+" exists and is not valid.\n"+
 		"Exit status: 0 pass, 1 failed, 2 config error, 3 tree changed, 4 timed out.\n\nflags:")
 	budget := fl.Duration("budget", 0, "give up after this long, including the wait for a slot (0: no limit)")
 	noCache := fl.Bool("no-cache", false, "run the check even if a receipt already proves this tree")
