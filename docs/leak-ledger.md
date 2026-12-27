@@ -169,6 +169,29 @@ Claude Code hook below still asks for it to be off:
 bd config set dolt.auto-push false
 ```
 
+bd has other ways to send ledger text off the machine, and the publish-time
+guard sees only the first two rows here. This list was read from bd 1.3.4's
+documentation and source, not found by running each one, so check a newer
+bd's release notes for more. The backup rows are the same in bd 1.4.2.
+
+| Channel | What leaves, and when | Turn it off |
+|---|---|---|
+| `dolt.auto-push` | the whole ledger, to its Dolt remote, after a write | `bd config set dolt.auto-push false` |
+| `bd federation sync` | the whole ledger, to every Dolt remote but `origin`, when run. A peer is a Dolt remote, so `install` reports one the guard cannot cover | `bd federation remove-peer <name>` |
+| `bd backup sync` | the whole ledger, to the destination `bd backup init` set, when run. `install` and `install --check` report a destination that is not a local directory (`UNGUARDED backup`) and exit 1 | `bd backup remove` |
+| `backup.enabled`, bd's automatic backup | nothing by itself: after a command, bd copies the ledger to `.beads/backup/`, or to `backup/` inside the git repository `backup.git-repo` names. Unset, it is on for an embedded ledger with a git remote. bd does not commit or push the copy (it reads no `backup.git-push`), but if you do, the code modes cannot match text in it, since Dolt compresses its files | `bd config set backup.enabled false`, or leave `backup.git-repo` unset |
+| `export.auto`, `export.git-add` | `.beads/issues.jsonl`, rewritten after writes and staged, so it leaves with a code push. `files`, `commits` and `pre-push` scan it as text. Both are off by default | `bd config set export.auto false` |
+| `audit.enabled` | `.beads/interactions.jsonl`, prompts and responses included, if you commit it; scanned as above. Off by default | `bd config set audit.enabled false`, and unset `BD_AUDIT_ENABLED`, which overrides it |
+| `bd jira`, `linear`, `github`, `gitlab`, `ado` and `notion` | issue text, to that tracker, when you run its `sync` or `push` | configure no token |
+| `bd find-duplicates --method ai`, `bd admin compact --auto` | issue text, to the AI provider, when run | set no `ANTHROPIC_API_KEY`, `MINIMAX_API_KEY` or `ai.api_key` |
+| `bd serve` | every issue, to whoever can reach its address: this machine only, unless started with `--allow-non-loopback` | do not run it |
+| `.beads/hooks/on_create`, `on_update`, `on_close` | whatever those scripts send, after a write | remove the scripts |
+| `bd metrics` | command names, bd's version, the platform and an ID derived from the machine; no issue text, by bd's account. On by default | `bd metrics off` |
+| `BD_OTEL_ENABLED`, `BD_OTEL_METRICS_URL` | counts and timings, to the OpenTelemetry endpoint you set. They carry some ledger text: search text, labels, issue IDs, actor names and commit messages. Off by default | unset every `BD_OTEL_*` variable, or set `OTEL_SDK_DISABLED=true` |
+
+The Claude Code hook refuses the commands above that take a `sync` or `push`
+word, and asks for auto-push to be off. It does not look for the rest.
+
 For agents, add the PreToolUse hook to `.claude/settings.json` (this
 repository does). It is an **early warning, not a guarantee**: it reads the
 text of each Bash command, and a shell offers more ways to reach the ledger
@@ -362,8 +385,16 @@ already public. What the checks do not see:
   commits that hold wisp tables or the Dolt history, and a tag pointing at
   commits outside that branch, a committed wisp's history or a deleted
   issue's text is published unscanned.
-- bd's auto-backup (`backup.enabled`) can also copy the ledger to a remote
-  destination; the hook does not check it, so keep it off or local.
+- bd's other channels, listed under "At publish time" with how to turn each
+  off, are not scanned. `install --check` exits 1 for a `bd backup init`
+  destination that is not a `file:///` URL, whatever `backup.enabled` says,
+  and when `bd backup status` fails or cannot be parsed. (A ledger with no
+  Dolt remote exits 2, with the same line.) Nothing refuses the backup
+  itself, but for the hook on `bd backup sync`. Two cases pass unseen: a
+  local directory that is a synced folder or a network mount, and a
+  destination missing from `.beads/dolt-backup.json`, or different there. bd
+  reports only that file, and reports no backup when it is damaged, while the
+  sync goes where Dolt's own backup list says.
 - bops's claim lock pushes its own git refs with `--no-verify`, so the
   pre-push hook never sees them. They hold the actor, the machine's host name
   and the git author.

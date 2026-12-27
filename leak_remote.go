@@ -484,7 +484,8 @@ defaults to that path's directory.
 Without --apply it prints what it would do. --check prints the same report.
 Both exit 1 unless the guard is fully in place: every Dolt remote is a git
 remote with the rule, the helper link points at this binary and is the one
-first on PATH, and the denylist has patterns.
+first on PATH, the denylist has patterns, and bd backup init names no
+destination but a local directory, since the guard does not see a backup.
 
 flags:`
 
@@ -529,6 +530,44 @@ func sameDir(a, b string) bool {
 type doltRemote struct {
 	Name string `json:"name"`
 	URL  string `json:"url"`
+}
+
+// backupDestination is the URL `bd backup init` set for the ledger in dir,
+// or "" where there is none. bd writes a directory as file:///path. It is
+// read whatever backup.enabled says: that setting turns on bd's automatic
+// backup, which copies to a local directory of its own and never here. The
+// flags keep bd from running that backup after the read.
+func backupDestination(ctx context.Context, dir string, bd leak.BdRunner) (string, error) {
+	out, err := bd(ctx, dir, "--sandbox", "--readonly", "backup", "status", "--json")
+	if err != nil {
+		return "", err
+	}
+	var status struct {
+		Dolt *struct {
+			Configured bool   `json:"configured"`
+			URL        string `json:"backup_url"`
+		} `json:"dolt"`
+	}
+	if err := json.Unmarshal(out, &status); err != nil {
+		return "", err
+	}
+	switch {
+	case status.Dolt == nil:
+		return "", errors.New("bd backup status named no Dolt backup state")
+	case status.Dolt.Configured && status.Dolt.URL == "":
+		return "", errors.New("bd backup status named a destination with no URL")
+	}
+	return status.Dolt.URL, nil
+}
+
+// hideCredentials withholds a URL that has a user, password or query, since
+// the install report may land in a public log. It withholds the whole URL: a
+// malformed one does not say where its password ends.
+func hideCredentials(rawURL string) string {
+	if strings.ContainsAny(rawURL, "@?") {
+		return "(URL withheld, as it may hold a credential)"
+	}
+	return rawURL
 }
 
 // leakInstall is `doneness leak install`.
@@ -635,8 +674,20 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 	if err := json.Unmarshal(out, &remotes); err != nil {
 		return failure("reading the ledger's remotes: %v", hideErr(err))
 	}
+
+	// A backup skips git, so no push rule can guard it, and a ledger with no
+	// Dolt remote can still have one.
+	missing := 0
+	switch dest, err := backupDestination(ctx, wd, bd); {
+	case err != nil:
+		say("UNREAD    backup: could not read where bd backs the ledger up to: %v", hideErr(err))
+		missing++
+	case dest != "" && !strings.HasPrefix(dest, "file:///"):
+		say("UNGUARDED backup: %s is not a local directory, and bd backup sync sends the whole ledger there unscanned; remove it with bd backup remove", hide(hideCredentials(dest), "URL"))
+		missing++
+	}
 	if len(remotes) == 0 {
-		return failure("the ledger in %s has no Dolt remote, so there is nothing to guard", hide(wd, "path"))
+		return failure("the ledger in %s has no Dolt remote, so there is no push to guard", hide(wd, "path"))
 	}
 
 	rulesOut, _ := exec.CommandContext(ctx, "git", "config", "--global", "--get-regexp", `^url\..*\.pushinsteadof$`).Output()
@@ -660,12 +711,11 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 	link := filepath.Join(*bin, helperName)
 	showLink, showExe, showBin := hide(link, "path"), hide(exe, "path"), hide(*bin, "path")
 
-	missing := 0
 	for _, r := range remotes {
 		name := hide(r.Name, "name")
 		u, ok := leak.GitRemoteURL(r.URL)
 		if !ok {
-			say("UNGUARDED %s: %s is not a git remote, which no git setting can guard; push the ledger only to git+ssh:// remotes", name, hide(r.URL, "URL"))
+			say("UNGUARDED %s: %s is not a git remote, which no git setting can guard; push the ledger only to git+ssh:// remotes", name, hide(hideCredentials(r.URL), "URL"))
 			missing++
 			continue
 		}
@@ -762,7 +812,7 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 	}
 	if missing > 0 {
 		if !*check {
-			say("Run with --apply to make these changes.")
+			say("Run with --apply to make the TO ADD and TO LINK changes; the rest need a fix by hand.")
 		}
 		return exitCode(1)
 	}
