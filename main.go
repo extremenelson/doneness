@@ -2,8 +2,9 @@
 // enforced definition of done. `doneness adopt` retrofits a repository,
 // `doneness check` runs its check, `doneness status` reports whether a tree
 // is proven, `doneness hook` is the Claude Code Stop hook, `doneness leak` finds
-// text a private denylist forbids before it is published, and `doneness new`
-// scaffolds a Go project with all of it wired in.
+// text a private denylist forbids before it is published, `doneness new`
+// scaffolds a Go project with all of it wired in, and `doneness metrics`
+// reports how a repository's bead loop is doing.
 package main
 
 import (
@@ -45,6 +46,7 @@ commands:
   hook           the Claude Code Stop hook (installed by adopt and new)
   leak <mode>    find text a private denylist forbids, before it is published
   new <name>     scaffold a new Go project with the gate wired in
+  metrics        report how this repository's bead loop is doing
 
 Run doneness <command> -h for a command's flags.
 `
@@ -68,6 +70,8 @@ func run(args []string) error {
 		return runNew(args[1:])
 	case "leak":
 		return runLeak(args[1:])
+	case "metrics":
+		return runMetrics(args[1:])
 	case "help", "-h", "-help", "--help":
 		_, _ = io.WriteString(os.Stdout, usage)
 		return nil
