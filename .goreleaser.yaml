@@ -1,0 +1,22 @@
+# Release builds. The tag's workflow is .github/workflows/release.yml; try a
+# build without a tag with `goreleaser release --snapshot --clean`.
+version: 2
+
+project_name: doneness
+
+builds:
+  - binary: doneness
+    env: [CGO_ENABLED=0]
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    # Go stamps the tag into the binary as its module version, which is what
+    # `doneness version` prints. An untracked file would add +dirty, so dist/
+    # must stay in .gitignore.
+    flags: [-trimpath, -buildvcs=true]
+    ldflags: [-s -w]
+
+checksum:
+  name_template: checksums.txt
+
+release:
+  prerelease: auto # a version such as 1.0.0-rc.1 never becomes "latest"
