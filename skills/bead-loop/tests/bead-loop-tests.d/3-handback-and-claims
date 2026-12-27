@@ -1816,10 +1816,10 @@ run_hb() {
   PATH="$glab_hm:$bops_bo:$bd_bo:$PATH" HM=$hm BO=$bo BEADS_ACTOR=$me_cl "$bl" handback "$@" \
     >"$out" 2>"$err" || rc=$?
 }
-hb_line='dc-x1 | MR 11 opened | n | n | /land-work | 2 | none'
+hb_line='dc-x1 | MR 11 opened | n | n | /land-work (converged) | 2 | none'
 printf '%s\n' 'Did the work.' '' "$hb_line" >"$work/hb-ok.txt"
-printf '%s\n' 'Did the work.' 'dc-x1 | MR 11 opened | n | n | /land-work | 2' >"$work/hb-six.txt"
-printf '%s\n' 'Did the work.' 'dc-x1 | MR 11 opened | n | y | /land-work | 2 | none' \
+printf '%s\n' 'Did the work.' 'dc-x1 | MR 11 opened | n | n | /land-work (converged) | 2' >"$work/hb-six.txt"
+printf '%s\n' 'Did the work.' 'dc-x1 | MR 11 opened | n | y | /land-work (converged) | 2 | none' \
   >"$work/hb-auto.txt"
 hb_entry() { printf '%s\n' "bd<comments><add><t-a><$L $1>"; }
 hb_ok_report=$(lines 'report=ok carve=n auto=n status=MR 11 opened' "line=$hb_line")
@@ -1857,14 +1857,14 @@ printf '[{"iid":31,"state":"opened","merge_when_pipeline_succeeds":false,"web_ur
 # A clean hand-back, not on bops: both entries, and no bops call.
 run_hb t-a "$L" b-open --file "$work/hb-ok.txt"
 expect "handback: a clean hand-back writes the handed back: and mr: entries" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 handback=ok)" ""
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 review=finished handback=ok)" ""
 if [ "$(bo_calls)" = "$(lines "$(hb_entry "handed back: $hb_line")" \
      "$(hb_entry "mr: $hb_mr")")" ]; then pass
 else fail "handback: want the handed back: entry, then the mr: entry, got $(bo_calls)"; fi
 # The same on bops, with the sha: bops-land, then its bops: entry.
 run_hb t-a "$L" b-open --file "$work/hb-mr.txt" --bops
 expect "handback --bops: a clean hand-back lands through bops and writes the bops: entry" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 land=landed done=released \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 review=finished land=landed done=released \
      entry=0 handback=ok)" ""
 if [ "$(bo_calls)" = "$(lines "$(hb_entry "handed back: $hb_line")" \
      "$(hb_entry "mr: $hb_mr")" "$hb_land_call" "$bo_done_call" \
@@ -1899,7 +1899,7 @@ else fail "handback: an unreadable hand-back file wrote, got $(bo_calls)"; fi
 run_hb t-a "$L" b-open --file "$work/hb-auto.txt"
 expect "handback: auto=y stops after the handed back: entry" 0 \
   "$(lines 'report=ok carve=n auto=y status=MR 11 opened' \
-     'line=dc-x1 | MR 11 opened | n | y | /land-work | 2 | none' entry=0 \
+     'line=dc-x1 | MR 11 opened | n | y | /land-work (converged) | 2 | none' entry=0 \
      'handback=stopped at report-line')" ""
 # A failed entry stops the call there.
 BO_BD_RC=1
@@ -1921,7 +1921,7 @@ else fail "handback: a failed mr: entry wants two writes and no bops call, got $
 BO_BD_FAIL_AT=3
 run_hbf t-a "$L" b-open --file "$work/hb-mr.txt" --bops
 expect "handback --bops: a failed bops: entry stops at bops entry" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 land=landed done=released \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 review=finished land=landed done=released \
      entry=1 'handback=stopped at bops entry')" "bd: write refused"
 # bd's output with no newline after it still reads entry=0, its text on stderr.
 BO_BD_FAIL_AT=0 BO_BD_NONL=1
@@ -1929,6 +1929,67 @@ run_hbf t-a "$L" b-none --file "$work/hb-ok.txt"
 expect "handback: bd's output with no newline still reads entry=0" 0 \
   "$(lines "$hb_ok_report" entry=0 mrs=ok handback=ok)" "Comment added"
 BO_BD_NONL=''
+
+# The report line's review field. It is free text, so each of these is a hand-back of its own,
+# most of them as agents wrote them. Finished only where it says converged and nothing takes it
+# back; else an entry with the field as written, and the call still passes.
+hb_rev() { printf '%s\n' "dc-x1 | MR 11 opened | n | n |$1| 2 | none" >"$work/hb-rev.txt"; }
+for hb_f in '/review (converged)' '/review (complete, converged)' '/review (Converged, 2 cycles)' \
+            '/review (converged, no findings)' 'converged'; do
+  hb_rev " $hb_f "
+  run_hb t-a "$L" b-open --file "$work/hb-rev.txt"
+  if [ "$rc" = 0 ] && grep -qx 'review=finished' "$out" &&
+     [ "$(sed -n '$p' "$out")" = handback=ok ] && [ "$(bo_calls | grep -c '^bd')" = 2 ]; then pass
+  else fail "handback, review '$hb_f': want finished and no entry, got $rc: $(cat "$out") $(bo_calls)"; fi
+done
+for hb_f in '/review (complete, not converged)' '/review (not converged)' \
+            '/review (incomplete, last pass converged)' \
+            '/review (INCOMPLETE: review-log refused, fix not re-reviewed)' \
+            '/review (3 passes, completed=false)' \
+            '/review incomplete (fix range read by one reader)' \
+            '/review (converged; follow-up edit not re-reviewed)' \
+            '/review (converged: false)' '/review (converged=no)' "/review (hasn't converged)" \
+            '/review (unconverged)' '/review (non-converged)' '/review' '/land-work' \
+            'adversarial review (1 pass)' 'none'; do
+  hb_rev " $hb_f "
+  run_hb t-a "$L" b-open --file "$work/hb-rev.txt"
+  expect "handback, review '$hb_f': unfinished, recorded, and still a pass" 0 \
+    "$(lines 'report=ok carve=n auto=n status=MR 11 opened' \
+       "line=dc-x1 | MR 11 opened | n | n | $hb_f | 2 | none" entry=0 "mr: $hb_mr" mrs=ok \
+       entry=0 review=unfinished entry=0 handback=ok)" ""
+  if [ "$(bo_calls | sed -n '$p')" = "$(hb_entry "review unfinished: $hb_f")" ]; then pass
+  else fail "handback, review '$hb_f': want its entry last, got $(bo_calls)"; fi
+done
+# An empty field is unfinished too, and its entry says so.
+hb_rev ' '
+run_hb t-a "$L" b-open --file "$work/hb-rev.txt"
+if grep -qx 'review=unfinished' "$out" &&
+   [ "$(bo_calls | sed -n '$p')" = "$(hb_entry 'review unfinished: <empty>')" ]; then pass
+else fail "handback: an empty review field, got $(cat "$out") $(bo_calls)"; fi
+# With no MR on the branch there is nothing to flag.
+hb_rev ' /review (not converged) '
+run_hb t-a "$L" b-none --file "$work/hb-rev.txt"
+if ! grep -q '^review=' "$out" && [ "$(bo_calls | grep -c '^bd')" = 1 ]; then pass
+else fail "handback: no MR wants no review verdict, got $(cat "$out") $(bo_calls)"; fi
+# On bops the MR is still landed, which only records it; a failed entry stops before that.
+printf '%s\n' "MR: $hb_mr (0123abc)" 'dc-x1 | MR 11 opened | n | n | /review (not converged) | 2 | none' \
+  >"$work/hb-rev.txt"
+run_hb t-a "$L" b-open --file "$work/hb-rev.txt" --bops
+if [ "$(sed -n '/^review=/,$p' "$out")" = "$(lines review=unfinished entry=0 land=landed \
+     done=released entry=0 handback=ok)" ]; then pass
+else fail "handback --bops: an unfinished review wants the land, got $(cat "$out")"; fi
+BO_BD_FAIL_AT=3
+run_hbf t-a "$L" b-open --file "$work/hb-rev.txt" --bops
+if [ "$(sed -n '/^review=/,$p' "$out")" = "$(lines review=unfinished entry=1 \
+     'handback=stopped at review entry')" ] && ! bo_calls | grep -q '^bops'; then pass
+else fail "handback --bops: a failed review entry wants a stop, got $(cat "$out") $(bo_calls)"; fi
+BO_BD_FAIL_AT=0
+# SKILL.md acts on the verdict: never armed without review=finished, and listed in step 6.
+# shellcheck disable=SC2016  # the backticks are SKILL.md's text, matched literally
+for want in '`review=finished`; else, no `review=` line included, `not armed: !<iid> review not finished`' \
+            'each bead Run state tags `review-unfinished`, with its MR'; do
+  if lock_has "$skill" "$want"; then pass; else fail "SKILL.md does not say: $want"; fi
+done
 
 # mrs=bad: each mr: line is still an entry, then the call stops, bops never asked.
 run_hb t-a "$L" b-closed --file "$work/hb-mr.txt" --bops
@@ -1946,7 +2007,7 @@ expect "handback: an MR check that did not run stops the call" 0 \
 BO_LAND_JSON=$(bobj land t-a refused '{"reason":"head moved"}') BO_LAND_RC=3
 run_hb t-a "$L" b-open --file "$work/hb-mr.txt" --bops
 expect "handback --bops: a refused bops land is its entry, then a stop" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 land=refused entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 review=finished land=refused entry=0 \
      'handback=stopped at bops-land')" "bops land: head moved"
 if [ "$(bo_calls)" = "$(lines "$(hb_entry "handed back: $hb_line")" \
      "$(hb_entry "mr: $hb_mr")" "$hb_land_call" "$(hb_entry 'bops: land=refused')")" ]; then pass
@@ -1955,25 +2016,25 @@ BO_LAND_JSON=$(bobj land t-a landed) BO_LAND_RC=0
 BO_REL_JSON=$(bobj release t-a released '{"ref_pending":true}') BO_REL_RC=0
 run_hb t-a "$L" b-open --file "$work/hb-mr.txt" --bops
 expect "handback --bops: a pending done release is not a pass" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 land=landed done=released \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 review=finished land=landed done=released \
      pending=ref entry=0 'handback=stopped at bops-land')" ""
 BO_REL_JSON=$(bobj release t-a released) BO_REL_RC=0
 # Two MRs, or one with no sha: bops-land does not run, and the call stops there.
 run_hb t-a "$L" b-two --file "$work/hb-mr.txt" --bops
 expect "handback --bops: two MRs do not land" 0 \
   "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/9 merged before hand-back" \
-     "mr: $url/-/merge_requests/10" mrs=ok entry=0 entry=0 \
+     "mr: $url/-/merge_requests/10" mrs=ok entry=0 entry=0 review=finished \
      'bops-land=not run: 2 MRs on the branch' 'handback=stopped at bops-land')" ""
 # land=lost and land=unknown are stops too, each its own bops: entry and no release.
 BO_LAND_JSON=$(bobj land t-a lost) BO_LAND_RC=3
 run_hb t-a "$L" b-open --file "$work/hb-mr.txt" --bops
 expect "handback --bops: a lost bops land is a stop" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 land=lost entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 review=finished land=lost entry=0 \
      'handback=stopped at bops-land')" ""
 BO_LAND_JSON=$(bobj land t-a landed) BO_LAND_RC=1
 run_hb t-a "$L" b-open --file "$work/hb-mr.txt" --bops
 expect "handback --bops: an unknown bops land is a stop" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 'land=unknown rc=1' entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 review=finished 'land=unknown rc=1' entry=0 \
      'handback=stopped at bops-land')" ""
 BO_LAND_JSON=$(bobj land t-a landed) BO_LAND_RC=0
 # One MR but a hand-back that names no `MR: <url> (<sha>)` of that shape (none, a sha that is
@@ -1992,7 +2053,7 @@ for hb_f in hb-ok hb-nosha hb-short hb-long hb-upper hb-nothex hb-nospace hb-low
             hb-xmr; do
   run_hb t-a "$L" b-open --file "$work/$hb_f.txt" --bops
   expect "handback --bops, $hb_f: one MR does not land" 0 \
-    "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 \
+    "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 review=finished \
        'bops-land=not run: the hand-back names no MR with a sha' \
        'handback=stopped at bops-land')" ""
   if bo_calls | grep -q '^bops'; then fail "handback --bops, $hb_f: asked bops, got $(bo_calls)"
@@ -2009,7 +2070,7 @@ printf 'Did the work.\nMR: %s\001x (0123abc)\n\n%s\n' "$hb_mr" "$hb_line" >"$wor
 for hb_f in hb-other hb-both hb-quote hb-nul hb-ctl; do
   run_hb t-a "$L" b-open --file "$work/$hb_f.txt" --bops
   expect "handback --bops, $hb_f: an MR the hand-back names that is not the branch's" 0 \
-    "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 \
+    "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 review=finished \
        "bops-land=not run: the branch's MR is not the one the hand-back names" \
        'handback=stopped at bops-land')" ""
   if bo_calls | grep -q '^bops'; then fail "handback --bops, $hb_f: asked bops, got $(bo_calls)"
@@ -2019,7 +2080,7 @@ done
 hbfile hb-twosha.txt "MR: $hb_mr (0123abc)" "MR: $hb_mr (0123abd)"
 run_hb t-a "$L" b-open --file "$work/hb-twosha.txt" --bops
 expect "handback --bops: two shas for the MR do not land" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 review=finished \
      'bops-land=not run: the hand-back names more than one sha for the MR' \
      'handback=stopped at bops-land')" ""
 if bo_calls | grep -q '^bops'; then fail "handback --bops: two shas asked bops, got $(bo_calls)"
@@ -2027,7 +2088,7 @@ else pass; fi
 hbfile hb-twice.txt "MR: $hb_mr (0123abc)" "again: MR: $hb_mr (0123abc), MR: $hb_mr (0123abc)"
 run_hb t-a "$L" b-open --file "$work/hb-twice.txt" --bops
 expect "handback --bops: one MR and sha named three times lands" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 land=landed done=released \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 review=finished land=landed done=released \
      entry=0 handback=ok)" ""
 if bo_calls | grep -qxF "$hb_land_call"; then pass
 else fail "handback --bops: want bops land with the file's sha, got $(bo_calls)"; fi
@@ -2048,7 +2109,7 @@ else fail "handback --bops: a full sha beside its short form, got $rc: $(cat "$o
 hbfile hb-fork.txt "MR: $hb_mr (0123abc)" "MR: $hb_mr (0123abcd)" "MR: $hb_mr (0123abce)"
 run_hb t-a "$L" b-open --file "$work/hb-fork.txt" --bops
 expect "handback --bops: shas off one prefix that differ do not land" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 review=finished \
      'bops-land=not run: the hand-back names more than one sha for the MR' \
      'handback=stopped at bops-land')" ""
 if bo_calls | grep -q '^bops'; then fail "handback --bops: differing shas asked bops, got $(bo_calls)"
@@ -2075,7 +2136,7 @@ for hb_t in awk tr sort; do
   PATH="$hb_sd:$glab_hm:$bops_bo:$bd_bo:$PATH" HM=$hm BO=$bo BEADS_ACTOR=$me_cl "$bl" handback \
     t-a "$L" b-open --file "$work/hb-mr.txt" --bops >"$out" 2>"$err" || rc=$?
   expect "handback --bops: a failed $hb_t of the MR comments does not land" 0 \
-    "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 \
+    "$(lines "$hb_ok_report" entry=0 "mr: $hb_mr" mrs=ok entry=0 review=finished \
        "bops-land=not run: the hand-back's MR comments could not be read" \
        'handback=stopped at bops-land')" ""
   if bo_calls | grep -q '^bops'; then fail "handback --bops: a failed $hb_t asked bops, got $(bo_calls)"
@@ -2085,7 +2146,7 @@ hb_http=http://gitlab.example.invalid/group/proj/-/merge_requests/31
 hbfile hb-http31.txt "MR: $hb_http (0123abc)"
 run_hb t-a "$L" b-http --file "$work/hb-http31.txt" --bops
 expect "handback --bops: an MR URL that is not https:// does not land" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $hb_http" mrs=ok entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $hb_http" mrs=ok entry=0 review=finished \
      'bops-land=not run: the MR URL is not https:// with no white space' \
      'handback=stopped at bops-land')" ""
 if [ "$(bo_calls | grep -c '^bd')" = 2 ] && ! bo_calls | grep -q '^bops'; then pass
@@ -2148,10 +2209,10 @@ printf '[%s]\n' "$(mrj 45 opened false)" >"$hm/c-quoted.json"
 printf '[%s]\n' "$(mrj 46 opened false)" >"$hm/c-quotedcarve.json"
 printf '[%s]\n' "$(mrj 47 opened false)" >"$hm/c-meta.json"
 hc_globs='skills/*/tests/* skills/bead-loop/bin/* docs/agent-protocol.md'
-printf '%s\n' 'Did the work.' 'dc-x1 | MR 11 opened | y | n | /land-work | 2 | none' \
+printf '%s\n' 'Did the work.' 'dc-x1 | MR 11 opened | y | n | /land-work (converged) | 2 | none' \
   >"$work/hb-y.txt"
 hb_y_report=$(lines 'report=ok carve=y auto=n status=MR 11 opened' \
-  'line=dc-x1 | MR 11 opened | y | n | /land-work | 2 | none')
+  'line=dc-x1 | MR 11 opened | y | n | /land-work (converged) | 2 | none')
 # run_hbc <bd shim dir> <arguments...>: handback from the clone, --carve "$hc_g" and --target
 # "$hc_t" added after the arguments, global and system config cut off.
 hc_g=$hc_globs
@@ -2169,20 +2230,20 @@ hc_dis='carve-out disagreement: report n, diff y at skills/bead-loop/bin/bead-lo
 # Agreement: agent n on a routine diff, and agent y on a carve-out diff. No entry for either.
 run_hbc "$bd_bo" t-a "$L" c-route --file "$work/hb-ok.txt"
 expect "handback --carve: agent n on a routine diff agrees" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/41" mrs=ok entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/41" mrs=ok entry=0 review=finished \
      'carve=computed n agent=n' handback=ok)" ""
 if [ "$(bo_calls | grep -c '^bd')" = 2 ]; then pass
 else fail "handback --carve: agreement wants no carve entry, got $(bo_calls)"; fi
 run_hbc "$bd_bo" t-a "$L" c-carve --file "$work/hb-y.txt"
 expect "handback --carve: agent y on a carve-out diff agrees" 0 \
-  "$(lines "$hb_y_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 \
+  "$(lines "$hb_y_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 review=finished \
      'carve=computed y agent=y first=skills/bead-loop/bin/bead-loop' handback=ok)" ""
 if [ "$(bo_calls | grep -c '^bd')" = 2 ]; then pass
 else fail "handback --carve: agent y on a carve-out diff wants no carve entry, got $(bo_calls)"; fi
 # An agent n on a carve-out diff: the disagreement is an entry, with the first carve-out path.
 run_hbc "$bd_bo" t-a "$L" c-carve --file "$work/hb-ok.txt"
 expect "handback --carve: agent n on a carve-out diff is a disagreement entry" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 review=finished \
      'carve=computed y agent=n first=skills/bead-loop/bin/bead-loop' entry=0 handback=ok)" ""
 if [ "$(bo_calls)" = "$(lines "$(hb_entry "handed back: $hb_line")" \
      "$(hb_entry "mr: $url/-/merge_requests/42")" "$(hb_entry "$hc_dis")")" ]; then pass
@@ -2191,12 +2252,12 @@ else fail "handback --carve: want the disagreement entry after the mr: entry, go
 # a gap's status in the README is a carve-out by the agent's field alone.
 run_hbc "$bd_bo" t-a "$L" c-route --file "$work/hb-y.txt"
 expect "handback --carve: agent y on a routine diff writes no entry" 0 \
-  "$(lines "$hb_y_report" entry=0 "mr: $url/-/merge_requests/41" mrs=ok entry=0 \
+  "$(lines "$hb_y_report" entry=0 "mr: $url/-/merge_requests/41" mrs=ok entry=0 review=finished \
      'carve=computed n agent=y' handback=ok)" ""
 # An empty diff, and a branch with no MR: not computed, nothing written, and still a pass.
 run_hbc "$bd_bo" t-a "$L" c-empty --file "$work/hb-ok.txt"
 expect "handback --carve: an empty diff is not computed" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/43" mrs=ok entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/43" mrs=ok entry=0 review=finished \
      'carve=not computed: the diff lists no files' handback=ok)" ""
 if [ "$(bo_calls | grep -c '^bd')" = 2 ]; then pass
 else fail "handback --carve: an empty diff wants no carve entry, got $(bo_calls)"; fi
@@ -2214,13 +2275,13 @@ else fail "handback --carve: a branch origin lacks, got $rc: $(cat "$out")"; fi
 hbfile hb-mr42.txt "MR: $url/-/merge_requests/42 (0123abc)"
 run_hbc "$bd_bo" t-a "$L" c-carve --file "$work/hb-mr42.txt" --bops
 expect "handback --carve --bops: the carve check runs before the land" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 review=finished \
      'carve=computed y agent=n first=skills/bead-loop/bin/bead-loop' entry=0 \
      land=landed done=released entry=0 handback=ok)" ""
 BO_BD_FAIL_AT=3
 run_hbc "$bd_hbf" t-a "$L" c-carve --file "$work/hb-ok.txt"
 expect "handback --carve: a failed disagreement entry stops at carve entry" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 review=finished \
      'carve=computed y agent=n first=skills/bead-loop/bin/bead-loop' entry=1 \
      'handback=stopped at carve entry')" "bd: write refused"
 # On bops, that stop comes before the land: bops is never asked.
@@ -2234,25 +2295,25 @@ BO_BD_FAIL_AT=0
 # in the line and in the entry, so the text cannot reach a shell as quotes or a `;`.
 run_hbc "$bd_bo" t-a "$L" c-quoted --file "$work/hb-ok.txt"
 expect "handback --carve: a quoted path with no carve-out match is not computed" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/45" mrs=ok entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/45" mrs=ok entry=0 review=finished \
      'carve=not computed: the diff holds a path git quotes' handback=ok)" ""
 run_hbc "$bd_bo" t-a "$L" c-quotedcarve --file "$work/hb-ok.txt"
 expect "handback --carve: a quoted path beside a carve-out file is still y" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/46" mrs=ok entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/46" mrs=ok entry=0 review=finished \
      'carve=computed y agent=n first=skills/x/tests/t' entry=0 handback=ok)" ""
 run_hbc "$bd_bo" t-a "$L" c-meta --file "$work/hb-ok.txt"
 expect "handback --carve: a carve-out path's shell characters print as ?" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/47" mrs=ok entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/47" mrs=ok entry=0 review=finished \
      'carve=computed y agent=n first=skills/x/tests/a?b?c?d' entry=0 handback=ok)" ""
 if bo_calls | grep -qF 'diff y at skills/x/tests/a?b?c?d>'; then pass
 else fail "handback --carve: the entry wants the cleaned path, got $(bo_calls)"; fi
 run_hbc "$bd_bo" t-a "$L" c-case --file "$work/hb-ok.txt"
 expect "handback --carve: a case variant of a carved path is y" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/48" mrs=ok entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/48" mrs=ok entry=0 review=finished \
      'carve=computed y agent=n first=docs/Agent-Protocol.md' entry=0 handback=ok)" ""
 run_hbc "$bd_bo" t-a "$L" c-anc --file "$work/hb-y.txt"
 expect "handback --carve: a case variant of a carved file's ancestor directory is y" 0 \
-  "$(lines "$hb_y_report" entry=0 "mr: $url/-/merge_requests/49" mrs=ok entry=0 \
+  "$(lines "$hb_y_report" entry=0 "mr: $url/-/merge_requests/49" mrs=ok entry=0 review=finished \
      'carve=computed y agent=y first=skills/X' handback=ok)" ""
 # A tr that fails on carve_dirs' fold, whose input lines start `f ` or `d `, and works for
 # every other call, on a diff that holds carved files: not computed.
@@ -2272,7 +2333,7 @@ else fail "handback --carve: a failing tr in carve_dirs wants not computed, got 
 hc_g=''
 run_hbc "$bd_bo" t-a "$L" c-carve --file "$work/hb-ok.txt"
 expect "handback --carve: empty carve globs are not computed" 0 \
-  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 \
+  "$(lines "$hb_ok_report" entry=0 "mr: $url/-/merge_requests/42" mrs=ok entry=0 review=finished \
      'carve=not computed: the carve globs are empty' handback=ok)" ""
 hc_g='  '
 run_hbc "$bd_bo" t-a "$L" c-carve --file "$work/hb-ok.txt"

@@ -89,6 +89,7 @@ usage: bead-loop <subcommand> [arguments]
   handback <id> <label> <branch> --file <path> [--carve "<globs>" --target <branch>]
            [--bops]
                        step 5 in one call: report-line, its entry, handback-mrs, the mr: entries,
+                       with an MR review=finished, or review=unfinished and its entry,
                        with --carve carve=computed <y|n> agent=<y|n> from the MR's diff and a
                        disagreement entry, then with --bops and one MR bops-land and its entry,
                        the MR's sha read from the file's `MR: <url> (<sha>)`;
@@ -185,7 +186,9 @@ EOF
 # and carve entry stop, and runstate's carve-disagree tag; 33: handback reading the MR
 # URL and sha from --file, its --mr and --sha now usage errors, and its bops-land=not run
 # reasons; 34: lint, and readback's unready; 35: agent-def, agent-rules and agent-prefs; 36: no
-# output changed, only the agent's rules, for the owner question).
+# output changed, only the agent's rules, for the owner question; 37: handback's
+# review= line and review entry stop, runstate's review-unfinished tag, and the agent's rule for
+# the review field).
 # Not raised for
 # runstate printing `-` for an assignee bd answers as an empty string: that column
 # printed blank before, and `-` is the form SKILL.md already reads. Nor for branch-matches
@@ -198,7 +201,7 @@ EOF
 # assignee that is only white space, for the empty string's reason. Nor for host's GitLab calls
 # naming origin's project with -R and auth naming gitlab.com: every line is as before,
 # and an origin path that is not <group>/<project> is a did-NOT-run line, never a verdict.
-CONTRACT=36
+CONTRACT=37
 
 # The labels that keep a bead from dispatch before any protocol adds its own: step 2's
 # candidate list excludes them and the read-back reports `label` for them. One list, so the two
@@ -1221,7 +1224,8 @@ repo_fetch() {
 # skip a bead bops landed; no count moves with it. A `carve-out disagreement:` entry, which
 # handback writes when the MR's diff touches a Carve-out path the agent's report said n to, is
 # the tag `carve-disagree`, after the others, so step 6 can list the bead; no count moves with
-# it either.
+# it either. A `review unfinished:` entry, which handback writes when the report line does not say
+# the review converged, is `review-unfinished`, last of all, on the same terms.
 cmd_runstate() {
   [ "$#" -eq 1 ] || usage_error "runstate takes one argument, the run label"
   run=$1
@@ -1292,7 +1296,7 @@ cmd_runstate() {
              disp: noted("dispatched"), back: noted("handed back"), mr: noted("mr"),
              nl: noted("needs land"), raced: noted("raced"), rel: noted("released"),
              armed: noted("armed"), unarmed: noted("not armed"),
-             cdis: noted("carve-out disagreement"),
+             cdis: noted("carve-out disagreement"), runf: noted("review unfinished"),
              stop: noted("stopped claiming"),
              prog: ((ptimes + ctimes) | max)}
             | . + {tags: ([ if .claimed then "claimed" else empty end,
@@ -1304,7 +1308,8 @@ cmd_runstate() {
                  if .armed then "armed" else empty end,
                  if .unarmed then "not-armed" else empty end,
                  if .rel then "released" else empty end,
-                 if .cdis then "carve-disagree" else empty end ] | join(","))}
+                 if .cdis then "carve-disagree" else empty end,
+                 if .runf then "review-unfinished" else empty end ] | join(","))}
             # stranded: held by this actor, with the label and no entry that makes a tag, a
             # settled entry aside, so a claim that stopped anywhere between its compare-and-set
             # and its claimed entry, open before the --claim call and in_progress after it.
@@ -1897,7 +1902,7 @@ cmd_other_runs() {
                and ([ $n[] | select(.l == $ls[0]) | .e ]
                     | any(IN("claimed", "held", "stale", "dispatched", "handed back", "mr",
                              "needs land", "raced", "released", "armed", "not armed",
-                             "carve-out disagreement"))
+                             "carve-out disagreement", "review unfinished"))
                     | not)
             then { id, run: $ls[0], what: "stranded" }
           else empty end ]
@@ -3022,7 +3027,7 @@ cmd_bops_land() {
 
 # Step 5's hand-back in one call, the single calls it
 # composes left for recovery: report-line --file, the `handed back:` entry, handback-mrs, an
-# `mr:` entry per MR line, with --carve the computed carve-out flag and its disagreement entry
+# `mr:` entry per MR line, with an MR the review verdict and its entry (below), with --carve the computed carve-out flag and its disagreement entry
 # (below), then, with --bops and exactly one MR, bops-land and its `bops:` entry. Each step's
 # stdout prints as its single call prints it; an entry prints only its `entry=<n>` line, or `entry=?` where it printed no status, bd's own stdout going to stderr
 # cleaned (relay_all) and its stderr to stderr as cmd_entry leaves it, so no line of either
@@ -3031,7 +3036,7 @@ cmd_bops_land() {
 # `handed back: <the line= value>` on report=ok, else `handed back: <no report line>`; each
 # `mr:` line as it printed; `bops: <its lines>` once bops-land printed any. Then the call stops
 # after the first step that is not a pass, and the last line is `handback=stopped at <step>`,
-# the step one of report-line, handed back entry, handback-mrs, mr entry, carve entry,
+# the step one of report-line, handed back entry, handback-mrs, mr entry, review entry, carve entry,
 # bops-land or bops entry; or `handback=ok` when every step that applies passed. The passes:
 # report=ok with auto=n (auto=y is always machine-level, so the MR check is left to its single call); entry=0;
 # mrs=ok; land=landed then done=released with no pending=. bops-land takes the URL from the
@@ -3051,6 +3056,12 @@ cmd_bops_land() {
 # starts with `-`, or a hand-back file that cannot be read is `handback did NOT run…`, exit 1,
 # nothing asked or written; a bad option, --mr and --sha included, is a usage error, exit 2, as
 # is --file given twice.
+# With an MR on the branch, after the MR check passed, it prints `review=finished` or
+# `review=unfinished`, read from the report line's fifth field (hb_review_done), and for
+# unfinished writes `review unfinished: <the field>` and prints its entry=<n>; a failed one is
+# `handback=stopped at review entry`. Either verdict is a pass: the land only records the MR,
+# and the MR waits for a human either way. With no MR it prints nothing. It is the agent's own
+# word, never a read of the review log.
 # With --carve <globs> --target <branch>, both or neither, each once, after the MR check passed
 # and before bops-land, the carve-out flag is computed from the MR's diff (hb_carve)
 # and its one line printed, `carve=computed <y|n> agent=<the
@@ -3159,6 +3170,18 @@ cmd_handback() {
   [ "$hb_v" = mrs=ok ] || hb_stop handback-mrs
   [ "$hb_entry_ok" = yes ] || hb_stop 'mr entry'
 
+  # 2a. With an MR, whether the report's review field says the review finished, and an entry
+  # where it does not. A verdict that could not be read is unfinished.
+  if [ "$hb_n" != 0 ]; then
+    hb_rf=$(hb_review_field) || hb_rf=
+    if hb_review_done "$hb_rf"; then
+      echo 'review=finished'
+    else
+      echo 'review=unfinished'
+      hb_entry "review unfinished: ${hb_rf:-<empty>}" || hb_stop 'review entry'
+    fi
+  fi
+
   # 2b. With --carve and --target, the carve-out flag computed from the MR's diff beside the
   # agent's field, and an agent n on a carve-out diff its `carve-out disagreement:` entry.
   if [ "$hb_have_carve" = yes ]; then
@@ -3256,6 +3279,33 @@ hb_entry() {
   esac
   printf 'entry=%s\n' "$hb_rc"
   [ "$hb_rc" = 0 ]
+}
+
+# hb_review_field: the report line's fifth field, trimmed, from the line= value report-line
+# printed, so it is printable ASCII with no backslash.
+hb_review_field() {
+  printf '%s\n' "$hb_line" | LC_ALL=C awk -F '|' '
+    { f = $5; gsub(/^[[:space:]]+|[[:space:]]+$/, "", f); print f }'
+}
+
+# hb_review_done <field 5>: true only when the field says the review converged and holds no word
+# that takes it back. The field is free text an agent wrote, so anything else, an empty field,
+# `none` or a review with no result included, is not finished: a false flag costs the reader a
+# look, a missed one is an unreviewed diff read as reviewed. Words are runs of letters, any case,
+# so `unconverged` is not `converged` and `hasn't` gives the word `t`. `no` counts only as the
+# value of `converged:` or `converged=`, since `converged, no findings` is a finished review.
+hb_review_done() {
+  printf '%s\n' "$1" | LC_ALL=C awk '
+    {
+      s = tolower($0)
+      if (s ~ /converged[[:space:]]*[:=][[:space:]]*no([^a-z]|$)/) bad = 1
+      n = split(s, w, /[^a-z]+/)
+      for (i = 1; i <= n; i++) {
+        if (w[i] == "converged") ok = 1
+        if (w[i] ~ /^(not|non|never|n|t|false|incomplete|unfinished|partial|partially|almost|nearly|pending|skipped|refused|failed)$/) bad = 1
+      }
+    }
+    END { exit !(ok && !bad) }'
 }
 
 # hb_named: the `MR: <url> (<sha>)` pairs the hand-back file names, one `<url> <sha>` line
