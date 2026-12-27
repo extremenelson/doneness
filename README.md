@@ -26,6 +26,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `doneness hook` | The Claude Code Stop hook (installed by `adopt` and `new`; you don't run it by hand). |
 | `doneness new [flags] <name>` | Scaffold a new Go project with the gate already wired in. |
 | `doneness leak <mode>` | Find text a private denylist forbids before it is published (see below). |
+| `doneness metrics [--days N] [--json]` | How this repository's bead loop did (default 7 days): slot use, claim-to-MR and MR-to-merge times, rework, stranded hand-backs, gate refusals, each with its source. Needs bd, and gh or glab. Exits 0 when complete, 1 when printed without the host's data, 2 on an error. |
 | `doneness version` | Print this binary's version: the tag, for a released build. |
 
 ### Exit status
