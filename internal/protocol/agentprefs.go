@@ -18,11 +18,12 @@ var (
 	fenceMark = regexp.MustCompile("^(?:`{3,}|~{3,})")
 )
 
-// agentPrefsProblem follows `bead-loop agent-prefs`, which stops the run on
+// readAgentPrefs returns the text of the file's Agent preferences, "" when it
+// has none. It follows `bead-loop agent-prefs`, which stops the run on
 // any reading of Agent preferences that could cut the owner's text short: a
 // value may be followed only by a heading, a rule or another label. It does
 // not ask, as the script does, whether the line has landed on origin.
-func agentPrefsProblem(b []byte) string {
+func readAgentPrefs(b []byte) (text, problem string) {
 	const (
 		outside = iota
 		inValue
@@ -48,21 +49,21 @@ func agentPrefsProblem(b []byte) string {
 			case blank:
 				state = afterBlank
 			case indent > at && mark != "":
-				return bad(i, "may not hold a fenced code block")
+				return "", bad(i, "may not hold a fenced code block")
 			case indent > at && strings.Contains(line, "<!--"):
-				return bad(i, "may not hold an HTML comment")
+				return "", bad(i, "may not hold an HTML comment")
 			case indent > at:
 				value = append(value, s)
 				continue
 			case !ends:
-				return bad(i, "goes on in a line that is not indented under it")
+				return "", bad(i, "goes on in a line that is not indented under it")
 			default:
 				state = outside
 			}
 		}
 		if state == afterBlank && !blank {
 			if indent > at || !ends {
-				return bad(i, "goes on after a blank line; only a heading, a rule or another label may follow it")
+				return "", bad(i, "goes on after a blank line; only a heading, a rule or another label may follow it")
 			}
 			state = outside
 		}
@@ -80,15 +81,15 @@ func agentPrefsProblem(b []byte) string {
 			label := prefsLabel.FindString(s)
 			switch {
 			case label == "":
-				return fmt.Sprintf("line %d: write the label exactly as **%s:**", i+1, AgentPreferences)
+				return "", fmt.Sprintf("line %d: write the label exactly as **%s:**", i+1, AgentPreferences)
 			case fence != "":
-				return bad(i, "is inside a code block; move it out")
+				return "", bad(i, "is inside a code block; move it out")
 			case comment:
-				return bad(i, "is inside an HTML comment; move it out")
+				return "", bad(i, "is inside an HTML comment; move it out")
 			case strings.Contains(line, "<!--"):
-				return bad(i, "may not hold an HTML comment")
+				return "", bad(i, "may not hold an HTML comment")
 			case first >= 0:
-				return fmt.Sprintf("**%s:** appears twice (lines %d, %d); keep one", AgentPreferences, first+1, i+1)
+				return "", fmt.Sprintf("**%s:** appears twice (lines %d, %d); keep one", AgentPreferences, first+1, i+1)
 			}
 			first, at, state = i, indent, inValue
 			value = []string{s[len(label):]}
@@ -97,14 +98,14 @@ func agentPrefsProblem(b []byte) string {
 			comment = commentOpen(s, comment)
 		}
 	}
-	text := strings.Trim(strings.Join(value, " "), " \t")
+	text = strings.Trim(strings.Join(value, " "), " \t")
 	switch {
 	case first >= 0 && text == "":
-		return bad(first, "has no value")
+		return "", bad(first, "has no value")
 	case strings.HasSuffix(text, ":"):
-		return bad(first, "ends in a colon, so the text it introduces is not in the value")
+		return "", bad(first, "ends in a colon, so the text it introduces is not in the value")
 	}
-	return ""
+	return text, ""
 }
 
 // commentOpen reports whether an HTML comment is open after line s, given

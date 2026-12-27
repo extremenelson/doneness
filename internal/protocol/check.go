@@ -43,13 +43,17 @@ func CheckFile(root string) error {
 
 // Check reports as an *Error every missing or invalid value of the protocol
 // file b, which path names in the message.
-func Check(path string, b []byte) error { return check(path, b, false) }
+func Check(path string, b []byte) error { return check(path, b, false, false) }
+
+// CheckPresent is Check for a repository's file that adopt has yet to fill in:
+// nothing is reported as missing.
+func CheckPresent(path string, b []byte) error { return check(path, b, true, false) }
 
 // CheckOverlay is Check for an org's overlay: the same lines in the same
-// format, none of them required.
-func CheckOverlay(path string, b []byte) error { return check(path, b, true) }
+// format, none of them required, and each a list item that Parse reads.
+func CheckOverlay(path string, b []byte) error { return check(path, b, true, true) }
 
-func check(path string, b []byte, partial bool) error {
+func check(path string, b []byte, partial, overlay bool) error {
 	if p := encoding(b); p != "" {
 		return &Error{Path: path, Problems: []string{p}}
 	}
@@ -85,6 +89,8 @@ func check(path string, b []byte, partial bool) error {
 	// Max agents and Agent preferences are read by rules of their own, and the
 	// last two report every such line themselves.
 	host, hostProblem := readHost(b)
+	prefs, prefsProblem := readAgentPrefs(b)
+	scriptProblem := map[string]string{Host: hostProblem, MaxAgents: maxAgentsProblem(b), AgentPreferences: prefsProblem}
 	hostRead := host != "" || hostProblem != ""
 	for _, w := range d.written {
 		if len(d.at[w.key]) > 0 || misspelled[w.key] || w.key == Host && hostRead || w.key == MaxAgents || w.key == AgentPreferences {
@@ -97,7 +103,7 @@ func check(path string, b []byte, partial bool) error {
 		case isLanding(w.key):
 			add("line %d: **%s:** is not read here; put it in the **%s:** item", w.line, w.key, LandingPath)
 		default:
-			add("line %d: **%s:** is not read here; make it a list item of its own, `- **%s:** ...`", w.line, w.key, w.key)
+			add(notReadHere, w.line, w.key, w.key)
 		}
 	}
 
@@ -111,17 +117,18 @@ func check(path string, b []byte, partial bool) error {
 	for _, k := range keys {
 		at, v := d.at[k], d.values[k]
 		switch {
-		case k == Host:
-			if hostProblem != "" {
-				add("%s", hostProblem)
+		case scriptLabels[k] != nil:
+			line := d.nested[k]
+			if len(at) > 0 {
+				line = at[0]
 			}
-		case k == MaxAgents:
-			if p := maxAgentsProblem(b); p != "" {
+			switch p := scriptProblem[k]; {
+			case p != "":
 				add("%s", p)
-			}
-		case k == AgentPreferences:
-			if p := agentPrefsProblem(b); p != "" {
-				add("%s", p)
+			case overlay && d.nested[k] > 0:
+				add(notReadHere, line, k, k)
+			case k == AgentPreferences && placeholderRe.MatchString(prefs):
+				add("line %d: **%s:** %s %s", line, k, placeholderLeft, prefs)
 			}
 		case len(at) == 0:
 		case len(at) > 1:
@@ -139,6 +146,11 @@ func check(path string, b []byte, partial bool) error {
 	}
 	return &Error{Path: path, Problems: problems}
 }
+
+const (
+	notReadHere     = "line %d: **%s:** is not read here; make it a list item of its own, `- **%s:** ...`"
+	placeholderLeft = "still holds the template's placeholder"
+)
 
 func encoding(b []byte) string {
 	s := string(b)
@@ -236,8 +248,10 @@ var (
 // valueProblem checks one non-empty value; "" means it is fine. Keys whose
 // value is prose for a model need only be filled in.
 func valueProblem(key, v string, all Values, host string) string {
+	asWritten := v // with the line break of a value below its label
+	v = strings.TrimSpace(v)
 	if placeholderRe.MatchString(v) {
-		return "still holds the template's placeholder " + v
+		return placeholderLeft + " " + v
 	}
 	switch key {
 	case TargetBranch:
@@ -274,7 +288,7 @@ func valueProblem(key, v string, all Values, host string) string {
 	case LoopAutoMerge:
 		return autoMergeProblem(v, all)
 	case RoutinePaths, CarveOutPaths:
-		return globsProblem(v)
+		return globsProblem(asWritten)
 	case Pools:
 		return poolsProblem(v)
 	case HarnessVersion:
@@ -297,7 +311,7 @@ func word(v string) string {
 // Branch is the branch v's Target branch names, "" without one: what its
 // opening backticks hold, else its first word. Prose may follow either.
 func (v Values) Branch() string {
-	t := v[TargetBranch]
+	t := strings.TrimSpace(v[TargetBranch])
 	if strings.HasPrefix(t, DefaultBranchMark) { // the mark holds a space
 		return DefaultBranchMark
 	}
@@ -416,6 +430,13 @@ func joinInts(ns []int) string {
 // (`bead-loop host detect` and `bead-loop max-agents`), not the markdown's.
 
 var hostRe = regexp.MustCompile(`^\s*(?:[-*+]\s+)?\*\*Host:\*\*`)
+
+// scriptLabels finds the labels the script reads itself, at any depth.
+var scriptLabels = map[string]*regexp.Regexp{
+	Host:             hostRe,
+	MaxAgents:        maxStrict,
+	AgentPreferences: regexp.MustCompile(`^[ \t]*(?:[-*+][ \t]+)?\*\*Agent preferences:\*\*`),
+}
 
 // readHost returns the host the file names, "" when it names none.
 func readHost(b []byte) (host, problem string) {

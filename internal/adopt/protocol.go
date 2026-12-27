@@ -39,7 +39,7 @@ func (p *Plan) addProtocol(ctx context.Context, opts Options) error {
 
 	// Before filling anything in: a label that is there but cannot be read
 	// must not get a second value beside it.
-	if err := protocol.CheckOverlay(protocol.File, old); err != nil {
+	if err := protocol.CheckPresent(protocol.File, old); err != nil {
 		return fmt.Errorf("%w\nfix the file, then run adopt again", err)
 	}
 

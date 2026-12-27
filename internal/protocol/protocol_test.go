@@ -107,6 +107,10 @@ func TestCheck(t *testing.T) {
 		{"agent preferences", valid + "- **Agent preferences:** Fix small findings here;\n  file the rest.\n", ""},
 		{"agent preferences cut short", valid + "- **Agent preferences:** Never touch these:\n", "ends in a colon"},
 		{"agent preferences misspelled", valid + "- **Agent Preferences:** Be brief.\n", "write the label exactly as **Agent preferences:**"},
+		{"agent preferences placeholder", valid + "- **Agent preferences:** <standing text for\n  every agent>\n", "line 17: **Agent preferences:** still holds the template's placeholder"},
+		{"agent preferences placeholder, nested", valid + "- **Loop:** x\n  - **Agent preferences:** <standing text for\n    every agent>\n", "line 18: **Agent preferences:** still holds the template's placeholder"},
+		{"globs below the label", valid + "- **Routine paths:**\n  `docs/*`\n", "every glob must be on the label's own line"},
+		{"branch below the label", replace("  **Target", "  **Target branch:**\n  `main`\n"), ""},
 		{"empty file", "", "missing **Landing path:** (/bead-loop and /land-mr stop without it)"},
 		{"missing gate", replace("- **Gate", ""), "missing **Gate:** (/land-mr stops without it)"},
 		{"missing landing value", replace("  **MR body", ""), "missing **MR body:** (/land-mr stops without it)"},
@@ -280,6 +284,81 @@ func TestRenderRoundTrips(t *testing.T) {
 	}
 }
 
+// A value stays on its label's line, or below it, as it was written: some keys
+// are read from the label's own line only.
+func TestRenderKeepsAValueWhereItWas(t *testing.T) {
+	for _, line := range []string{
+		"- **Max agents:** 3. The CI has few runners.",
+		"- **Host:** github",
+		"- **Routine paths:** 1. `docs/*`",
+		"- **Carve-out paths:** - `ci/*`",
+		"- **Blocking labels:** # `frozen`",
+		"- **Agent preferences:**\n  Be brief.",
+		"- **Landing path:** a branch.\n  **MR body:**\n  a summary",
+	} {
+		if err := CheckOverlay("org.md", []byte(line+"\n")); err != nil {
+			t.Error(err)
+		}
+		if got := string(Render("# x", Parse([]byte(line+"\n")))); got != "# x\n\n"+line+"\n" {
+			t.Errorf("got:\n%s\nwant:\n%s", got, line)
+		}
+	}
+}
+
+// The script reads these three at any depth, in comments and mostly in code
+// blocks. adopt takes only list items from an overlay, so there it says so.
+func TestOverlayReportsNestedLabels(t *testing.T) {
+	for _, tt := range []struct{ text, want string }{
+		{"- **Loop:** settings\n  - **Host:** github\n", "line 2: **Host:** is not read here"},
+		{"- **Loop:** settings\n  - **Max agents:** 3\n", "line 2: **Max agents:** is not read here"},
+		{"- **Loop:** settings\n  - **Agent preferences:** Be brief.\n", "line 2: **Agent preferences:** is not read here"},
+		{"```\n- **Host:** github\n```\n", "line 2: **Host:** is not read here"},
+		{"<!--\n- **Max agents:** 3\n-->\n", "line 2: **Max agents:** is not read here"},
+	} {
+		err := CheckOverlay("org.md", []byte(tt.text))
+		if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "problems") {
+			t.Errorf("%q: got %v, want %q alone", tt.text, err, tt.want)
+		}
+		if err := Check(File, []byte(valid+tt.text)); err != nil && strings.Contains(err.Error(), "is not read here") {
+			t.Errorf("a repository's own file may nest it: %v", err)
+		}
+	}
+}
+
+// Only a label, a heading or a rule may follow Agent preferences.
+func TestFillPutsAgentPreferencesBeforeALabel(t *testing.T) {
+	add := Values{AgentPreferences: "Be brief;\nbe kind.", MRBody: "x", Pools: "`a` (primary)"}
+	const line = "- **Agent preferences:** Be brief;\n  be kind.\n"
+	noBody := strings.Replace(valid, "  **MR body:** nothing required.\n", "", 1)
+	for _, in := range []string{
+		noBody, noBody + "\nTrailing prose.\n", noBody + "* other\n", noBody + "\n<!-- note -->\n",
+		strings.ReplaceAll(noBody+"\nTrailing prose.\n", "\n", "\r\n"),
+		strings.ReplaceAll(noBody, "\n- ", "\n  - ") + "\nTrailing prose.\n",
+	} {
+		got := Fill([]byte(in), add)
+		if err := Check(File, got); err != nil {
+			t.Errorf("%v\n%s", err, got)
+		}
+		for k, want := range add {
+			if v := Parse(got)[k]; strings.ReplaceAll(v, "\r", "") != want {
+				t.Errorf("%s = %q, want %q", k, v, want)
+			}
+		}
+	}
+	// The Landing path is the only item, so both insertions meet there.
+	in := "- **Landing path:** `/ship-it`\n\nProse.\n"
+	want := line + "- **Landing path:** `/ship-it`\n  **MR body:** x\n- **Pools:** `a` (primary)\n\nProse.\n"
+	if got := string(Fill([]byte(in), add)); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+	// Beside it, the landing values still go inside the Landing path item.
+	in = "- **Landing path:** `/ship-it`\n- **Close contract:** x\n\nProse.\n"
+	want = "- **Landing path:** `/ship-it`\n  **MR body:** x\n" + line + "- **Close contract:** x\n- **Pools:** `a` (primary)\n\nProse.\n"
+	if got := string(Fill([]byte(in), add)); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
 func TestFill(t *testing.T) {
 	add := Values{Gate: "other", MRBody: "two\nlines", Pools: "`a` (primary)"}
 	old := strings.Replace(valid, "  **MR body:** nothing required.\n", "", 1) + "\nTrailing prose.\n"
@@ -426,7 +505,7 @@ func TestAgentPreferencesAgreeWithTheBeadLoopScript(t *testing.T) {
 		if !strings.HasPrefix(out, "prefs=") || strings.Contains(out, "differs from the one on origin") {
 			t.Fatalf("%q: the script did not judge the text: %s", text, out)
 		}
-		if ours := agentPrefsProblem([]byte(text + "\n")); strings.HasPrefix(out, "prefs=invalid") != (ours != "") {
+		if _, ours := readAgentPrefs([]byte(text + "\n")); strings.HasPrefix(out, "prefs=invalid") != (ours != "") {
 			t.Errorf("%q: the script says %q, we say %q", text, out, ours)
 		}
 	}

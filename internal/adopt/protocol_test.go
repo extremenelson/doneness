@@ -179,6 +179,45 @@ func TestProtocolLayers(t *testing.T) {
 	}
 }
 
+// What an overlay may say reaches the file, new or not, and the file is valid
+// (protocolOf checks it).
+func TestProtocolOverlayRoundTrips(t *testing.T) {
+	isolate(t)
+	const org = "- **Max agents:** 3. The CI has few runners.\n- **Agent preferences:** Fix small findings;\n  file the rest.\n- **Routine paths:** 1. `docs/*`\n"
+	for _, own := range []string{"", "- **Close contract:** x\n- **Landing path:** `/ship-it`\n\nThe shared conventions are elsewhere.\n"} {
+		root := repo(t, makeRepo)
+		if own != "" {
+			files(t, root, map[string]string{protocol.File: own})
+		}
+		text, _ := protocolOf(t, root, org)
+		for _, line := range strings.SplitAfter(org, "\n- ") {
+			if line = strings.TrimSuffix(line, "\n- "); !strings.Contains(text, line) {
+				t.Errorf("%q is not in:\n%s", line, text)
+			}
+		}
+	}
+}
+
+// The script reads these at any depth, so there too the repo's value wins.
+func TestProtocolKeepsNestedValues(t *testing.T) {
+	isolate(t)
+	const nested = "- **Loop:** settings\n  - **Max agents:** 2\n  - **Host:** gitlab\n  - **Agent preferences:** Be brief.\n"
+	root := repo(t, makeRepo)
+	files(t, root, map[string]string{protocol.File: nested})
+	text, v := protocolOf(t, root, "- **Max agents:** 3\n- **Host:** github\n- **Agent preferences:** Be kind.\n")
+	if !strings.HasPrefix(text, nested) {
+		t.Errorf("the repo's own text changed:\n%s", text)
+	}
+	for _, label := range []string{"**Max agents:**", "**Host:**", "**Agent preferences:**"} {
+		if n := strings.Count(text, label); n != 1 {
+			t.Errorf("%s appears %d times:\n%s", label, n, text)
+		}
+	}
+	if !strings.Contains(v[protocol.OpenMR], "merge_request.create") {
+		t.Errorf("the default for %s ignores the nested Host: %q", protocol.OpenMR, v[protocol.OpenMR])
+	}
+}
+
 func TestProtocolErrors(t *testing.T) {
 	isolate(t)
 	ctx := context.Background()

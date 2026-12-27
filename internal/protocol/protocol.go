@@ -61,7 +61,8 @@ var landingKeys = []string{TargetBranch, CommitSubject, OpenMR, MRBody, PrePushA
 func isLanding(key string) bool { return slices.Contains(landingKeys, key) }
 
 // Values holds the text after each label. Continuation lines keep their line
-// breaks, without the indentation they share.
+// breaks, without the indentation they share. A value that starts below its
+// label starts with a line break, as some keys are read on the label's line only.
 type Values map[string]string
 
 // Layer merges layers, later ones winning key by key: harness defaults, then
@@ -109,6 +110,9 @@ type document struct {
 	// landing skill may be named anywhere in it.
 	landing string
 	written []writtenLabel
+	// nested is the 1-based line of each scriptLabels key that only the script
+	// finds. Its value holds that line's text alone.
+	nested map[string]int
 }
 
 // writtenLabel is a place where b seems to label a key, whether or not the
@@ -135,7 +139,7 @@ var (
 
 func parse(b []byte) *document {
 	text := strings.TrimPrefix(string(b), bom)
-	d := &document{lines: strings.Split(text, "\n"), values: Values{}, at: map[string][]int{}}
+	d := &document{lines: strings.Split(text, "\n"), values: Values{}, at: map[string][]int{}, nested: map[string]int{}}
 	fences := fenced(strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n"))
 	cur := -1
 	paragraph := false // the line before is text of the current item
@@ -185,6 +189,15 @@ func parse(b []byte) *document {
 	}
 	for _, it := range d.items {
 		d.addItem(it)
+	}
+	for k, re := range scriptLabels {
+		for i, line := range d.lines {
+			if loc := re.FindStringIndex(line); loc != nil && len(d.at[k]) == 0 {
+				d.nested[k] = i + 1
+				d.values[k] = strings.TrimSpace(line[loc[1]:])
+				break
+			}
+		}
 	}
 	return d
 }
@@ -236,7 +249,12 @@ func (d *document) addItem(it item) {
 func (d *document) set(key, value string, line int) {
 	d.at[key] = append(d.at[key], line)
 	if _, ok := d.values[key]; !ok {
-		d.values[key] = strings.TrimSpace(bullet.ReplaceAllString(value, ""))
+		value = bullet.ReplaceAllString(value, "")
+		text := strings.TrimSpace(value)
+		if before, _, _ := strings.Cut(value, text); strings.Contains(before, "\n") {
+			text = "\n" + text
+		}
+		d.values[key] = text
 	}
 }
 
@@ -315,12 +333,11 @@ func landing(v Values, indent string) []string {
 	return out
 }
 
-// labelled renders one value; continuation lines line up under the label. A
-// value that opens with a block, such as a code fence, starts below it.
+// labelled renders one value; continuation lines line up under the label.
 func labelled(prefix, key, text string) []string {
 	sep := " "
-	if blockStart.MatchString(firstLine(text)) {
-		sep = "\n"
+	if strings.HasPrefix(text, "\n") {
+		sep = ""
 	}
 	lines := strings.Split(prefix+"**"+key+":**"+sep+text, "\n")
 	pad := strings.Repeat(" ", len(prefix))
@@ -333,8 +350,9 @@ func labelled(prefix, key, text string) []string {
 }
 
 // Fill adds the values of add that the file b does not label, and changes no
-// line b already has: landing values at the end of the Landing path item, the
-// rest after the last item.
+// line b already has: landing values at the end of the Landing path item, Agent
+// preferences before the last item, since only a label, a heading or a rule may
+// follow it, and the rest after the last item.
 func Fill(b []byte, add Values) []byte {
 	d := parse(b)
 	missing := Values{}
@@ -349,6 +367,7 @@ func Fill(b []byte, add Values) []byte {
 	lines := slices.Clone(d.lines)
 	end := 0 // where the last known item ends
 	landingAt, landingIndent := -1, 0
+	prefsAt, prefsIndent := -1, 0
 	for _, it := range d.items {
 		if it.malformed || !slices.Contains(keys, it.key) {
 			continue
@@ -357,6 +376,14 @@ func Fill(b []byte, add Values) []byte {
 		if it.key == LandingPath && landingAt < 0 {
 			landingAt, landingIndent = it.end, it.indent
 		}
+		if !isLanding(it.key) { // those belong to the item before them
+			prefsAt, prefsIndent = it.start, it.indent
+		}
+	}
+	var prefs []string
+	if text, ok := missing[AgentPreferences]; ok && prefsAt >= 0 {
+		prefs = labelled(strings.Repeat(" ", prefsIndent)+"- ", AgentPreferences, text)
+		delete(missing, AgentPreferences)
 	}
 	tail := topLevel(missing)
 	if end == 0 {
@@ -380,9 +407,16 @@ func Fill(b []byte, add Values) []byte {
 		}
 		lines = slices.Insert(lines, at, add...)
 	}
-	insert(end, tail) // the later position first, so landingAt stays right
+	// The later position first, so the earlier ones stay right.
+	insert(end, tail)
+	if prefsAt >= landingAt {
+		insert(prefsAt, prefs)
+	}
 	if landingAt >= 0 {
 		insert(landingAt, landing(missing, strings.Repeat(" ", landingIndent+2)))
+	}
+	if prefsAt < landingAt {
+		insert(prefsAt, prefs)
 	}
 	out := strings.Join(lines, "\n")
 	if strings.HasPrefix(string(b), bom) {
