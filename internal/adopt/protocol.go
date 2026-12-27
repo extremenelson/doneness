@@ -93,13 +93,14 @@ func (p *Plan) addProtocol(ctx context.Context, opts Options) error {
 	}
 	if err := protocol.Check(protocol.File, text); err != nil {
 		if !isNew {
-			return fmt.Errorf("with the missing values added, %w\nfix the file, then run adopt again", err)
+			return fmt.Errorf("the missing values do not fit: %w\nlines are counted with the missing ones added; change the overlay or add your own line for that key, then run adopt again", err)
 		}
 		return fmt.Errorf("cannot write a valid protocol file: %w", err)
 	}
-	if isNew {
-		p.add(Change{Path: path, Rel: protocol.File, New: text})
+	if !isNew {
+		text = old
 	}
+	p.add(Change{Path: path, Rel: protocol.File, Old: old, New: text})
 	return nil
 }
 

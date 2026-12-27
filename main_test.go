@@ -828,10 +828,10 @@ func TestAdoptCommand(t *testing.T) {
 			has    []string
 			hasNot string
 		}{
-			{landing, 1, []string{pools + "- **Close contract:** ", "gate is config-error", "NOT READY: add the lines above to " + protocol.File}, "\nREADY"},
+			{landing, 1, []string{pools + "- **Close contract:** ", "gate is config-error", "NOT READY: add the lines above to " + protocol.File + " and run adopt again with the same flags."}, "\nREADY"},
 			// The gate passes: only the overlay asks for this one.
 			{landing + "- **Close contract:** x\n", 1, []string{"directly above line 2:\n\n" + pools, "NOT READY: add the lines above to " + protocol.File}, "\nREADY"},
-			{landing + pools + "- **Close contract:** x\n", 0, []string{"\nREADY: commit "}, "NOT READY"},
+			{landing + pools + "- **Close contract:** x\n", 0, []string{"\nREADY: commit .doneness.json, CLAUDE.md, docs/agent-protocol.md so"}, "NOT READY"},
 		} {
 			if err := os.WriteFile(path, []byte(tt.own), 0o644); err != nil {
 				t.Fatal(err)

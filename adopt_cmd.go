@@ -93,17 +93,18 @@ func runAdopt(args []string) error {
 		fmt.Printf("\nNOT READY: gate is %s: %s\n", res.Outcome, res.Detail)
 	}
 	if len(plan.Paste) > 0 {
-		fmt.Printf("\nNOT READY: add the lines above to %s and run adopt again.\n", protocol.File)
+		fmt.Printf("\nNOT READY: add the lines above to %s and run adopt again with the same flags.\n", protocol.File)
 		return exitCode(1)
 	}
 	if !res.Outcome.Passed() {
 		fmt.Println("The files stay written: fix the check (or pass --cmd) and run `doneness check`.")
 		return exitCode(1)
 	}
-	toCommit := []string{gate.ConfigFile}
-	for _, c := range plan.Changes {
-		if c.Rel != gate.ConfigFile && !strings.HasSuffix(c.Path, "settings.local.json") {
-			toCommit = append(toCommit, c.Rel)
+	// All of them, since an earlier run may have written some.
+	var toCommit []string
+	for _, f := range plan.Files {
+		if !strings.HasSuffix(f, "settings.local.json") {
+			toCommit = append(toCommit, f)
 		}
 	}
 	fmt.Printf("\nREADY: commit %s so new worktrees inherit the gate.\n", strings.Join(toCommit, ", "))

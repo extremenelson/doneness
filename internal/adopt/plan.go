@@ -42,7 +42,8 @@ type Plan struct {
 	Detection     Detection
 	Command       string
 	CommandSource string
-	HookFile      string // where the Stop hook goes
+	HookFile      string   // where the Stop hook goes
+	Files         []string // every file adopt relies on, changed or not, for display
 	Changes       []Change
 	Paste         []protocol.Paste // what the protocol file lacks; adopt does not edit one that exists
 	SideEffects   []string
@@ -250,8 +251,10 @@ func withRulesBlock(old []byte, block string) []byte {
 	return []byte(s + block)
 }
 
-// add records a change unless it would leave the file as it is.
+// add records a file adopt relies on, and the change to it unless that would
+// leave it as it is.
 func (p *Plan) add(c Change) {
+	p.Files = append(p.Files, c.Rel)
 	if c.Old != nil && bytes.Equal(c.Old, c.New) {
 		return
 	}

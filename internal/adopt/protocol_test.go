@@ -374,6 +374,18 @@ func TestProtocolStopsWhenAValueWouldChange(t *testing.T) {
 	}
 }
 
+// An overlay's value may contradict the file: the file is not what to blame.
+func TestProtocolOverlayConflictsWithTheFile(t *testing.T) {
+	isolate(t)
+	root := repo(t, makeRepo)
+	files(t, root, map[string]string{protocol.File: "- **Landing path:** `/ship-it`\n  **Target branch:** `develop`\n- **Close contract:** x\n"})
+	org := overlay(t, "- **Landing path:** `/ship-it`\n  **Open the MR with:** `-o merge_request.create -o merge_request.target=main`\n")
+	_, err := Build(context.Background(), Options{Root: root, HookTimeout: time.Hour, Binary: fakeBin(t), OrgProtocol: org})
+	if err == nil || !strings.Contains(err.Error(), `targets "main", but Target branch is "develop"`) || !strings.Contains(err.Error(), "lines are counted with the missing ones added") || !strings.Contains(err.Error(), "change the overlay") {
+		t.Errorf("err = %v", err)
+	}
+}
+
 // The script reads these at any depth, so there too the repo's value wins.
 func TestProtocolKeepsNestedValues(t *testing.T) {
 	isolate(t)
