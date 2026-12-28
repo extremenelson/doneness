@@ -97,18 +97,11 @@ func check(path string, b []byte, partial, overlay bool) error {
 	scriptProblem := map[string]string{Host: hostProblem, MaxAgents: maxAgentsProblem(b), AgentPreferences: prefsProblem}
 	hostRead := host != "" || hostProblem != ""
 	for _, w := range d.written {
-		if len(d.at[w.key]) > 0 || misspelled[w.key] || w.key == Host && hostRead || w.key == MaxAgents || w.key == AgentPreferences {
+		if d.reads(w) || misspelled[w.key] || w.key == Host && hostRead || w.key == MaxAgents || w.key == AgentPreferences {
 			continue
 		}
 		misspelled[w.key] = true
-		switch {
-		case !w.exact:
-			add("line %d: write the label exactly as **%s:**", w.line, w.key)
-		case isLanding(w.key):
-			add("line %d: **%s:** is not read here; put it in the **%s:** item", w.line, w.key, LandingPath)
-		default:
-			add(notReadHere, w.line, w.key, w.key)
-		}
+		add("%s", notRead(w))
 	}
 
 	if !partial {
@@ -149,6 +142,27 @@ func check(path string, b []byte, partial, overlay bool) error {
 		return nil
 	}
 	return &Error{Path: path, Problems: problems}
+}
+
+// reads reports whether w needs no report: its key's value is read, so w is that
+// label or prose. A Risk paths label is never prose, since a map that is not
+// read could hold the higher level.
+func (d *document) reads(w writtenLabel) bool {
+	if w.key == RiskPaths {
+		return slices.Contains(d.at[w.key], w.line)
+	}
+	return len(d.at[w.key]) > 0
+}
+
+// notRead says why the value at w is not read.
+func notRead(w writtenLabel) string {
+	switch {
+	case !w.exact:
+		return fmt.Sprintf("line %d: write the label exactly as **%s:**", w.line, w.key)
+	case isLanding(w.key):
+		return fmt.Sprintf("line %d: **%s:** is not read here; put it in the **%s:** item", w.line, w.key, LandingPath)
+	}
+	return fmt.Sprintf(notReadHere, w.line, w.key, w.key)
 }
 
 const (
@@ -297,6 +311,12 @@ func valueProblem(key, v string, all Values, host string) string {
 		return autoMergeProblem(v, all)
 	case RoutinePaths, CarveOutPaths:
 		return globsProblem(asWritten)
+	case RiskPaths:
+		if p := globsProblem(asWritten); p != "" {
+			return p
+		}
+		_, p := parseRiskMap(asWritten)
+		return p
 	case Pools:
 		return poolsProblem(v)
 	case HarnessVersion:

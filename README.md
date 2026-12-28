@@ -24,11 +24,13 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `doneness check` | Run the check from `.doneness.json` and record a receipt when it passes. |
 | `doneness status [<rev>]` | Is the working tree (or `<rev>`) proven? Never runs the check. |
 | `doneness hook` | The Claude Code Stop hook (installed by `adopt` and `new`; you don't run it by hand). |
+| `doneness handback` | A Claude Code SubagentStop hook that refuses, once, a stop that leaves work unlanded ([Hand-back hook](#hand-back-hook)). |
 | `doneness new [flags] <name>` | Scaffold a new Go project with the gate already wired in. |
 | `doneness leak <mode>` | Find text a private denylist forbids before it is published (see below). |
 | `doneness land hook` | A Claude Code PreToolUse hook that leaves merging to a human ([below](#doneness-land-hook)). |
 | `doneness intake` | Open a bead from an alarm, failed deploy or error spike, or add a repeat to it ([`docs/signal-intake.md`](docs/signal-intake.md)). |
 | `doneness metrics [--days N] [--json]` | How this repository's bead loop did (default 7 days): slot use, claim-to-MR and MR-to-merge times, rework, stranded hand-backs, gate refusals, each with its source. Needs bd, and gh or glab. Exits 0 when complete, 1 when printed without the host's data, 2 on an error. |
+| `doneness risk [--json] <base>..<head>` | The risk level of a change, from the paths it touches ([Rating a change](#rating-a-change)). Reads the local repository only. |
 | `doneness upgrade [--bead <id>] [<version>]` | Move the doneness version this repository pins, in one commit on a new branch ([Pinning a version](#pinning-a-version)). |
 | `doneness version` | Print this binary's version: the tag, for a released build. |
 
@@ -42,6 +44,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `leak` | clean, or no denylist (warns) | found | usage or setup error; in `hook` mode, block | | | |
 | `land hook` | the command may run | | refused, with the reason on stderr; or a usage error | | | |
 | `intake` | all recorded | some not recorded | bad payload or setup error | | | |
+| `risk` | level printed, whatever it is | | error, incl. an invalid **Risk paths** line | | | |
 | `upgrade` | committed, or already pinned | | error; nothing changed | | | |
 
 "Command not found" is detected from the shell's exit 127 on a best-effort
@@ -145,6 +148,33 @@ doneness upgrade --bead proj-12 v1.3.0   # a named one, not looked up
 - It stops at the commit. It pushes nothing, opens no pull request, and installs
   neither the binary nor the plugin; it prints how to install the binary.
 
+## Rating a change
+
+`doneness risk origin/main..HEAD` prints how risky a change is, worked out from its
+paths alone, and the files that decided it. The levels, lowest first, are docs/tests,
+internal, schema, auth and infra. Which paths have which level is a line you add to
+`docs/agent-protocol.md`:
+
+```markdown
+- **Risk paths:** docs/tests: `docs/*` `*_test.go`; internal: `internal/*`; infra: `.github/*` `docs/agent-protocol.md`
+```
+
+Give `docs/agent-protocol.md` a high level, as here: it holds this map and the rules
+agents work by.
+
+- The change's level is the highest that any of its files matches.
+- If any file matches no level, the change is `unclassified`, so a gap in the map
+  shows. The highest level that did match is printed too. With no such line, every
+  change is unclassified, as is a range that changes no file.
+- The change is what the range's right side did since it left the left side. A rename
+  counts under its old and its new path.
+- The line is read from the left side, so a change cannot set its own level.
+
+`--json` prints `level`, `decided_by`, `highest_matched` (empty when nothing matched)
+and `highest_matched_files`.
+[The format reference](docs/reference-protocol-file.md#each-key-of-v4) has the rules for
+the globs, and `doneness check` fails on a line that breaks them.
+
 ## How the gate works
 
 1. **Tree hash.** The gate hashes the work tree as it is on disk (tracked,
@@ -170,6 +200,20 @@ The Stop hook runs the gate on every stop. While it is red, the agent is sent
 back with the failure, the files the check changed, and the last 60 lines of
 output. After 3 red attempts in a session the stop is allowed but reported as
 **NOT DONE**, so a gate that cannot go green never traps the agent.
+
+### Hand-back hook
+
+`doneness handback` is a separate hook, for the SubagentStop event. Nothing
+registers it yet: `adopt` does not write it. It refuses a dispatched agent's stop
+(exit status 2, with what is left on stderr) when the agent's own worktree,
+`.claude/worktrees/agent-<agent_id>`, has uncommitted or untracked files, or
+commits that are on no remote ref. It says nothing in any other directory. It is a
+nudge, not a gate: the next stop goes through, and so does one it cannot check,
+with a one-line note.
+
+It looks only at the commits `HEAD` reaches, so it misses those on a branch the agent
+switched away from. It cannot tell who made a commit: a worktree cut from unpushed
+commits, or in a repository with no remote, is refused once for those too.
 
 ### What the guarantee covers
 
