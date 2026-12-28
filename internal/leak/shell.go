@@ -3,6 +3,7 @@ package leak
 import (
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -25,6 +26,11 @@ type word struct {
 	// a marker word appended at its end (see ambWord). No word of such a
 	// command can be trusted, so LedgerDirs refuses the whole line.
 	amb bool
+	// target marks a redirection target kept because the shell expands it.
+	target bool
+	// live holds the byte offsets in text of each $ and backtick the shell
+	// expands inside double quotes, which an escaped one is not.
+	live []int
 }
 
 // dynWord stands for a command substitution that splits a simple command:
@@ -217,8 +223,14 @@ func fdVarBrace(s string) bool {
 // and read, since a substitution in one still runs. An input redirection
 // also appends inWord at the end of the command, since it feeds command
 // text the guard cannot see.
-func simpleCommands(s string) [][]word {
-	var cmds [][]word
+//
+// closed is false when a quote is never closed, so that what follows it was
+// read as text and not as commands. joins holds the separators before each
+// command, with one more entry for those after the last (see Command.Join).
+func simpleCommands(s string) (cmds [][]word, joins []string, closed bool) {
+	closed = true
+	join := ""
+	var live []int
 	var cur []word
 	var b strings.Builder
 	started, quoted, dyn, assign := false, false, false, false
@@ -248,7 +260,7 @@ func simpleCommands(s string) [][]word {
 	isAssign := func() bool { return assign || !quoted && assignRE.MatchString(b.String()) }
 	endWord := func() {
 		if started {
-			w := word{text: b.String(), quoted: quoted, dyn: dyn, assign: isAssign(), fd: ambigFd}
+			w := word{text: b.String(), quoted: quoted, dyn: dyn, assign: isAssign(), fd: ambigFd, target: drop, live: live}
 			// A redirection target is no word of the command, so it is
 			// dropped, unless the shell would expand it: a substitution in a
 			// target still runs (`> "$(bd create x)"` runs bd), so such a
@@ -260,6 +272,7 @@ func simpleCommands(s string) [][]word {
 		}
 		b.Reset()
 		started, quoted, dyn, assign, escaped, ambigFd = false, false, false, false, false, false
+		live = nil
 	}
 	endCmd := func() {
 		endWord()
@@ -274,7 +287,8 @@ func simpleCommands(s string) [][]word {
 		}
 		sawInput, sawAmb = false, false
 		if len(cur) > 0 {
-			cmds = append(cmds, cur)
+			cmds, joins = append(cmds, cur), append(joins, join)
+			join = ""
 		}
 		cur = nil
 	}
@@ -287,6 +301,7 @@ func simpleCommands(s string) [][]word {
 			for i++; i < len(rs) && rs[i] != '\''; i++ {
 				b.WriteRune(rs[i])
 			}
+			closed = closed && i < len(rs)
 		case c == '$' && i+1 < len(rs) && rs[i+1] == '\'':
 			// ANSI-C quoting: $'sync' is sync. An escape in it is read as
 			// unknown rather than decoded.
@@ -301,6 +316,7 @@ func simpleCommands(s string) [][]word {
 				}
 				b.WriteRune(rs[i])
 			}
+			closed = closed && i < len(rs)
 		case c == '"':
 			quote()
 			for i++; i < len(rs) && rs[i] != '"'; i++ {
@@ -311,9 +327,11 @@ func simpleCommands(s string) [][]word {
 					}
 				} else if rs[i] == '$' || rs[i] == '`' {
 					dyn = true
+					live = append(live, b.Len())
 				}
 				b.WriteRune(rs[i])
 			}
+			closed = closed && i < len(rs)
 		case c == '\\':
 			if i+1 < len(rs) {
 				i++
@@ -332,6 +350,7 @@ func simpleCommands(s string) [][]word {
 				i++
 			}
 			endCmd()
+			join += "\n"
 		case c == ' ' || c == '\t':
 			endWord()
 		case c == '>' || c == '<' || (c == '&' && i+1 < len(rs) && rs[i+1] == '>'):
@@ -377,8 +396,10 @@ func simpleCommands(s string) [][]word {
 			if c == '$' {
 				i++
 			}
+			join += string(rs[i]) // ( or a backtick
 		case strings.ContainsRune(";&|()\n\r", c):
 			endCmd()
+			join += string(c)
 		case c == '$':
 			started, dyn = true, true
 			b.WriteRune(c)
@@ -388,7 +409,7 @@ func simpleCommands(s string) [][]word {
 		}
 	}
 	endCmd()
-	return cmds
+	return cmds, append(joins, join), closed
 }
 
 // invocation is a simple command with its leading assignments and wrapper
@@ -409,6 +430,7 @@ type invocation struct {
 	// deferred marks a command read from a trap action or an alias value,
 	// which runs later, not where it stands on the line.
 	deferred bool
+	join     string // see Command.Join
 }
 
 // deferredAll marks invs as read from code that runs later (see
@@ -502,21 +524,56 @@ var shells = map[string]bool{
 // simple command, the script of `sh -c` and `eval`, and command
 // substitutions inside quoted words, to a fixed depth.
 func invocations(s string) []invocation {
-	return invocationsDepth(s, 0)
+	return new(reading).invocations(s, 0)
 }
 
-func invocationsDepth(s string, depth int) []invocation {
+// reading is one reading of a command line.
+type reading struct {
+	// exact reads only the substitutions a quoted word really runs. Without
+	// it, a quoted word that holds one anywhere is read whole as commands,
+	// single-quoted text included, which finds more than the shell would run.
+	exact bool
+	// unread is set when some of the line was not read: a quote that never
+	// closes, or a script nested past the fixed depth.
+	unread bool
+	join   string // the separators read since the last invocation
+}
+
+// subshell reads commands that run in a shell of their own, so that a cd in
+// them ends with them.
+func (r *reading) subshell(s string, depth int) []invocation {
+	r.join += "("
+	out := r.invocations(s, depth)
+	r.join += ")"
+	return out
+}
+
+func (r *reading) invocations(s string, depth int) []invocation {
 	if depth > 4 {
+		r.unread = true
 		return nil
 	}
 	var out []invocation
-	for _, ws := range simpleCommands(s) {
+	cmds, joins, closed := simpleCommands(s)
+	r.unread = r.unread || !closed
+	for k, ws := range cmds {
+		r.join += joins[k]
 		for _, w := range ws {
-			if w.quoted && (strings.Contains(w.text, "$(") || strings.Contains(w.text, "`")) {
-				out = append(out, invocationsDepth(w.text, depth+1)...)
+			switch {
+			case !w.quoted:
+			case r.exact:
+				for _, sub := range substitutions(w) {
+					out = append(out, r.subshell(sub, depth+1)...)
+				}
+			case strings.Contains(w.text, "$(") || strings.Contains(w.text, "`"):
+				out = append(out, r.subshell(w.text, depth+1)...)
 			}
 		}
-		inv := invocation{words: ws}
+		if r.exact { // what a redirection target runs is read; it is no argument
+			ws = slices.DeleteFunc(ws, func(w word) bool { return w.target })
+		}
+		inv := invocation{words: ws, join: r.join}
+		r.join = ""
 		// optioned is set once a wrapper other than command has taken a
 		// flag or a number. Such a flag may take a value (env -u NAME, sudo
 		// -u USER, exec -a NAME, xargs -I STR) that this reader takes for
@@ -590,12 +647,12 @@ func invocationsDepth(s string, depth int) []invocation {
 			for _, a := range inv.args {
 				parts = append(parts, a.text)
 			}
-			out = append(out, invocationsDepth(strings.Join(parts, " "), depth+1)...)
+			out = append(out, r.invocations(strings.Join(parts, " "), depth+1)...)
 		case inv.name == "trap":
 			// trap's action runs later in this shell.
 			for _, a := range inv.args {
 				if !strings.HasPrefix(a.text, "-") {
-					out = append(out, deferredAll(invocationsDepth(a.text, depth+1))...)
+					out = append(out, deferredAll(r.subshell(a.text, depth+1))...)
 					break
 				}
 			}
@@ -603,20 +660,21 @@ func invocationsDepth(s string, depth int) []invocation {
 			// An alias's value runs wherever its name is used later.
 			for _, a := range inv.args {
 				if _, v, ok := strings.Cut(a.text, "="); ok {
-					out = append(out, deferredAll(invocationsDepth(v, depth+1))...)
+					out = append(out, deferredAll(r.subshell(v, depth+1))...)
 				}
 			}
 		case inv.shell >= 0:
 			sargs := ws[inv.shell+1:]
 			s, c := shellScript(sargs), cFlagScript(sargs)
 			if s >= 0 {
-				out = append(out, invocationsDepth(sargs[s].text, depth+1)...)
+				out = append(out, r.subshell(sargs[s].text, depth+1)...)
 			}
 			if c >= 0 && c != s {
-				out = append(out, invocationsDepth(sargs[c].text, depth+1)...)
+				out = append(out, r.subshell(sargs[c].text, depth+1)...)
 			}
 		}
 	}
+	r.join += joins[len(cmds)]
 	return out
 }
 

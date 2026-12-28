@@ -513,6 +513,10 @@ type ToolCall struct {
 	Cwd       string `json:"cwd"`
 	ToolInput struct {
 		Command string `json:"command"`
+		// WS is the WebSocket a Monitor call opens in place of a command.
+		WS struct {
+			URL string `json:"url"`
+		} `json:"ws"`
 	} `json:"tool_input"`
 }
 
