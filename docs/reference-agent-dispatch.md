@@ -902,7 +902,9 @@ The loop's own reads ask `gh` where they ask `glab` on GitLab, each through the 
 reads origin's `github.com/<owner>/<repo>` as the adapter does: the stale check's `mr-list`
 source is `gh pr list --search`, the merge read's and the closed-MR read's lookups are
 `gh pr view <n>` with the repository taken from origin rather than `glab repo view`, step 5's
-hand-back check is `gh pr list --head`, and the sweep's re-read is `host view <n>`. On
+hand-back check is `gh pr list --head`. The sweep's re-read is `host text <n>` on both hosts,
+which prints an MR's line, its title and its body, and the read-back after an arm is
+`host view <n>`. On
 GitHub a reference to a pull request is only a full `https://github.com/<owner>/<repo>/pull/<n>`
 URL, in any letter case; a bare `#<n>` or `!<n>` is never one, since either could name an
 issue. The rows and lines keep their GitLab shape, `!<n>` the pull request's number.
@@ -910,7 +912,7 @@ issue. The rows and lines keep their GitLab shape, `!<n>` the pull request's num
 refuses on GitHub with no host asked, so nothing arms there unless a decision says so
 (part of that decision). On GitLab each of the loop's own reads is the `glab` call it was,
 word for word, and the output is unchanged. The adapter's
-`host auth` asks about `gitlab.com` alone, and its other ops, the sweep's `host view <n>`
+`host auth` asks about `gitlab.com` alone, and its other ops, the sweep's `host text <n>`
 among them, name origin's project with `-R`
 (`reference-commands.md`, "The host adapter's glab commands").
 The script chooses `gh` only when origin's URL names `github.com`, so a

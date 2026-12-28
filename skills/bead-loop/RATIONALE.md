@@ -2028,6 +2028,11 @@ human what to run by hand.
   takes its beads from this ledger, so without a pull it misses a bead another machine
   landed and may offer one another machine already closed. Unlike the sync, a failed pull
   stops the sweep: what it would read is the stale state the pull was there to replace.
+- **The re-read is `host text`, on both hosts** (contract 38). Until then the
+  sweep ran `glab mr view` itself on GitLab, and on GitHub used `host view`, which prints no
+  title or body, so the naming test could not be re-applied there and the user was shown a
+  URL in place of the title. Each body line prints behind `body: `, and `body=<n>` gives the
+  count first, so text in a description cannot pass for a line of the adapter's.
 - **The per-row ask**: naming a bead is not landing it. The ledger is shared, so a row may be
   a teammate's bead.
 - **`git branch -D` after the check, not `-d`**: `-d` judges a branch against its upstream,
