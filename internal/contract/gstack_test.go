@@ -30,7 +30,7 @@ func checkGstack(e *env) {
 	e.vars = append(e.vars, "GSTACK_SESSION_KIND=spawned")
 	version, _ := os.ReadFile(filepath.Join(root, "VERSION"))
 	e.Logf("checking %s: %s", root, bytes.TrimSpace(version))
-	for _, p := range []string{"gstack-slug", "gstack-wtree", "gstack-review-log"} {
+	for _, p := range []string{"gstack-slug", "gstack-wtree", "gstack-review-log", "gstack-review-read"} {
 		if _, err := os.Stat(filepath.Join(bin, p)); err != nil {
 			e.Fatalf("gstack: it no longer has the program bin/%s: %v", p, err)
 		}
@@ -97,6 +97,21 @@ func checkGstack(e *env) {
 		}
 		e.fields(call{line: "the review log's row, from " + record.line, out: []byte(lines[i])}, want...)
 	}
+
+	// The land hook reads the log through this program.
+	read := e.must(repo, filepath.Join(bin, "gstack-review-read"))
+	log, _, ok := strings.Cut(string(read.out), "\n---CONFIG---")
+	rows := strings.Split(log, "\n")
+	if !ok || len(rows) != 2 {
+		e.Fatalf("gstack: gstack-review-read does not print the log's 2 rows and then ---CONFIG---:\n%s", read.out)
+	}
+	e.fields(call{line: "the last row of " + read.line, out: []byte(rows[1])},
+		field{"skill", is("review")},
+		field{"completed", is(true)},
+		field{"converged", is(true)},
+		field{"review_binding.state", is("verified")},
+		field{"review_binding.start_wtree", is(wtree)},
+		field{"review_binding.end_wtree", is(wtree)})
 }
 
 // suite runs the tests that match run in a process of its own, where home and
@@ -166,7 +181,7 @@ func stubGstack(t *testing.T, home string, edit func(string) string) {
 		b, err := json.Marshal(map[string]any{
 			"skill": "review", "completed": true, "converged": true, "cycles": 1, "status": status,
 			"issues_found": found, "unresolved": open, "critical_gaps": 0,
-			"review_binding": map[string]any{"end_wtree": wtree},
+			"review_binding": map[string]any{"state": "verified", "start_wtree": wtree, "end_wtree": wtree},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -180,6 +195,9 @@ func stubGstack(t *testing.T, home string, edit func(string) string) {
 mkdir -p "$HOME/.gstack/projects/acme-contract"
 if [ -s "$5" ]; then row='` + row("issues_open", 2, 1) + `'; else row='` + row("clean", 0, 0) + `'; fi
 echo "$row" >>"$HOME/.gstack/projects/acme-contract/feat-contract-reviews.jsonl"
+`,
+		"gstack-review-read": `cat "$HOME/.gstack/projects/acme-contract/feat-contract-reviews.jsonl"
+echo "---CONFIG---"
 `,
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
@@ -199,6 +217,7 @@ func TestSuiteNamesAChangedField(t *testing.T) {
 		"a moved field":      {`"review_binding"`, `"binding"`, "review_binding.end_wtree"},
 		"another type":       {`"converged":true`, `"converged":"yes"`, "converged"},
 		"another value":      {`"issues_open"`, `"open"`, "status"},
+		"a renamed start":    {`"start_wtree"`, `"start_tree"`, "review_binding.start_wtree"},
 		"a renamed variable": {"BRANCH=", "REF=", "BRANCH"},
 	} {
 		t.Run(name, func(t *testing.T) {

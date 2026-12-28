@@ -26,6 +26,10 @@ type Command struct {
 	// of its own and a ) or the next backtick ends it, those of a quoted
 	// substitution and of sh -c too.
 	Join string
+	// Writes says that a redirection may send its output to a file, and Wrote
+	// that one between the command before and this one does, with no command of
+	// its own: "> file", or one after a ).
+	Writes, Wrote bool
 }
 
 // ReadCommands reads every command a shell command line would run, scripts
@@ -37,7 +41,7 @@ type Command struct {
 func ReadCommands(line string) (cmds []Command, ok bool) {
 	r := &reading{exact: true}
 	for _, inv := range r.invocations(dropHeredocs(line), 0) {
-		c := Command{At: inv.at, Lookup: inv.lookup, Join: inv.join}
+		c := Command{At: inv.at, Lookup: inv.lookup, Join: inv.join, Writes: inv.writes, Wrote: inv.wrote}
 		for _, w := range inv.words {
 			if w.amb {
 				r.unread = true

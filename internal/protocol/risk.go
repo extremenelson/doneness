@@ -35,24 +35,9 @@ type riskRule struct {
 
 // ReadRiskMap returns the map in the protocol file b, empty when it has none.
 func ReadRiskMap(b []byte) (RiskMap, error) {
-	d := parse(b)
-	at, v := d.at[RiskPaths], d.values[RiskPaths]
-	for _, w := range d.written {
-		if w.key == RiskPaths && !d.reads(w) {
-			return nil, &Error{Path: File, Problems: []string{notRead(w)}}
-		}
-	}
-	if len(at) == 0 {
-		return nil, nil
-	}
-	problem := ""
-	if len(at) > 1 {
-		problem = fmt.Sprintf("appears %d times (lines %s); keep one", len(at), joinInts(at))
-	} else {
-		problem = valueProblem(RiskPaths, v, d.values, "")
-	}
-	if problem != "" {
-		return nil, &Error{Path: File, Problems: []string{fmt.Sprintf("**%s:** %s", RiskPaths, problem)}}
+	v, err := only(b, RiskPaths)
+	if err != nil || v == "" {
+		return nil, err
 	}
 	m, _ := parseRiskMap(v)
 	return m, nil

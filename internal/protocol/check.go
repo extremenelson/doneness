@@ -73,7 +73,7 @@ func check(path string, b []byte, partial, overlay bool) error {
 	}
 
 	if d.openBlock > 0 { // it may hide labels
-		add("line %d: opens a code block that is never closed", d.openBlock)
+		add(neverClosed, d.openBlock)
 	}
 
 	// Labels that name a key but not as the skills look for it. Where the key
@@ -146,9 +146,10 @@ func check(path string, b []byte, partial, overlay bool) error {
 
 // reads reports whether w needs no report: its key's value is read, so w is that
 // label or prose. A Risk paths label is never prose, since a map that is not
-// read could hold the higher level.
+// read could hold the higher level, nor is a Review before commit label, which
+// could ask for the review.
 func (d *document) reads(w writtenLabel) bool {
-	if w.key == RiskPaths {
+	if w.key == RiskPaths || w.key == ReviewBeforeCommit {
 		return slices.Contains(d.at[w.key], w.line)
 	}
 	return len(d.at[w.key]) > 0
@@ -167,6 +168,7 @@ func notRead(w writtenLabel) string {
 
 const (
 	notReadHere     = "line %d: **%s:** is not read here; make it a list item of its own, `- **%s:** ...`"
+	neverClosed     = "line %d: opens a code block that is never closed"
 	placeholderLeft = "still holds the template's placeholder"
 )
 
@@ -317,6 +319,8 @@ func valueProblem(key, v string, all Values, host string) string {
 		}
 		_, p := parseRiskMap(asWritten)
 		return p
+	case ReviewBeforeCommit:
+		return oneOf(v, "gstack", "none")
 	case Pools:
 		return poolsProblem(v)
 	case HarnessVersion:
@@ -351,6 +355,44 @@ func (v Values) Branch() string {
 
 // HostName is the host v names, "" without one.
 func (v Values) HostName() string { return word(v[Host]) }
+
+// ReviewAsked reports whether the protocol file b asks for a gstack review
+// before a commit. A line that seems to set it and is not read is an error.
+func ReviewAsked(b []byte) (bool, error) {
+	v, err := only(b, ReviewBeforeCommit)
+	return word(v) == "gstack", err
+}
+
+// only returns the value of key in b, "" where there is no line for it. It is
+// for a reader that must not take a line that Check refuses for no line.
+func only(b []byte, key string) (string, error) {
+	if p := encoding(b); p != "" {
+		return "", &Error{Path: File, Problems: []string{p}}
+	}
+	d := parse(b)
+	if d.openBlock > 0 {
+		return "", &Error{Path: File, Problems: []string{fmt.Sprintf(neverClosed, d.openBlock)}}
+	}
+	at, v := d.at[key], d.values[key]
+	for _, w := range d.written {
+		if w.key == key && !d.reads(w) {
+			return "", &Error{Path: File, Problems: []string{notRead(w)}}
+		}
+	}
+	if len(at) == 0 {
+		return "", nil
+	}
+	problem := ""
+	if len(at) > 1 {
+		problem = fmt.Sprintf("appears %d times (lines %s); keep one", len(at), joinInts(at))
+	} else {
+		problem = valueProblem(key, v, d.values, "")
+	}
+	if problem != "" {
+		return "", &Error{Path: File, Problems: []string{fmt.Sprintf("**%s:** %s", key, problem)}}
+	}
+	return v, nil
+}
 
 func oneOf(v string, allowed ...string) string {
 	if w := word(v); !slices.Contains(allowed, w) {

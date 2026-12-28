@@ -28,6 +28,9 @@ type word struct {
 	amb bool
 	// target marks a redirection target kept because the shell expands it.
 	target bool
+	// writes and wrote are set on the first word of a command, for
+	// Command.Writes and Command.Wrote.
+	writes, wrote bool
 	// live holds the byte offsets in text of each $ and backtick the shell
 	// expands inside double quotes, which an escaped one is not.
 	live []int
@@ -151,6 +154,12 @@ func redirOp(rs []rune, i int) (n int, input, amb bool) {
 	return 1, true, false
 }
 
+// writesFile reports whether the output redirection op to target may write a
+// file: not one to a device or, with >&, to another fd.
+func writesFile(op, target string) bool {
+	return !strings.HasPrefix(target, "/dev/") && (op != ">&" || target != "-" && !allDigits(target))
+}
+
 // expands reports whether the shell would expand a word rather than pass it
 // through as written: it holds a variable, a command substitution or a
 // backtick. Such a word is never dropped as a redirection target, since what
@@ -249,6 +258,10 @@ func simpleCommands(s string) (cmds [][]word, joins []string, closed bool) {
 	// sawAmb marks a redirection in the command being read that the shells
 	// lex apart; endCmd appends ambWord for it.
 	sawAmb := false
+	// outOp is an output redirection whose target is not read yet. writes
+	// says that one in the command being read may write a file, and wrote
+	// that one before it did, which had no command of its own.
+	outOp, writes, wrote := "", false, false
 	// quote marks the word quoted; where its unquoted start is NAME=, it
 	// is still an assignment.
 	quote := func() {
@@ -268,6 +281,9 @@ func simpleCommands(s string) (cmds [][]word, joins []string, closed bool) {
 			if !drop || expands(w) {
 				cur = append(cur, w)
 			}
+			if outOp != "" {
+				writes, outOp = writes || writesFile(outOp, w.text), ""
+			}
 			drop = false
 		}
 		b.Reset()
@@ -286,10 +302,16 @@ func simpleCommands(s string) (cmds [][]word, joins []string, closed bool) {
 			cur = append(cur, ambWord)
 		}
 		sawInput, sawAmb = false, false
+		writes = writes || outOp != "" // the target is a substitution
 		if len(cur) > 0 {
+			cur[0].writes, cur[0].wrote = writes, wrote
+			wrote = false
 			cmds, joins = append(cmds, cur), append(joins, join)
 			join = ""
+		} else {
+			wrote = wrote || writes
 		}
+		outOp, writes = "", false
 		cur = nil
 	}
 	rs := []rune(s)
@@ -379,6 +401,9 @@ func simpleCommands(s string) (cmds [][]word, joins []string, closed bool) {
 			if amb {
 				sawAmb = true
 			}
+			if !input {
+				outOp = string(rs[i : i+n])
+			}
 			i += n - 1 // the loop's i++ steps past the operator's last rune
 			// An ambiguous force suffix keeps its target, since that is the
 			// word bash runs and dropping it would hide a bd the guard must
@@ -429,8 +454,9 @@ type invocation struct {
 	shell int
 	// deferred marks a command read from a trap action or an alias value,
 	// which runs later, not where it stands on the line.
-	deferred bool
-	join     string // see Command.Join
+	deferred      bool
+	join          string // see Command.Join
+	writes, wrote bool   // see Command
 }
 
 // deferredAll marks invs as read from code that runs later (see
@@ -569,10 +595,11 @@ func (r *reading) invocations(s string, depth int) []invocation {
 				out = append(out, r.subshell(w.text, depth+1)...)
 			}
 		}
+		inv := invocation{join: r.join, writes: ws[0].writes, wrote: ws[0].wrote}
 		if r.exact { // what a redirection target runs is read; it is no argument
 			ws = slices.DeleteFunc(ws, func(w word) bool { return w.target })
 		}
-		inv := invocation{words: ws, join: r.join}
+		inv.words = ws
 		r.join = ""
 		// optioned is set once a wrapper other than command has taken a
 		// flag or a number. Such a flag may take a value (env -u NAME, sudo
