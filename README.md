@@ -387,6 +387,23 @@ a reason:
   one that your upstream, `push.default` or `remote.<name>.push` sends there. A
   dry run counts as a push. So does a push of every branch (`--all`, `--mirror`).
 - **`--no-verify`** on a commit or a push, and `-n` on a commit.
+- **A commit of a tree that has not passed the check**, in a repository with a
+  `.doneness.json`. The receipt that `doneness check` records must be for the
+  very tree the commit takes, so a commit of part of the work is refused too: run
+  `git add -A`, then `doneness check`, then commit.
+- **A commit of a tree that has not been reviewed**, where
+  `docs/agent-protocol.md` has the line `- **Review before commit:** gstack`.
+  gstack's review log must hold a converged `/review` of that same tree. Run
+  `git add -A` before the review: gstack leaves a new top-level dot-directory out
+  of the tree it reviews until git tracks it. Without the line, or with `none`, no
+  review is asked for. A protocol file that cannot be read whole, such as one with
+  a code block that is never closed, refuses every commit until it is fixed.
+
+For a commit, the hook only looks results up; it never runs the check or a
+review. It works out what a `git add` earlier on the line stages. After any other
+command that may change files (`make fix && git commit -am x`), it asks you to
+run the commit on its own. A receipt or review log that it cannot read counts as
+none.
 
 The target branch is the **Target branch** in `docs/agent-protocol.md`, and the
 default branch is what `origin/HEAD` names in your clone. With only the first
@@ -396,8 +413,9 @@ until you run `git remote set-head origin --auto`.
 It fails closed. A payload it cannot read is refused, and so is a command that
 names `git`, `gh` or `glab` with a part it cannot read where that part decides
 the outcome: `git push origin $BRANCH`, `gh pr $ACTION`, an unclosed quote. Write
-that part out. Any other command passes. The hook contacts no host and runs only
-`git` commands that read.
+that part out. Any other command passes. The hook contacts no host and changes
+neither your files nor your index. It runs `git`, and gstack's
+`gstack-review-read` where a review is asked for.
 
 `doneness adopt` does not register it yet. To use it, add
 `doneness land hook` as a PreToolUse hook with the matcher `Bash|Monitor` in your
@@ -420,11 +438,19 @@ host is what enforces the rule. It does not read:
   `git -c core.hooksPath=...`.
 - Push options set in git config (`push.pushOption`).
 - A `/merge` quick action read from a file.
+- Commits made by another git command, such as `merge`, `rebase`, `cherry-pick`
+  or `revert`, and changes that a pre-commit hook makes to what is committed.
+- A `.doneness.json` that is no longer in the work tree: a commit that removes the
+  gate needs no receipt.
 - Whether a `cd` succeeds, or whether a branch of `if`, `||` or `case` runs: it
   takes every `cd` on the line as done, from left to right.
 
 It also refuses a few harmless commands. A branch switch can fail, so on the
 target branch `git checkout feat; git push` is refused; join the two with `&&`.
+A commit in a directory it cannot read (`cd "$REPO" && git commit`) is refused in
+any repository, since that one may have a check; write the path out. gstack keeps
+one review log per branch, so a commit on another branch than the one you reviewed
+on needs a review there.
 Text in a command that it takes for a git, gh or glab command can be refused too;
 put such text in a file.
 

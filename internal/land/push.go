@@ -142,6 +142,7 @@ var pushKeyRE = regexp.MustCompile(`(?i)^(?:push|remote|branch|url|alias|include
 // xargs.
 func (h *hook) git(args []leak.Word, fed bool) string {
 	dir, odd := h.dir, h.configMoved
+	restages := false // a setting given with -c changes what git stages
 	i := 0
 	for ; i < len(args) && strings.HasPrefix(args[i].Text, "-"); i++ {
 		name, val, attached := strings.Cut(args[i].Text, "=")
@@ -160,6 +161,7 @@ func (h *hook) git(args []leak.Word, fed bool) string {
 			dir = ""
 		case "-c", "--config-env":
 			odd = odd || value.Dyn || pushKeyRE.MatchString(value.Text)
+			restages = restages || value.Dyn || stagingKeyRE.MatchString(value.Text)
 		}
 	}
 	if i >= len(args) {
@@ -169,9 +171,14 @@ func (h *hook) git(args []leak.Word, fed bool) string {
 	if sub.Dyn {
 		return reasonUnread
 	}
+	if restages {
+		h.changes("git -c")
+	}
 	switch sub.Text {
 	case "commit":
-		return commit(args)
+		return h.commit(dir, args, fed)
+	case "add", "stage":
+		h.add(dir, args, fed)
 	case "push":
 		return h.push(dir, args, odd, fed)
 	case "checkout", "switch":
@@ -188,6 +195,14 @@ func (h *hook) git(args []leak.Word, fed bool) string {
 		if !reads && slices.ContainsFunc(p.pos, func(w leak.Word) bool { return w.Dyn || pushKeyRE.MatchString(w.Text) }) {
 			h.configMoved = h.configMoved || len(p.pos) > 1 || len(p.opts) > 0
 		}
+		if !reads && (p.has("-f", "--file") || (len(p.pos) > 1 || len(p.opts) > 0) &&
+			slices.ContainsFunc(p.pos, func(w leak.Word) bool { return w.Dyn || stagingKeyRE.MatchString(w.Text) })) {
+			h.changes("git config") // the file may be one that is committed, such as .gitmodules
+		}
+	default:
+		if !quietGit[sub.Text] {
+			h.changes("git " + sub.Text)
+		}
 	}
 	return ""
 }
@@ -201,6 +216,9 @@ func (h *hook) checkout(dir, sub string, args []leak.Word) {
 		o = options{long: []string{"--create", "--force-create", "--orphan", "--conflict"}, short: "cC"}
 	}
 	p := o.parse(args)
+	if !p.has("-b", "-B", "-c", "-C", "--create", "--force-create") || len(p.pos) > 0 {
+		h.changes("git " + sub) // a new branch from here moves no file
+	}
 	// tracked is the branch a start point such as origin/main would track.
 	tracked := func(w leak.Word) string {
 		_, b, _ := strings.Cut(strings.TrimPrefix(w.Text, "refs/remotes/"), "/")

@@ -28,6 +28,45 @@ func TestWrappedShellScripts(t *testing.T) {
 	}
 }
 
+// Only the commands named end may follow or make a write to a file.
+func TestCommandWrites(t *testing.T) {
+	for _, tc := range []struct {
+		line          string
+		writes, wrote bool // of the last command
+	}{
+		{"end", false, false},
+		{"end > f", true, false},
+		{"end >>f 2>&1", true, false},
+		{"end &> f", true, false},
+		{"end >&f", true, false},
+		{"end >| f", true, false},
+		{`end > "$F"`, true, false},
+		{"> f end", true, false},
+		{"end 2>/dev/null >&2 2>&1 2>&-", false, false},
+		{"end 2>&1 | end", false, false},
+		{"end < f", false, false},
+		{"end 'a > b' # > f", false, false},
+		{"end <<'EOF'\ndon't > f\nEOF", false, false},
+		{"echo > f; end", false, false},
+		{"> f; end", false, true},
+		{"(echo) > f && end", false, true},
+		{"> f; end > g", true, true},
+		{"> /dev/null; end", false, false},
+	} {
+		cmds, ok := ReadCommands(tc.line)
+		if !ok || len(cmds) == 0 {
+			t.Fatalf("%s: %v, %v", tc.line, cmds, ok)
+		}
+		if c := cmds[len(cmds)-1]; c.Writes != tc.writes || c.Wrote != tc.wrote {
+			t.Errorf("%s: Writes %v, Wrote %v; want %v, %v", tc.line, c.Writes, c.Wrote, tc.writes, tc.wrote)
+		}
+	}
+	cmds, _ := ReadCommands("echo > f; echo > $(end)")
+	if len(cmds) != 3 || !cmds[0].Writes || !cmds[1].Writes || cmds[2].Writes {
+		t.Errorf("got %+v", cmds)
+	}
+}
+
 func TestIsNumberish(t *testing.T) {
 	for s, want := range map[string]bool{
 		"60":    true,

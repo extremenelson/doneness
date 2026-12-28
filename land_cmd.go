@@ -20,14 +20,16 @@ human. It reads the tool call on stdin and refuses a git, gh or glab command tha
   merges a pull or merge request, or arms auto-merge
   pushes to the target branch or the default branch
   skips the commit and push hooks with --no-verify
+  commits a tree with no passing receipt, where there is a .doneness.json, or
+  with no converged review, where the protocol file has Review before commit
 
 or that names one of those tools and that it cannot read. It stops mistakes, not
 a determined bypass: the README lists what it does not read.
 
 Exit status: 0 the command may run, 2 refused, with the reason on stderr.`
 
-// landBudget bounds the hook's git reads. When it runs out they fail, and the
-// push they were judging is refused.
+// landBudget bounds the programs the hook runs. When it runs out they fail, and
+// the push or commit they were judging is refused.
 const landBudget = 20 * time.Second
 
 // runLand is `doneness land`.

@@ -18,6 +18,18 @@ import (
 // never modified, and git's stat cache in the copy keeps unchanged files from
 // being re-hashed.
 func TreeHash(ctx context.Context, root string) (string, error) {
+	return StagedTree(ctx, root, Stage{Dir: root, Args: []string{"--all", "--", "."}})
+}
+
+// Stage is one `git add` with Args, run in Dir.
+type Stage struct {
+	Dir  string
+	Args []string
+}
+
+// StagedTree returns the git tree id of the index of the work tree rooted at
+// root, as it would be after stages ran in order. The real index is not modified.
+func StagedTree(ctx context.Context, root string, stages ...Stage) (string, error) {
 	index, err := git(ctx, root, nil, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
 	if err != nil {
 		return "", err
@@ -68,8 +80,10 @@ func TreeHash(ctx context.Context, root string) (string, error) {
 	}
 
 	env := []string{"GIT_INDEX_FILE=" + tmpPath}
-	if _, err := git(ctx, root, env, nil, "add", "--all", "--", "."); err != nil {
-		return "", err
+	for _, s := range stages {
+		if _, err := git(ctx, s.Dir, env, nil, append([]string{"add"}, s.Args...)...); err != nil {
+			return "", err
+		}
 	}
 	return git(ctx, root, env, nil, "write-tree")
 }

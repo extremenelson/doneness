@@ -1,8 +1,10 @@
 // Package land is the land hook: a Claude Code PreToolUse hook that keeps the
 // merge with a human. It reads a shell command and refuses one that merges a
 // pull or merge request, arms auto-merge, pushes to the target branch or skips
-// the commit and push hooks. It stops mistakes, not a determined bypass: the
-// README lists the command shapes it does not read.
+// the commit and push hooks. It also refuses a commit of a tree that has no
+// passing receipt, or no review where the repository asks for one. It stops
+// mistakes, not a determined bypass: the README lists the command shapes it does
+// not read.
 package land
 
 import (
@@ -13,6 +15,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/extremenelson/doneness/internal/gate"
 	"github.com/extremenelson/doneness/internal/leak"
 )
 
@@ -65,9 +68,11 @@ func Check(ctx context.Context, payload io.Reader) string {
 		h.join(c.Join)
 		h.toplevelNext = i+1 < len(cmds) && slices.EqualFunc(cmds[i+1].Words, strings.Fields(toplevel),
 			func(w leak.Word, want string) bool { return w.Text == want })
+		h.writes = h.writes || c.Wrote
 		if reason := h.command(c); reason != "" {
 			return reason
 		}
+		h.writes = h.writes || c.Writes
 	}
 	return ""
 }
@@ -78,7 +83,7 @@ var (
 	// "$(command -v git)".
 	builtNameRE = regexp.MustCompile("(git|gh|glab)[)`}]*$")
 	// movesRepoRE is a variable that points git at another repository or config.
-	movesRepoRE = regexp.MustCompile(`^GIT_(?:DIR|WORK_TREE|COMMON_DIR|NAMESPACE|CONFIG\w*)=`)
+	movesRepoRE = regexp.MustCompile(`^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|NAMESPACE|CONFIG\w*)=`)
 	// mergeTextRE is text that merges when it stands in a host command. It is
 	// looked for in the whole line where the reader lost part of one.
 	mergeTextRE = regexp.MustCompile(`/merges?\b|merge_trains|--auto-merge`)
@@ -96,6 +101,10 @@ type hook struct {
 	mergeText   bool       // the line holds mergeTextRE
 	// toplevelNext says that the next command prints the work tree's root.
 	toplevelNext bool
+	// What the line does to the tree a commit takes, before it.
+	changed string       // the first command that may change the files or the index, "" for none
+	writes  bool         // some output went to a file
+	staged  []gate.Stage // what each git add stages
 }
 
 // subshell is an open ( or backtick, and the directory to go back to after it.
@@ -158,6 +167,9 @@ func (h *hook) command(c leak.Command) string {
 		h.dir = ""
 		return ""
 	case mentions[name]:
+		if !quiet[name] {
+			h.changes(name)
+		}
 		return ""
 	}
 	// The tool may stand behind a wrapper this reader does not know the flags
@@ -166,8 +178,12 @@ func (h *hook) command(c leak.Command) string {
 	if m := builtNameRE.FindStringSubmatch(name); c.Words[at].Dyn && m != nil {
 		name = m[1]
 	}
+	first := name
 	for !isTool(name) {
 		if at++; at >= len(c.Words) {
+			if !quiet[first] && slices.ContainsFunc(c.Words, func(w leak.Word) bool { return !setsRE.MatchString(w.Text) }) {
+				h.changes(first)
+			}
 			return ""
 		}
 		if !c.Words[at].Quoted {
@@ -175,8 +191,12 @@ func (h *hook) command(c leak.Command) string {
 		}
 	}
 	args = c.Words[at+1:]
+	if at > c.At && !quiet[first] && !slices.ContainsFunc(args, func(w leak.Word) bool { return !strings.HasPrefix(w.Text, "-") }) {
+		h.changes(first) // no subcommand follows, so it is a path such as internal/git
+	}
 	switch name {
 	case "gh", "glab":
+		h.changes(name) // it may check out or merge a branch
 		return h.host(name, args)
 	}
 	fed := slices.ContainsFunc(c.Words[:at], func(w leak.Word) bool { return base(w) == "xargs" })
@@ -284,26 +304,6 @@ func (p parsed) values(names ...string) []leak.Word {
 		}
 	}
 	return out
-}
-
-var commitOptions = options{
-	long: []string{"--message", "--file", "--author", "--date", "--template", "--reuse-message", "--reedit-message",
-		"--fixup", "--squash", "--cleanup", "--trailer", "--pathspec-from-file", "--unified", "--inter-hunk-context"},
-	plain:  []string{"--no-verify", "--no-verbose"},
-	short:  "mFcCtU",
-	glued:  "Su",
-	abbrev: true,
-}
-
-func commit(args []leak.Word) string {
-	p := commitOptions.parse(args)
-	switch {
-	case p.has("--no-verify", "-n"):
-		return reasonNoVerify
-	case p.unread || slices.ContainsFunc(args, leak.Word.Substitution):
-		return reasonUnread
-	}
-	return ""
 }
 
 // hostOptions covers gh and glab, whose flags do not clash where it matters.
