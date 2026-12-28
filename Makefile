@@ -3,9 +3,11 @@ BINARY  := doneness
 OUT     := build
 SCRIPTS := $(wildcard bin/*)
 SCRIPT_DIR ?= $(HOME)/bin
+SKILL_SUITES := skills/bead-loop/tests/bead-loop-tests skills/bead-prep/tests/bead-prep-tests
 
 .DEFAULT_GOAL := help
-.PHONY: help build run test guard-test contract-test cover lint fmt tidy fix check install install-scripts clean
+.PHONY: $(SKILL_SUITES)
+.PHONY: help build run test guard-test contract-test skills-test cover lint fmt tidy fix check install install-scripts clean
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -24,6 +26,19 @@ guard-test: ## Test the ledger guard and signal intake on real ledgers (needs th
 
 contract-test: ## Check the output read from the installed gstack, bd, dolt and bops (about a minute)
 	DONENESS_CONTRACT=1 go test -count=1 -timeout 15m -run '^TestContract$$' -v ./internal/contract
+
+# Run by make, not as background jobs of one shell: those ignore INT, so Ctrl-C
+# would leave them running.
+skills-test: ## Test the bead-loop and bead-prep scripts, side by side (needs jq; takes minutes)
+	@$(MAKE) --no-print-directory -k -j2 $(SKILL_SUITES)
+
+# Each suite's output is held until it ends, so the two do not mix. Ctrl-C prints
+# what there was. A signal that does not reach the suite waits for it to end.
+$(SKILL_SUITES):
+	@log=$$(mktemp) || exit 1; \
+	trap 'printf "\n== %s\n" "$@"; cat "$$log"; rm -f "$$log"' EXIT; \
+	trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; \
+	$@ >"$$log" 2>&1; exit $$?
 
 cover: ## Run tests and open an HTML coverage report
 	go test -coverprofile=coverage.out ./...

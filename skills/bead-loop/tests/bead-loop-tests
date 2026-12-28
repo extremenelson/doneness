@@ -35,7 +35,11 @@ agentdef=$root/skills/bead-loop/agents/bead-loop-agent.md
 
 work=''
 cleanup() { [ -z "$work" ] || rm -rf "$work"; }
-trap cleanup EXIT
+# An exit before `suite_finished=yes`, set just above the final status check, is a failure
+# whatever $? reads: macOS /bin/sh, bash 3.2, runs this trap after a `set -u` abort with $? at 0.
+suite_finished=''
+trap_rc=0
+trap 'trap_rc=$?; cleanup; [ -n "$suite_finished" ] || [ "$trap_rc" != 0 ] || trap_rc=1; exit "$trap_rc"' EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 trap 'cleanup; exit 129' HUP
@@ -225,6 +229,28 @@ for _bl_part in "$bl_parts"/*; do
     *) fail "bead-loop-tests.d/${_bl_part##*/} did not run: source it from bead-loop-tests" ;;
   esac
 done
+
+# This suite's own exit status, after a `set -u` abort and after a finished run: its head, up to
+# the scratch directory, is run with each ending. bead-prep-tests pins the same trap in full.
+self=$root/skills/bead-loop/tests/bead-loop-tests
+# self_case <name> <ending>: sets rc.
+self_case() {
+  # shellcheck disable=SC2016  # a sed pattern, matched literally
+  { sed '/^work=\$(mktemp /q' "$self"; printf '%s\n' "$2"; } >"$work/self-copy"
+  rm -rf "$work/self-tmp"
+  mkdir "$work/self-tmp"
+  rc=0
+  TMPDIR=$work/self-tmp BEAD_LOOP=$bl /bin/sh "$work/self-copy" >"$out" 2>"$err" || rc=$?
+  [ -z "$(ls -A "$work/self-tmp")" ] || fail "suite exit status, $1: the scratch directory was left"
+}
+# shellcheck disable=SC2016  # the ending is shell text for the copy, expanded there
+self_case "a set -u abort" ': "$bead_loop_tests_unset_probe"'
+if [ "$rc" != 0 ] && grep -q bead_loop_tests_unset_probe "$err"; then pass
+else fail "suite exit status, a set -u abort: want a failure, got $rc: $(cat "$err")"; fi
+self_case "a finished run" 'suite_finished=yes'
+if [ "$rc" = 0 ]; then pass
+else fail "suite exit status, a finished run: want 0, got $rc: $(cat "$err")"; fi
+
 if [ ! -e "$marks" ]; then pass
 else fail "a case reached a stub, so it had no shim of its own: $(sort "$marks" | uniq -c)"; fi
 
@@ -234,4 +260,5 @@ if [ "$skipped" = 0 ]; then
 else
   printf '\n%s\n' "$passed passed, $failed failed, $skipped group(s) SKIPPED (see notices above)"
 fi
+suite_finished=yes
 [ "$failed" = 0 ]
