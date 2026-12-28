@@ -47,13 +47,16 @@ const (
 	// HarnessVersion pins the harness release a repository runs. No skill
 	// reads it, so it is not one of the keys of v:4.
 	HarnessVersion = "Harness version"
+	// RiskPaths maps globs to risk levels for `doneness risk`. No skill reads
+	// it either.
+	RiskPaths = "Risk paths"
 )
 
 // keys is every key in the order a file is written.
 var keys = []string{
 	Gate, Isolation, LandingPath, TargetBranch, CommitSubject, OpenMR, MRBody, PrePushAudit,
 	Host, CarveOuts, CarveOutsBlock, BlockingLabels, MaxAgents, LoopAutoMerge, RoutinePaths,
-	CarveOutPaths, Pools, ClaimTool, AgentPreferences, IssueSync, CloseContract, HarnessVersion,
+	CarveOutPaths, RiskPaths, Pools, ClaimTool, AgentPreferences, IssueSync, CloseContract, HarnessVersion,
 }
 
 // landingKeys are the values labelled inside the Landing path item.
