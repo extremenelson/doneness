@@ -150,9 +150,9 @@ usage: bead-loop <subcommand> [arguments]
   host [--protocol <file>] <op> [arguments]
                        the host adapter, GitLab or GitHub: detect, auth, list-for-branch
                        <branch>, view <n>, text <n>, search <text>, open --target <b>
-                       --title <t> --body-file <path>, note <n> (stdin) or landed-sha <n>;
-                       one mr= line per MR or pull request, whatever the host, and text
-                       adds its title= and body= lines
+                       --title <t> --body-file <path>, note <n> (stdin), landed-sha <n> or
+                       risk-label <n> <level>; one mr= line per MR or pull request, whatever
+                       the host, and text adds its title= and body= lines
   help                 print this text
 
 Exit 0: a verdict, in the printed line. Exit 1: could not run. Exit 2: usage error.
@@ -189,7 +189,8 @@ EOF
 # reasons; 34: lint, and readback's unready; 35: agent-def, agent-rules and agent-prefs; 36: no
 # output changed, only the agent's rules, for the owner question; 37: handback's
 # review= line and review entry stop, runstate's review-unfinished tag, and the agent's rule for
-# the review field; 38: host's text op, which the sweep reads).
+# the review field; 38: host's text op, which the sweep reads; 39: host's risk-label op, which
+# /land-mr calls, and the agent's rule for a refused one).
 # Not raised for
 # runstate printing `-` for an assignee bd answers as an empty string: that column
 # printed blank before, and `-` is the form SKILL.md already reads. Nor for branch-matches
@@ -202,7 +203,7 @@ EOF
 # assignee that is only white space, for the empty string's reason. Nor for host's GitLab calls
 # naming origin's project with -R and auth naming gitlab.com: every line is as before,
 # and an origin path that is not <group>/<project> is a did-NOT-run line, never a verdict.
-CONTRACT=38
+CONTRACT=39
 
 # The labels that keep a bead from dispatch before any protocol adds its own: step 2's
 # candidate list excludes them and the read-back reports `label` for them. One list, so the two
@@ -4817,8 +4818,8 @@ cmd_branch_release() {
 # with `-` (refname_ok's set), and anything else as `?`; state and url print through JQ_CLEAN, a
 # space as `?` too, so no value can split a line or a field; an empty or missing one prints `-`.
 #
-# The ops, each one call to glab or gh, its stderr relayed by relay_err, prefixed with the
-# command's words, when it fails:
+# The ops, each one call to glab or gh but risk-label, its stderr relayed by relay_err, prefixed
+# with the command's words, when it fails:
 #   detect                     host=gitlab or host=github; asks no host
 #   auth                       auth=ok, or auth=failed rc=<n>; exit 0 either way
 #   list-for-branch <branch>   an mr line per MR from <branch>, lowest number first, then list=<n>,
@@ -4839,13 +4840,21 @@ cmd_branch_release() {
 #                              or open=ok - when the output named no URL
 #   note <n>                   post stdin, which must not be empty, as a note or comment: note=ok
 #   landed-sha <n>             landed=<sha or -> state=<s>
+#   risk-label <n> <level>     leave the MR with one risk label, that of <level>, a level as
+#                              `doneness risk` prints it: risk-label=ok <label>. It reads the MR's
+#                              labels, makes the label where the repo lacks it, and takes any
+#                              other risk label off before, or in the same call as, it sets this
+#                              one. After a change it reads them again, and anything but this one
+#                              alone is the did-NOT line. The risk labels are the six in
+#                              RISK_LABELS and no others, in any letter case on GitHub, whose
+#                              names ignore it
 # An op that could not run prints `host <op> did NOT run: <why>` on stderr, nothing on stdout, and
-# exits 1: the call failed, or its answer was not one JSON object (view, text, landed-sha) or one list
+# exits 1: the call failed, or its answer was not one JSON object (view, text, landed-sha, risk-label) or one list
 # of them (list-for-branch, search) with a whole-number number. A usage error, exit 2, asks no
 # host: a <n> that is not a whole number above 0 (a bare `#<n>` included: on GitHub only a full
 # /pull/<n> URL is a reference, decided 2026-12-01 by the owner, and the number is taken from it
 # by the caller), a branch or target refname_ok refuses, an empty title or search text, a body
-# file that is not a readable file.
+# file that is not a readable file, a level that is not one of the six.
 #
 # On GitHub every call but auth (`--hostname github.com`) names the repository as
 # `-R github.com/<owner>/<repo>`, read off origin's
@@ -4864,8 +4873,8 @@ cmd_branch_release() {
 # on 2026-12-03 and not yet ruled on by the owner; such a clone sets origin's URL on gitlab.com
 # or github.com, or is worked by hand). Known
 # limits: a pull request or MR from a fork prints like any other;
-# the Host line reader has none of max-agents' guards against a near-miss spelling; open and
-# note write to the host from a command line with no glab word in it, which the land gate, keyed
+# the Host line reader has none of max-agents' guards against a near-miss spelling; open, note
+# and risk-label write to the host from a command line with no glab word in it, which the land gate, keyed
 # on that word, does not see; the loop's own GitLab reads (stale, merge-read, closed-mrs,
 # handback-mrs, arm-mr) still pass no -R, so glab picks their project itself and they can read
 # another project's MR of the same number than the one open made there; and open reads origin's
@@ -5258,6 +5267,125 @@ host_norm() {
   fi
 }
 
+# The risk labels, one for each level `doneness risk` prints.
+RISK_LABELS='risk: docs-tests
+risk: internal
+risk: schema
+risk: auth
+risk: infra
+risk: unclassified'
+
+# risk_level <level>: sets $rl_label, and $rl_colour to six hex digits; non-zero for any other word.
+risk_level() {
+  case $1 in
+    docs/tests) rl_label='risk: docs-tests' rl_colour=2DA44E ;;
+    internal) rl_label='risk: internal' rl_colour=0969DA ;;
+    schema) rl_label='risk: schema' rl_colour=BF8700 ;;
+    auth) rl_label='risk: auth' rl_colour=BC4C00 ;;
+    infra) rl_label='risk: infra' rl_colour=CF222E ;;
+    unclassified) rl_label='risk: unclassified' rl_colour=6E7781 ;;
+    *) return 1 ;;
+  esac
+}
+
+# risk_edit <name> <command...>: host_call for a change to the MR's labels. A label that could
+# not be made shows when it is set, so that failure relays the create's stderr too, and a removal's
+# does not. It says so when an earlier risk label is already off.
+risk_edit() {
+  re_n=$1
+  shift
+  re_rc=0
+  "$@" <"$hin" >"$hd/out" 2>"$hd/err" || re_rc=$?
+  [ "$re_rc" != 0 ] || return 0
+  case "$*" in
+    *" --remove-label "*) ;;
+    *) [ ! -f "$hd/create.err" ] || relay_err "$rl_make: " "$hd/create.err" ;;
+  esac
+  relay_err "$re_n: " "$hd/err"
+  host_op_unrun "$re_n exited $re_rc${rl_off:+, after it took off $rl_off}"
+}
+
+# risk_read <n> [<when>]: the risk labels MR <n> carries into $hd/lines, one a line, in
+# RISK_LABELS' order and spelling. <when> ends the did-NOT line of a read that fails.
+risk_read() {
+  rr_rc=0
+  if [ "$host" = gitlab ]; then
+    glab mr view "$1" -R "$gl_r" -F json <"$hin" >"$hd/out" 2>"$hd/err" || rr_rc=$?
+  else
+    gh pr view "$1" -R "$gh_r" --json number,labels <"$hin" >"$hd/out" 2>"$hd/err" || rr_rc=$?
+  fi
+  if [ "$rr_rc" != 0 ]; then
+    relay_err "$rl_view: " "$hd/err"
+    host_op_unrun "$rl_view exited $rr_rc${2:-}"
+  fi
+  if ! jq -s -r --arg h "$host" --arg want "$1" --arg risk "$RISK_LABELS" '
+      if length != 1 then error("not one JSON document") else .[0] end
+      | if type != "object" then error("the MR is not an object") else . end
+      | if ((if $h == "github" then .number else .iid end) | tostring) != $want
+        then error("the answer is another MR") else .labels end
+      | if type != "array" then error("the MR has no list of labels") else . end
+      | map((if type == "object" then .name else . end)
+            | if type != "string" then error("a label has no name")
+              elif $h == "github" then ascii_downcase else . end) as $on
+      | $risk | split("\n")[] | select(. as $r | any($on[]; . == $r))' \
+      "$hd/out" >"$hd/lines" 2>"$hd/jqerr"; then
+    relay_err 'jq: ' "$hd/jqerr"
+    host_op_unrun "$rl_view's answer did not parse${2:-}"
+  fi
+}
+
+# host_risk_label <n>: $rl_label as MR <n>'s one risk label. The label is made without asking
+# whether the repo has it: both CLIs refuse a name that is taken and leave that label as it is,
+# where a list could stop a page short of it. So that failure is kept and not reported unless
+# setting the label fails too. GitLab takes the old labels off and puts the new one on in one
+# request; gh sends the two at once but apart, so there they are two calls, the removal first.
+# After a change the labels are read again, since GitLab may answer success and drop a label the
+# user may not make, and another call may have set one meanwhile (from the adversarial review).
+host_risk_label() {
+  if [ "$host" = gitlab ]; then
+    rl_view='glab mr view' rl_make='glab label create'
+  else
+    rl_view='gh pr view' rl_make='gh label create'
+  fi
+  risk_read "$1"
+  # The names from here on are RISK_LABELS' own, which hold no comma, so a comma joins them as
+  # both CLIs split them.
+  rl_has=no
+  rl_old=
+  rl_off=
+  while IFS= read -r rl_l; do
+    if [ "$rl_l" = "$rl_label" ]; then rl_has=yes; else rl_old=${rl_old:+$rl_old,}$rl_l; fi
+  done <"$hd/lines"
+  [ "$rl_has$rl_old" != yes ] || return 0
+  rl_about='The risk level doneness gave this change'
+  if [ "$rl_has" = no ]; then
+    if [ "$host" = gitlab ]; then
+      glab label create -R "$gl_r" --name "$rl_label" --color "#$rl_colour" \
+        --description "$rl_about" <"$hin" >/dev/null 2>"$hd/made" || mv -f "$hd/made" "$hd/create.err"
+    else
+      gh label create "$rl_label" -R "$gh_r" --color "$rl_colour" \
+        --description "$rl_about" <"$hin" >/dev/null 2>"$hd/made" || mv -f "$hd/made" "$hd/create.err"
+    fi
+  fi
+  if [ "$host" = gitlab ]; then
+    set -- "$1" -R "$gl_r"
+    [ -z "$rl_old" ] || set -- "$@" --unlabel "$rl_old"
+    [ "$rl_has" = yes ] || set -- "$@" --label "$rl_label"
+    risk_edit 'glab mr update' glab mr update "$@"
+  else
+    if [ -n "$rl_old" ]; then
+      risk_edit 'gh pr edit' gh pr edit "$1" -R "$gh_r" --remove-label "$rl_old"
+      rl_off=$rl_old
+    fi
+    [ "$rl_has" = yes ] || risk_edit 'gh pr edit' gh pr edit "$1" -R "$gh_r" --add-label "$rl_label"
+  fi
+  risk_read "$1" ', after the change'
+  rl_now=$(paste -s -d , "$hd/lines")
+  [ "$rl_now" != "$rl_label" ] || return 0
+  [ ! -f "$hd/create.err" ] || relay_err "$rl_make: " "$hd/create.err"
+  host_op_unrun "after the change the MR's risk labels are ${rl_now:-none}, not $rl_label alone"
+}
+
 host_n_ok() {
   case $1 in
     [1-9]|[1-9]*[0-9]) case $1 in *[!0-9]*) ;; *) return 0 ;; esac ;;
@@ -5273,7 +5401,7 @@ cmd_host() {
     [ -n "$proto" ] || usage_error "host --protocol takes the protocol file"
     shift 2
   fi
-  [ "$#" -ge 1 ] || usage_error "host takes an op: detect, auth, list-for-branch, view, text, search, open, note or landed-sha"
+  [ "$#" -ge 1 ] || usage_error "host takes an op: detect, auth, list-for-branch, view, text, search, open, note, landed-sha or risk-label"
   op=$1
   shift
   hd=
@@ -5286,6 +5414,11 @@ cmd_host() {
     view|text|landed-sha|note)
       [ "$#" -eq 1 ] || usage_error "host $op takes one argument, the MR's number"
       host_n_ok "$1" ;;
+    risk-label)
+      [ "$#" -eq 2 ] || usage_error "host risk-label takes two arguments, the MR's number and the level"
+      host_n_ok "$1"
+      risk_level "$2" ||
+        usage_error "host risk-label: not docs/tests, internal, schema, auth, infra or unclassified: $2" ;;
     search)
       [ "$#" -eq 1 ] && [ -n "$1" ] || usage_error "host search takes one argument, the text" ;;
     open)
@@ -5399,6 +5532,11 @@ cmd_host() {
       fi
       rm -rf "$hd"
       echo "note=ok"
+      return 0 ;;
+    risk-label:*)
+      host_risk_label "$1"
+      rm -rf "$hd"
+      echo "risk-label=ok $rl_label"
       return 0 ;;
   esac
   case $op in

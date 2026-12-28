@@ -733,7 +733,8 @@ standard (`reference-bead-standard.md`, "Claim, work, release, close").
     or a repo's command gate, costs only the note: skip it, do not retry it in another
     form, and say so in the hand-back, quoting the refusal's message. Where push options
     opened the MR, `/land-mr`'s note also carries its Evidence section, which then goes in
-    the hand-back instead.
+    the hand-back instead. The risk label `/land-mr` sets last, with `bead-loop host
+    risk-label`, is skipped the same way: the level is in the Evidence section too.
   - **Exception: the unpublished-ledger count.** Step 7 of `/land-work` counts what the
     ledger push left unpublished, with three read-only calls (`bd where --json`, `ls` and
     `dolt -C ... sql`) after `bd dolt push`. Step 7 of
@@ -2038,12 +2039,22 @@ stops it rather than being guessed. Decided 2026-10-01:
   tree, and one commit follows it. That satisfies a review fingerprint gate and a
   review-before-every-commit rule, such as the collaborator's project's, alike.
 - **Every MR carries a fixed Evidence section**: each acceptance criterion with how it was
-  verified, the gate, the review and its tree fingerprint, the doneness receipt, and a run
+  verified, the gate, the review and its tree fingerprint, the doneness receipt, the risk
+  level with the files that decided it, and a run
   record for a UI or behaviour change. The template is in the skill's step 6. It is written
   after the push, so it cannot move the reviewed tree, and it goes in the MR body, or in step
   7's note where push options opened the MR. A criterion marked `NOT VERIFIED` does not stop
   the landing. Decided 2026-12-27 by the owner: a written run record is enough proof for a UI
   change, and screenshots are optional, because the host adapter cannot attach images.
+- **Every MR carries one risk label**, the level `doneness risk` gives the branch, so it shows
+  in the list of open MRs: `risk: docs-tests`, `risk: internal`, `risk: schema`, `risk: auth`,
+  `risk: infra` or `risk: unclassified`. `bead-loop host risk-label <n> <level>` sets it, last in
+  step 7. It makes the label where the repo lacks it, removes any other of the six, and touches
+  no other label. A label that cannot be set is reported and never fails the landing. The level is
+  that of the commit that was landed: a later push does not refresh the label. Without a
+  `doneness` that has the command, the level is `unclassified`, with the reason. **Not run
+  against a live host** when it was written: its cases use stubs, and the flags were read from
+  the help of glab 1.141.0 and gh 2.108.0.
 - **The protocol file is its only source of values**, and a change to that file stops it:
   the work being landed cannot set its own target or push. `--protocol` counts only as the
   first argument, so bead text passed after it cannot name another file. The one exception
@@ -2066,16 +2077,17 @@ stops it rather than being guessed. Decided 2026-10-01:
   later ops would refuse after the push (from the adapter's review). Step 6
   opens with `host open` where the protocol says a push and then a create, and checks with
   `host list-for-branch`: one line, `state=opened`, `armed=n`, the protocol's target.
-  Step 7 records that line's `url=` on the bead and posts the review with `host note`. Push
-  options stay GitLab's, and on GitHub they stop it. On GitLab each call is the `glab` call
-  the skill made before; the gh commands and fields are in
+  Step 7 records that line's `url=` on the bead, posts the review with `host note` and sets the
+  risk label with `host risk-label`. Push
+  options stay GitLab's, and on GitHub they stop it. On GitLab each call but `risk-label`'s is the `glab` call
+  the skill made before; but for that op, the gh commands and fields are in
   `reference-commands.md`, "The host adapter's gh commands", read on gh 2.106.0. **Not run against a GitHub repo** by this change: no pull request
   has been opened through it, so the first GitHub landing is its first reading. The adapter
   refuses an origin off `gitlab.com` or `github.com`, so a self-hosted GitLab no longer
   passes step 6's check. Like `bead-loop unpublished`, it is found through the
   `~/.claude/skills/bead-loop` symlink, with no contract check: a checkout older than the
-  adapter answers `host` with a usage error, which step 0 stops on. The adapter's two
-  writes carry no `glab` word, so the home repo's land gate does not see them; neither
+  adapter answers `host` with a usage error, which step 0 stops on. The adapter's
+  writes carry no `glab` word, so the home repo's land gate does not see them; none
   merges or arms. `/bead-loop`'s own host calls now reach
   GitHub too ([the `/bead-loop` skill](#the-bead-loop-skill), "On a GitHub repo"), but
   neither skill had been run against a GitHub repo when this was written, and `/land-mr`'s

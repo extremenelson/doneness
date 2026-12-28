@@ -47,8 +47,8 @@ const (
 	// HarnessVersion pins the harness release a repository runs. No skill
 	// reads it, so it is not one of the keys of v:4.
 	HarnessVersion = "Harness version"
-	// RiskPaths maps globs to risk levels for `doneness risk`. No skill reads
-	// it either.
+	// RiskPaths maps globs to risk levels for `doneness risk`, which /land-mr
+	// runs. No skill reads the line itself.
 	RiskPaths = "Risk paths"
 	// ReviewBeforeCommit names the review that `doneness land hook` asks for
 	// before a commit. No skill reads it either.
