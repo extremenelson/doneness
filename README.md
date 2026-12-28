@@ -24,6 +24,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `doneness check` | Run the check from `.doneness.json` and record a receipt when it passes. |
 | `doneness status [<rev>]` | Is the working tree (or `<rev>`) proven? Never runs the check. |
 | `doneness hook` | The Claude Code Stop hook (installed by `adopt` and `new`; you don't run it by hand). |
+| `doneness handback` | A Claude Code SubagentStop hook that refuses, once, a stop that leaves work unlanded ([Hand-back hook](#hand-back-hook)). |
 | `doneness new [flags] <name>` | Scaffold a new Go project with the gate already wired in. |
 | `doneness leak <mode>` | Find text a private denylist forbids before it is published (see below). |
 | `doneness intake` | Open a bead from an alarm, failed deploy or error spike, or add a repeat to it ([`docs/signal-intake.md`](docs/signal-intake.md)). |
@@ -168,6 +169,20 @@ The Stop hook runs the gate on every stop. While it is red, the agent is sent
 back with the failure, the files the check changed, and the last 60 lines of
 output. After 3 red attempts in a session the stop is allowed but reported as
 **NOT DONE**, so a gate that cannot go green never traps the agent.
+
+### Hand-back hook
+
+`doneness handback` is a separate hook, for the SubagentStop event. Nothing
+registers it yet: `adopt` does not write it. It refuses a dispatched agent's stop
+(exit status 2, with what is left on stderr) when the agent's own worktree,
+`.claude/worktrees/agent-<agent_id>`, has uncommitted or untracked files, or
+commits that are on no remote ref. It says nothing in any other directory. It is a
+nudge, not a gate: the next stop goes through, and so does one it cannot check,
+with a one-line note.
+
+It looks only at the commits `HEAD` reaches, so it misses those on a branch the agent
+switched away from. It cannot tell who made a commit: a worktree cut from unpushed
+commits, or in a repository with no remote, is refused once for those too.
 
 ### What the guarantee covers
 
