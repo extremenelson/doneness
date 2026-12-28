@@ -58,14 +58,9 @@ func runUpgrade(args []string) error {
 	}
 	ctx, stop := signalContext(0)
 	defer stop()
-	root, err := repoRoot(ctx)
+	root, err := plainRoot(ctx, "upgrade")
 	if err != nil {
 		return err
-	}
-	// The root heeds GIT_DIR and GIT_WORK_TREE, which gitIn drops.
-	if top, err := gitIn(ctx, root, "rev-parse", "--path-format=absolute", "--show-toplevel"); err != nil || top != root {
-		fmt.Fprintf(os.Stderr, "upgrade: GIT_DIR or GIT_WORK_TREE makes %s a work tree that git does not find from there; unset them\n", root)
-		return exitCode(2)
 	}
 	if fl.NArg() == 1 && fl.Arg(0) == "" { // an unset shell variable, not a wish for the latest
 		fmt.Fprintln(os.Stderr, `upgrade: "" is not a release such as v1.2.3`)
@@ -76,6 +71,20 @@ func runUpgrade(args []string) error {
 		return exitCode(2)
 	}
 	return nil
+}
+
+// plainRoot is repoRoot for a command that runs git with gitIn, which drops
+// GIT_DIR and GIT_WORK_TREE. repoRoot heeds them, so the two must agree.
+func plainRoot(ctx context.Context, command string) (string, error) {
+	root, err := repoRoot(ctx)
+	if err != nil {
+		return "", err
+	}
+	if top, err := gitIn(ctx, root, "rev-parse", "--path-format=absolute", "--show-toplevel"); err != nil || top != root {
+		fmt.Fprintf(os.Stderr, "%s: GIT_DIR or GIT_WORK_TREE makes %s a work tree that git does not find from there; unset them\n", command, root)
+		return "", exitCode(2)
+	}
+	return root, nil
 }
 
 var beadRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*-([A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)$`)
