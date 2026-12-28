@@ -731,7 +731,9 @@ standard (`reference-bead-standard.md`, "Claim, work, release, close").
     `bd dolt push`. By then the MR is open and the ledger published,
     so a refusal of that call or of a lookup that fills it, by the harness, the land gate
     or a repo's command gate, costs only the note: skip it, do not retry it in another
-    form, and say so in the hand-back, quoting the refusal's message.
+    form, and say so in the hand-back, quoting the refusal's message. Where push options
+    opened the MR, `/land-mr`'s note also carries its Evidence section, which then goes in
+    the hand-back instead.
   - **Exception: the unpublished-ledger count.** Step 7 of `/land-work` counts what the
     ledger push left unpublished, with three read-only calls (`bd where --json`, `ls` and
     `dolt -C ... sql`) after `bd dolt push`. Step 7 of
@@ -2032,6 +2034,13 @@ stops it rather than being guessed. Decided 2026-10-01:
 - **The review rule is fixed, not a field.** One review is the last thing to touch the
   tree, and one commit follows it. That satisfies a review fingerprint gate and a
   review-before-every-commit rule, such as the collaborator's project's, alike.
+- **Every MR carries a fixed Evidence section**: each acceptance criterion with how it was
+  verified, the gate, the review and its tree fingerprint, the doneness receipt, and a run
+  record for a UI or behaviour change. The template is in the skill's step 6. It is written
+  after the push, so it cannot move the reviewed tree, and it goes in the MR body, or in step
+  7's note where push options opened the MR. A criterion marked `NOT VERIFIED` does not stop
+  the landing. Decided 2026-12-27 by the owner: a written run record is enough proof for a UI
+  change, and screenshots are optional, because the host adapter cannot attach images.
 - **The protocol file is its only source of values**, and a change to that file stops it:
   the work being landed cannot set its own target or push. `--protocol` counts only as the
   first argument, so bead text passed after it cannot name another file. The one exception
