@@ -6,9 +6,10 @@
 #   skills/bead-prep/tests/bead-prep-tests
 #
 # Exit: 0 all cases passed, 1 at least one failed. The summary line ends the output.
-# Every case here is hermetic: `bd`, `bops` and `glab` are stubs that fail and leave a mark, so no
-# case touches the ledger or GitLab, and a case that reached one shows as a failure. A case that
-# needs a ledger puts a fake bd over scratch files ahead of the stubs for that run. The inputs
+# Every case here is hermetic: `bd`, `bops`, `glab` and `gh` are stubs that fail and leave a mark,
+# so no case touches the ledger, GitLab or GitHub, and a case that reached one shows as a failure.
+# A case that needs a ledger puts a fake bd over scratch files ahead of the stubs for that run, and
+# the host cases put a fake glab and gh there that print a fixture. The inputs
 # are small fixtures written below, shaped like `bd ready --json`, `git ls-files` and step 1.3's
 # pairs.tsv, with placeholder IDs.
 #
@@ -44,6 +45,9 @@
 #                 SKILL.md step 5's blocks and dep-review
 #   readback      rb/after-*.json, before-*.json and   an expected block per call
 #                 each write's file
+#   host          ho/answer through a fake glab or gh,           an expected line per case
+#                 bead-loop's host adapter and SKILL.md's
+#                 blocks in steps 0 and 3
 # A pass SKILL.md still carries inline is read out of SKILL.md and run as written, so a change
 # to its block is a change this suite sees. Step 2's signal projection has one case, for its
 # columns, not for which lines count as signals. The
@@ -105,11 +109,12 @@ fail() {
   printf '%s\n' "FAIL  $1" >&2
 }
 
-# bd, bops and glab stubs, first on PATH: each fails and leaves a mark, which the last case reads.
+# bd, bops, glab and gh stubs, first on PATH: each fails and leaves a mark, which the last case
+# reads.
 stubs=$work/stubs
 mkdir "$stubs"
 marks=$work/marks
-for t in bd bops glab; do
+for t in bd bops glab gh; do
   printf '#!/bin/sh\necho "%s" >>"%s"\nexit 99\n' "$t" "$marks" >"$stubs/$t"
   chmod +x "$stubs/$t"
 done
@@ -118,7 +123,7 @@ export PATH
 # A scratch directory mounted noexec would send each call on to the real tool, so the suite stops
 # unless a stub is what PATH finds and can run. The later fake bds are under $work too, so on the
 # same mount.
-for t in bd bops glab; do
+for t in bd bops glab gh; do
   t_rc=0
   if [ "$(command -v "$t" || :)" = "$stubs/$t" ]; then "$stubs/$t" 2>/dev/null || t_rc=$?; fi
   if [ "$t_rc" != 99 ]; then
@@ -164,7 +169,7 @@ run_bp help
 if [ "$rc" = 0 ] && [ ! -s "$err" ] && grep -q '^usage: bead-prep' "$out"; then pass
 else fail "help: want exit 0 and usage on stdout, got $rc"; fi
 run_bp version
-expect "version prints the contract" 0 "contract=12" ""
+expect "version prints the contract" 0 "contract=13" ""
 run_bp version extra
 if [ "$rc" = 2 ]; then pass; else fail "version with an argument: want exit 2, got $rc"; fi
 run_bp footprint a b
@@ -1367,19 +1372,25 @@ else fail "SKILL.md step 2's size check over an error object: [$sz_cmd] $(sh "$s
 # The fixture:
 #   sa-tab   a description line with a tab and a comment line with a CR, both signals
 #   sa-none  no signal line: a count of 0 and an empty third field
+#   sa-hosts work that names either host is a signal, and a Go import path or a pull request
+#            URL, which only holds github.com/, is not, nor is a .github/ path
 sa=$work/sa
 mkdir "$sa"
 printf '%s\n' '[
   {"id": "sa-tab", "description": "The owner\tdecides.\nPlain line.",
    "comments": [{"text": "Owner:\rnote"}]},
-  {"id": "sa-none", "description": "Plain."}
+  {"id": "sa-none", "description": "Plain."},
+  {"id": "sa-hosts",
+   "description": "See what GitLab answers.\nSee what GitHub answers.\nCall gh api.\nImport github.com/example-org/x.\nPR: https://github.com/example-org/x/pull/3\nPOST to api.github.com/repos.\nEdit .github/workflows/ci.yml."}
 ]' >"$sa/shown.json"
 skill_block "$s2" 3 "$work/saraw.sh"
 lit_all "$work/saraw.sh" "$work/signals.sh" '<d>' "$sa"
 sa_rc=0
 sh "$work/signals.sh" 2>"$sa/err" || sa_rc=$?
 printf '%s\n' "sa-tab${tab}2${tab}comment: Owner: note || The owner decides." \
-  "sa-none${tab}0${tab}" >"$sa/want.tsv"
+  "sa-none${tab}0${tab}" \
+  "sa-hosts${tab}4${tab}See what GitLab answers. || See what GitHub answers. || Call gh api. || POST to api.github.com/repos." \
+  >"$sa/want.tsv"
 if grep -q 'signals.tsv' "$work/signals.sh" && [ "$sa_rc" = 0 ] && [ ! -s "$sa/err" ] &&
    cmp -s "$sa/signals.tsv" "$sa/want.tsv"; then pass
 else
@@ -3996,6 +4007,9 @@ fi
 #   nj-musts      done lines negated by must, still, yet, cannot and no do not count: -
 #   nj-alt1..3    too complex to verify, permission was denied and harness denied are each
 #                 a harness refusal on their own: stale
+#   nj-pull       a GitHub pull request's URL counts as a !<n>, negations before and after it
+#                 included, though the URL itself holds a colon and full stops: close, 1 line
+#   nj-upstream   a reason line that links a pull request stays the reason: stale
 # shellcheck disable=SC1112  # nj-cant's curly apostrophes are the case's data
 printf '%s\n' '[
   {"id": "nj-mix", "priority": 1, "status": "open", "title": "t",
@@ -4054,7 +4068,13 @@ printf '%s\n' '[
    "notes": "Released 2026-11-01: the push permission was denied", "comments": []},
   {"id": "nj-alt3", "priority": 2, "status": "open", "title": "t", "notes": "",
    "comments": [{"created_at": "2026-11-01T00:00:00Z", "author": "a",
-                 "text": "loop-run:r2 released: the harness denied the push"}]}
+                 "text": "loop-run:r2 released: the harness denied the push"}]},
+  {"id": "nj-pull", "priority": 2, "status": "open", "title": "t",
+   "notes": "Triage 2026-11-01: labelled not-slingable as an operator task.\nUntil https://github.com/example-org/x/pull/45 is merged, it waits.\nLanded in https://github.com/example-org/x/pull/46.",
+   "comments": []},
+  {"id": "nj-upstream", "priority": 2, "status": "open", "title": "t",
+   "notes": "not-slingable: the harness refused it, see https://github.com/example-org/up/pull/5",
+   "comments": []}
 ]' >"$nj/not-slingable-shown.json"
 printf '%s\n' \
   "nj-mix${tab}P1${tab}open${tab}t${tab}close+stale${tab}note${tab}Released 2026-10-01: the harness refused a commit${tab}1${tab}comment: merged in !40" \
@@ -4074,7 +4094,9 @@ printf '%s\n' \
   "nj-musts${tab}P2${tab}open${tab}t${tab}-${tab}note${tab}Triage 2026-11-01: labelled not-slingable as an operator task.${tab}0${tab}-" \
   "nj-alt1${tab}P2${tab}open${tab}t${tab}stale${tab}note${tab}Released 2026-11-01: too complex to verify${tab}0${tab}-" \
   "nj-alt2${tab}P2${tab}open${tab}t${tab}stale${tab}note${tab}Released 2026-11-01: the push permission was denied${tab}0${tab}-" \
-  "nj-alt3${tab}P2${tab}open${tab}t${tab}stale${tab}comment by a 2026-11-01${tab}loop-run:r2 released: the harness denied the push${tab}0${tab}-" >"$nj/want2.tsv"
+  "nj-alt3${tab}P2${tab}open${tab}t${tab}stale${tab}comment by a 2026-11-01${tab}loop-run:r2 released: the harness denied the push${tab}0${tab}-" \
+  "nj-pull${tab}P2${tab}open${tab}t${tab}close${tab}note${tab}Triage 2026-11-01: labelled not-slingable as an operator task.${tab}1${tab}Landed in https://github.com/example-org/x/pull/46." \
+  "nj-upstream${tab}P2${tab}open${tab}t${tab}stale${tab}note${tab}not-slingable: the harness refused it, see https://github.com/example-org/up/pull/5${tab}0${tab}-" >"$nj/want2.tsv"
 rc=0
 sh "$work/nj-project.sh" >"$out" 2>"$err" || rc=$?
 if [ "$rc" = 0 ] && [ ! -s "$err" ] && cmp -s "$nj/want2.tsv" "$nj/not-slingable.tsv"; then pass
@@ -4881,6 +4903,260 @@ for g in 'Then the **stale claims** and the **lapsed deferrals** (step 1.5)' \
   if grep -qF -- "$g" "$st_j"; then pass
   else fail "SKILL.md lost a step 1.5 line: [$g]"; fi
 done
+
+# ---- the host: step 0's login and step 3's close check, on GitLab and on GitHub ---------------
+# SKILL.md's blocks, read out as written and run in a scratch clone whose origin is each host,
+# through the real host adapter in skills/bead-loop/bin/bead-loop, with glab and gh one shim that
+# logs its call, prints $HO/answer and exits $HO_RC. So these cases also fail when the adapter's
+# lines and close-check's reading of them drift apart. Every name, URL and sha is a placeholder.
+ho=$work/ho
+mkdir "$ho" "$ho/bin" "$ho/d" "$ho/gitlab" "$ho/github"
+# shellcheck disable=SC2016  # the shim's own text, expanded when it runs
+printf '%s\n' '#!/bin/sh' 'echo "${0##*/} $*" >>"$HO/calls"' 'cat "$HO/answer"' 'exit "$HO_RC"' \
+  >"$ho/bin/glab"
+cp "$ho/bin/glab" "$ho/bin/gh"
+chmod +x "$ho/bin/glab" "$ho/bin/gh"
+: >"$ho/answer"
+# ho_in <host> <command...>: run a command in that host's scratch clone, the shims first on PATH.
+ho_rc=0
+ho_in() {
+  (repo=$ho/$1
+    shift
+    PATH=$ho/bin:$PATH HO=$ho HO_RC=$ho_rc
+    export PATH HO HO_RC
+    in_repo "$@")
+}
+if ho_in gitlab git init -q && ho_in github git init -q &&
+   ho_in gitlab git remote add origin https://gitlab.com/example-group/example-proj.git &&
+   ho_in github git remote add origin git@github.com:example-org/example-repo.git &&
+   [ "$(ho_in gitlab sh -c 'command -v glab')" = "$ho/bin/glab" ] &&
+   [ "$(ho_in github sh -c 'command -v gh')" = "$ho/bin/gh" ]
+then pass
+else fail "the host cases' scratch clones were not built"; fi
+
+# ho_block <section file> <text> <name>: the section's block holding <text>, with the paths filled
+# in, into $ho/<name>.raw; ho_run fills in the rest.
+s3b=$work/step3-close
+sed -n '/^## 3\. Pass B/,/^### Suspects/p' "$skill" >"$s3b"
+ho_block() {
+  block_with "$1" "$2" "$ho/b1"
+  lit_all "$ho/b1" "$ho/b2" '<bl>' "$root/skills/bead-loop"
+  lit_all "$ho/b2" "$ho/b3" '<bp>/bin/bead-prep' "$suite_bp"
+  lit_all "$ho/b3" "$ho/$3.raw" '<d>' "$ho/d"
+  [ -s "$ho/$3.raw" ] || fail "SKILL.md: no block holds $2"
+}
+ho_block "$s0" "<protocol file>' detect" detect
+ho_block "$s0" "<protocol file>' auth" auth
+ho_block "$s3b" "bin/bead-prep' close-ref" ref
+ho_block "$s3b" "<protocol file>' text '<n>'" text
+ho_block "$s3b" "bin/bead-prep' close-check" check
+# ho_run <host> <name> <n>: run one block on that host, about bead ho-1 and default branch main.
+ho_run() {
+  lit_all "$ho/$2.raw" "$ho/b1" '<host>' "$1"
+  lit_all "$ho/b1" "$ho/b2" '<protocol file>' "$ho/protocol-$1.md"
+  lit_all "$ho/b2" "$ho/b3" '<default>' main
+  lit_all "$ho/b3" "$ho/b4" '<id>' ho-1
+  lit_all "$ho/b4" "$ho/$2.sh" '<n>' "$3"
+  rc=0
+  ho_in "$1" sh "$ho/$2.sh" >"$out" 2>"$err" || rc=$?
+}
+ho_calls() { cat "$ho/calls" 2>/dev/null || :; }
+
+# The login check: detect names the host and asks none; auth asks that host's CLI alone.
+for h in gitlab github; do
+  printf '%s\n' "- **Host:** $h" >"$ho/protocol-$h.md"
+  case $h in gitlab) cli=glab ;; *) cli=gh ;; esac
+  rm -f "$ho/calls"
+  ho_run "$h" detect -
+  expect "step 0's host on $h" 0 "host=$h" ""
+  if [ -z "$(ho_calls)" ]; then pass; else fail "step 0's host on $h asked the host: $(ho_calls)"; fi
+  ho_run "$h" auth -
+  expect "step 0's login on $h" 0 "auth=ok" ""
+  if [ "$(ho_calls)" = "$cli auth status --hostname $h.com" ]; then pass
+  else fail "step 0's login on $h: want one $cli auth status, got $(ho_calls)"; fi
+  ho_rc=1
+  ho_run "$h" auth -
+  expect "step 0's login on $h, logged out" 0 "auth=failed rc=1" ""
+  ho_rc=0
+done
+
+ho_m=$(printf '%040d' 0 | tr 0 b) # the merge commit
+ho_h=$(printf '%040d' 0 | tr 0 a) # the head
+gl_ref=https://gitlab.com/example-group/example-proj/-/merge_requests/12
+gh_ref=https://github.com/example-org/example-repo/pull/12
+# ho_mr <host> <opened|merged|closed> <target> <branch> <title> <body>: the CLI's answer for 12.
+ho_mr() {
+  jq -n --arg h "$1" --arg s "$2" --arg t "$3" --arg b "$4" --arg ti "$5" --arg bo "$6" \
+    --arg m "$ho_m" --arg hd "$ho_h" --arg gl "$gl_ref" --arg gh "$gh_ref" '
+    if $h == "gitlab" then
+      {iid: 12, state: $s, source_branch: $b, target_branch: $t, sha: $hd, web_url: $gl, title: $ti,
+       description: $bo, merge_commit_sha: (if $s == "merged" then $m else null end),
+       squash_commit_sha: null, draft: false, has_conflicts: false, merge_when_pipeline_succeeds: false}
+    else
+      {number: 12, state: ({opened: "OPEN", merged: "MERGED", closed: "CLOSED"}[$s]), headRefName: $b,
+       baseRefName: $t, headRefOid: $hd, url: $gh, title: $ti, body: $bo,
+       mergeCommit: (if $s == "merged" then {oid: $m} else null end), isDraft: false,
+       mergeable: "UNKNOWN", autoMergeRequest: null} end' >"$ho/answer"
+}
+# ho_close <host> <reference>: step 3 as written: the reference, then, only where it is ok, the
+# host's read and the check. $out is the last call's; $ho/calls is what the host was asked.
+ho_close() {
+  rm -f "$ho/calls" "$ho/d/mr-ho-1.txt"
+  printf '%s\n' "$2" >"$ho/d/ref-ho-1.txt"
+  ho_run "$1" ref -
+  case $(cat "$out") in "ok$tab"*) ;; *) return 0 ;; esac
+  ho_n=$(cut -f 2 "$out")
+  ho_run "$1" text "$ho_n"
+  ho_run "$1" check "$ho_n"
+}
+for h in gitlab github; do
+  case $h in
+    gitlab) good=!12; url=$gl_ref; cite=!12; view="glab mr view 12 -R gitlab.com/example-group/example-proj " ;;
+    *) good=$gh_ref; url=$gh_ref; cite=$gh_ref; view="gh pr view 12 -R github.com/example-org/example-repo " ;;
+  esac
+  ho_ok="ho-1${tab}confirmed${tab}$cite${tab}bbbbbbb${tab}ho-1${tab}"
+  ho_mr "$h" merged main feat/x "fix it (ho-1)" "why"
+  ho_close "$h" "$good"
+  expect "step 3 on $h: a merged MR whose title names the bead" 0 "${ho_ok}fix it (ho-1)" ""
+  case $(ho_calls) in
+    "$view"*) if [ "$(ho_calls | wc -l | tr -d ' ')" = 1 ]; then pass
+              else fail "step 3 on $h asked the host more than once: $(ho_calls)"; fi ;;
+    *) fail "step 3 on $h: want $view, got $(ho_calls)" ;;
+  esac
+  ho_close "$h" "$url"
+  expect "step 3 on $h: the full URL as the reference" 0 "${ho_ok}fix it (ho-1)" ""
+  ho_mr "$h" merged main feat/x t "line one
+
+Closes ho-1."
+  ho_close "$h" "$good"
+  expect "step 3 on $h: a body that names the bead" 0 "${ho_ok}t" ""
+  ho_mr "$h" merged main fix/ho-1 t ""
+  ho_close "$h" "$good"
+  expect "step 3 on $h: a branch that names the bead" 0 "${ho_ok}t" ""
+  for s in opened closed; do
+    ho_mr "$h" "$s" main feat/x "fix it (ho-1)" ""
+    ho_close "$h" "$good"
+    expect "step 3 on $h: an MR that is $s" 0 "ho-1${tab}refused${tab}not merged: $s" ""
+  done
+  ho_mr "$h" merged release feat/x "fix it (ho-1)" ""
+  ho_close "$h" "$good"
+  expect "step 3 on $h: another target branch" 0 \
+    "ho-1${tab}refused${tab}not into the default branch: release" ""
+  # A longer ID that starts or ends with this one is another bead's.
+  ho_mr "$h" merged main fix/ho-1a "fix it (ho-1.2)" "ho-12, x-ho-1, ho-1-b, ho-1_b, ho-1B, x_ho-1, Xho-1"
+  ho_close "$h" "$good"
+  expect "step 3 on $h: an MR that names only other beads" 0 \
+    "ho-1${tab}refused${tab}does not name ho-1" ""
+  ho_mr "$h" opened release feat/x t ""
+  ho_close "$h" "$good"
+  expect "step 3 on $h: every failed condition is printed" 0 "ho-1${tab}refused${tab}not merged: opened
+ho-1${tab}refused${tab}not into the default branch: release
+ho-1${tab}refused${tab}does not name ho-1" ""
+  # A host that does not answer is no check, never a confirmed or a refused bead.
+  ho_mr "$h" merged main feat/x "fix it (ho-1)" ""
+  ho_rc=1
+  ho_close "$h" "$good"
+  ho_rc=0
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] && grep -q '^close-check did NOT run: ' "$err"; then pass
+  else fail "step 3 on $h, the host failing: want exit 1 and no verdict, got $rc: $(cat "$out" "$err")"; fi
+done
+# A merged pull request with no merge commit has no landed sha to cite: its head, which a squash
+# or a rebase leaves off the default branch, is not printed as one.
+ho_mr github merged main feat/x "fix it (ho-1)" ""
+jq '.mergeCommit = null' "$ho/answer" >"$ho/answer.new" && mv -f "$ho/answer.new" "$ho/answer"
+ho_close github "$gh_ref"
+expect "step 3 on github: no merge commit" 0 "ho-1${tab}refused${tab}no landed commit" ""
+# A character that reorders the text a person reads prints as a space in a refusal.
+ho_close github "$(printf 'a\342\200\256b')"
+expect "step 3 on github: a bidi mark in the reference" 0 \
+  "refused${tab}not a reference on github: a b" ""
+# GitHub reads an owner and a repository in any letter case.
+ho_mr github merged main feat/x "fix it (ho-1)" ""
+ho_close github https://github.com/Example-Org/example-repo/pull/12
+expect "step 3 on github: a URL in another letter case" 0 \
+  "ho-1${tab}confirmed${tab}$gh_ref${tab}bbbbbbb${tab}ho-1${tab}fix it (ho-1)" ""
+
+# What is no reference is refused before the host is asked: on GitHub every bare number, since it
+# could name an issue; on either host another project's, more than one, and a URL that goes on.
+for c in "github|#12" "github|!12" "github|12" "github|example-org/example-repo#12" \
+         "github|$gl_ref" "github|$gh_ref/files" "github|http://github.com/example-org/example-repo/pull/12" \
+         "github|see $gh_ref" "gitlab|#12" "gitlab|12" "gitlab|!0" "gitlab|other-repo!12" \
+         "gitlab|$gh_ref" "gitlab|!12 !13" "gitlab|"; do
+  h=${c%%|*}
+  ho_close "$h" "${c#*|}"
+  case $(cat "$out") in
+    "refused${tab}not a reference on $h: "*) if [ "$rc" = 0 ] && [ -z "$(ho_calls)" ]; then pass
+      else fail "step 3 on $h, reference [${c#*|}]: status $rc, the host asked: $(ho_calls)"; fi ;;
+    *) fail "step 3 on $h, reference [${c#*|}]: want a refusal, got $(cat "$out" "$err")" ;;
+  esac
+done
+# Another repository's URL holds the same number: the host is asked for this repository's 12, whose
+# URL is not the reference.
+for c in "github|https://github.com/example-org/other/pull/12" \
+         "gitlab|https://gitlab.com/example-group/other/-/merge_requests/12"; do
+  h=${c%%|*}
+  ho_mr "$h" merged main feat/x "fix it (ho-1)" ""
+  ho_close "$h" "${c#*|}"
+  case $h in gitlab) url=$gl_ref ;; *) url=$gh_ref ;; esac
+  expect "step 3 on $h: another repository's URL" 0 \
+    "ho-1${tab}refused${tab}the reference is not the URL the host gives, $url" ""
+done
+
+# close-check alone: the bead the work was folded into, then the inputs that are no check.
+ho_mr github merged main feat/x "the other one (ho-9)" "body"
+ho_close github "$gh_ref"
+expect "close-check: only the folded-into bead is named" 0 "ho-1${tab}refused${tab}does not name ho-1" ""
+run_bp close-check github main "$ho/d/ref-ho-1.txt" "$ho/d/mr-ho-1.txt" ho-1 ho-9
+expect "close-check: the folded-into bead's ID" 0 \
+  "ho-1${tab}confirmed${tab}$gh_ref${tab}bbbbbbb${tab}ho-9${tab}the other one (ho-9)" ""
+run_bp close-check github main "$ho/d/ref-ho-1.txt" "$ho/d/mr-ho-1.txt" ho-1 ho-8
+expect "close-check: neither ID is named" 0 "ho-1${tab}refused${tab}does not name ho-1 or ho-8" ""
+cp "$ho/d/mr-ho-1.txt" "$ho/mr-whole"
+sed '$d' "$ho/mr-whole" >"$ho/mr-short"
+sed 's/^mr=12 /mr=13 /' "$ho/mr-whole" >"$ho/mr-other"
+sed 's/^body: /BODY: /' "$ho/mr-whole" >"$ho/mr-body"
+: >"$ho/mr-empty"
+for f in short other body empty absent; do
+  run_bp close-check github main "$ho/d/ref-ho-1.txt" "$ho/mr-$f" ho-1
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] && grep -q '^close-check did NOT run: ' "$err"; then pass
+  else fail "close-check of the $f MR file: want exit 1 and no verdict, got $rc: $(cat "$out" "$err")"; fi
+done
+run_bp close-ref github "$ho/no-such-ref"
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && grep -q '^close-ref did NOT run: ' "$err"; then pass
+else fail "close-ref with no file: want exit 1 and no verdict, got $rc"; fi
+for c in "close-ref" "close-ref gitea $ho/d/ref-ho-1.txt" "close-check github main a b" \
+         "close-check gitea main a b ho-1" "close-check github main a b bad/id" \
+         "close-check github main a b ho-1 bad/id" "close-check github '' a b ho-1"; do
+  eval "run_bp $c"
+  if [ "$rc" = 2 ] && [ ! -s "$out" ]; then pass
+  else fail "$c: want exit 2, got $rc"; fi
+done
+
+# Each condition dropped from a copy confirms the MR that condition refuses.
+# ho_breaks <copy> <from> <to> <state> <target> <title> <what>
+ho_breaks() {
+  break_copy "$1" "$2" "$3" || return 0
+  ho_mr github "$4" "$5" feat/x "$6" ""
+  ho_close github "$gh_ref"
+  run_with "$work/$1" close-check github main "$ho/d/ref-ho-1.txt" "$ho/d/mr-ho-1.txt" ho-1
+  if [ "$rc" = 0 ] && grep -q "^ho-1${tab}confirmed${tab}" "$out"; then pass
+  else fail "$7: a copy without that condition still refuses, so the case pins nothing: $(cat "$out" "$err")"; fi
+}
+# shellcheck disable=SC2016  # jq's text, not the shell's
+{
+  ho_breaks cc-state 'if $m.state != "merged"' 'if false' opened main "fix it (ho-1)" "the merged condition"
+  ho_breaks cc-target 'if $m.target != $default' 'if false' merged release "fix it (ho-1)" "the target condition"
+  ho_breaks cc-whole '(?![A-Za-z0-9_-]|\\.[0-9])' '' merged main "fix it (ho-1.2)" "the whole-ID condition"
+}
+
+# The adapter is the only way to either host: no command of glab's or gh's in SKILL.md, outside
+# the projection that looks for those words in bead text, and neither name in the script's code.
+if grep -vF '  def sig: ' "$skill" | grep -nE '\b(glab|gh) (api|auth|issue|mr|pr|release|repo)\b' >"$ho/direct"
+then fail "SKILL.md names a direct host call: $(cat "$ho/direct")"
+else pass; fi
+if grep -vE '^[[:space:]]*#' "$suite_bp" | grep -nE '\b(glab|gh)\b' >"$ho/direct"
+then fail "the script names a host CLI: $(cat "$ho/direct")"
+else pass; fi
 
 # ---- this suite's own exit status -------------------------------------------------------------
 # macOS /bin/sh is bash 3.2. After a `set -u` abort it runs the EXIT trap with $? reading 0, the
