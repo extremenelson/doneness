@@ -1,6 +1,6 @@
 #!/bin/sh
 # Part 6 of skills/bead-loop/tests/bead-loop-tests: the host adapter's cases, `bead-loop host`
-# and its eight ops on GitLab and on GitHub, and the loop's
+# and its nine ops on GitLab and on GitHub, and the loop's
 # own reads on GitHub, stale, merge-read, closed-mrs, handback-mrs and arm-mr.
 # That file sources it and holds the setup, the common helpers and the summary. A part may read
 # helpers and values that any earlier part sets, as its declaration line below shows, so the six
@@ -108,7 +108,7 @@ host_origin "$gl_origin"
 for c in "" "frob" "--protocol" "--protocol ''" "detect x" "auth x" "list-for-branch" \
          "list-for-branch ''" "list-for-branch -x" "list-for-branch 'a b'" "list-for-branch a..b" \
          "list-for-branch a b" "view" "view '#5'" "view 0" "view 07" "view abc" "view 5 6" \
-         "landed-sha" "landed-sha '#5'" "note" "note x" "search" "search ''" "search a b" \
+         "text" "text '#5'" "text 5 6" "landed-sha" "landed-sha '#5'" "note" "note x" "search" "search ''" "search a b" \
          "open" "open --target master --title t" \
          "open --target master --title '' --body-file /dev/null" \
          "open --target '' --title t --body-file /dev/null" \
@@ -559,6 +559,46 @@ run_host 0 'null' '' landed-sha 14
 if [ "$rc" = 1 ] && [ ! -s "$out" ]; then pass
 else fail "host landed-sha on github: a null answer must not run: got $rc, $(cat "$out")"; fi
 
+# text: view's line, then the title and the body, each body line behind `body: `, so no line of
+# either can pass for one of the op's own. A CRLF ends a line as a newline does, one last newline
+# adds no line, and every other control byte and each backslash prints as ?.
+# host_text <object> <title field's JSON> <body field's name> <its JSON>: the object with both.
+host_text() { printf '%s' "$1" | jq -c --argjson t "$2" --arg k "$3" --argjson b "$4" '. + {title: $t, ($k): $b}'; }
+ht_title='"fix(x): a\nmr=99 state=merged (t-a1)"'
+ht_body='"First (t-a1)\r\n\r\ntitle=forged\nbody=0\na\\b\tc\u001b[2K\u202ed\n"'
+ht_want=$(lines "title=fix(x): a?mr=99 state=merged (t-a1)" "body=5" "body: First (t-a1)" "body: " \
+  "body: title=forged" "body: body=0" "body: a?b?c?[2K?d")
+host_origin "$gl_origin"
+run_host 0 "$(host_text "$gl7" "$ht_title" description "$ht_body")" '' text 7
+expect "host text on gitlab: the title and body, cleaned" 0 "$(lines "$gl_line7" "$ht_want")" ""
+expect_calls "host text on gitlab: view's call" "<glab><mr><view><7><-R><$gl_r><-F><json>"
+run_host 0 "$(host_text "$gl7" '"t"' description null)" '' text 7
+expect "host text on gitlab: no description is no body lines" 0 "$(lines "$gl_line7" "title=t" "body=0")" ""
+run_host 1 '' '404 Not Found' text 8
+expect "host text on gitlab: glab failing does not run" 1 "" \
+  "$(lines "glab mr view: 404 Not Found" "host text did NOT run: glab mr view exited 1")"
+# An answer with no title or no body field is not an empty one: it does not run.
+for c in "$gl7" "$(host_text "$gl7" null description '"b"')" "$(host_text "$gl7" '"t"' other '"b"')" \
+         "$(host_text "$gl7" '"t"' description 5)" "$(host_text "$gl9" '"t"' description '"b"')"; do
+  run_host 0 "$c" '' text 7
+  if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+     [ "$(tail -1 "$err")" = "host text did NOT run: glab mr view's answer did not parse" ]; then pass
+  else fail "host text on gitlab: $c must not run: got $rc, $(cat "$out")"; fi
+done
+host_origin "$gh_origin"
+run_host 0 "$(host_text "$gh12" "$ht_title" body "$ht_body")" '' text 12
+expect "host text on github: the title and body, cleaned" 0 "$(lines "$gh_line12" "$ht_want")" ""
+expect_calls "host text on github: gh's call, with title and body" \
+  "<gh><pr><view><12><-R><$gh_r><--json><$gh_fields,title,body>"
+run_host 0 "$(host_text "$gh12" '"t"' body '""')" '' text 12
+expect "host text on github: an empty body is no body lines" 0 "$(lines "$gh_line12" "title=t" "body=0")" ""
+run_host 0 "$(host_text "$gh12" '"t"' description '"b"')" '' text 12
+if [ "$rc" = 1 ] && [ ! -s "$out" ]; then pass
+else fail "host text on github: an answer with no body field must not run: got $rc, $(cat "$out")"; fi
+run_host 1 '' 'HTTP 502' text 12
+expect "host text on github: gh failing does not run" 1 "" \
+  "$(lines "gh pr view: HTTP 502" "host text did NOT run: gh pr view exited 1")"
+
 # No op merges, arms or drafts: every call above is pinned word for word, so a merge, an
 # --auto-merge, a --draft or a merge-when-pipeline-succeeds word added to one fails its case.
 
@@ -787,12 +827,72 @@ run_gl "$ghh" '' handback-mrs feat/x-a1
 expect "handback-mrs on github: an empty gh answer did not run" 1 \
   "mrs=bad: gh pr list did NOT run, exit 1" "gh pr list: gh exited 0 with an empty answer"
 
-# SKILL.md routes step 0 and the sweep through the adapter, and says auto-merge is off on GitHub.
+# Every glab and gh call sits in the script's adapter section, between its two marker lines.
+# host_strays <script>: prints each line outside the section that names glab or gh as a word and
+# is not a whole-line comment, or that uses one of the names loop_host sets ($lh_cli, $lh_list,
+# $lh_view) as a command could: outside double quotes, or as a whole quoted word with another
+# word after it, jq's `--arg cli "$lh_cli"` aside. Non-zero when it printed one, or when the
+# script does not hold each marker once, in order. A message out there takes its host word from
+# those names, so any mention of glab or gh is a stray, call or text. A name inside a longer
+# quoted string is read as a message, so one handed to eval or sh -c is not seen.
+host_strays() {
+  awk '
+    function runs(l,   q, pre) {
+      gsub(/--arg cli "[$]lh_cli"/, "", l)
+      if (l ~ /"[$][{]?lh_(cli|list|view)[}]?"[[:space:]]+[^>&|;#[:space:]]/) return 1
+      q = 0
+      while (match(l, /[$][{]?lh_(cli|list|view)/)) {
+        pre = substr(l, 1, RSTART - 1)
+        l = substr(l, RSTART + RLENGTH)
+        q += gsub(/"/, "", pre)
+        if (q % 2 == 0) return 1
+      }
+      return 0
+    }
+    /^# ---- the host adapter -/ { opens++; if (closes) bad = 1; inside = 1; next }
+    /^# ---- end of the host adapter -/ { closes++; if (!inside) bad = 1; inside = 0; next }
+    inside || /^[[:space:]]*#/ { next }
+    /(^|[^A-Za-z0-9_])(glab|gh)([^A-Za-z0-9_]|$)/ || runs($0) { print FNR ": " $0; bad = 1 }
+    END { if (opens != 1 || closes != 1) { print "the adapter markers are not there once each"; bad = 1 }
+          exit bad }' "$1"
+}
+if strays=$(host_strays "$bl"); then pass
+else fail "the script names glab or gh outside its host adapter section: $strays"; fi
+# The check itself: a call added above or below the section is a stray, and so is a script whose
+# end marker is gone; a comment naming one is not.
+# shellcheck disable=SC2016  # each is a line of shell text, added to a copy and never run
+for c in 'glab mr view 5' '  x=$(gh pr list)' 'timeout 5 glab mr list' 'if ! "$lh_cli" mr list; then' \
+         'exec gh pr view 5' 'true && $lh_view 5' '  github) $lh_cli mr list ;;' '{ $lh_list; }' \
+         'timeout 5 $lh_cli mr list' 'timeout 5 "${lh_cli}" mr list' 'echo "$id" && ${lh_view} 5'; do
+  { sed '/^# ---- the host adapter -/,$d' "$bl"; printf '%s\n' "$c"
+    sed -n '/^# ---- the host adapter -/,$p' "$bl"; } >"$work/stray-above"
+  { cat "$bl"; printf '%s\n' "$c"; } >"$work/stray-below"
+  for f in "$work/stray-above" "$work/stray-below"; do
+    if s=$(host_strays "$f"); then fail "a stray host call in ${f##*/} passes the check: $c"
+    elif [ "$(printf '%s\n' "$s" | sed 's/^[0-9]*: //')" = "$c" ]; then pass
+    else fail "the stray check on ${f##*/}: want only '$c', got: $s"; fi
+  done
+done
+{ cat "$bl"; printf '%s\n' '# glab mr view, in a comment'; } >"$work/stray-below"
+if host_strays "$work/stray-below" >/dev/null; then pass
+else fail "a comment naming glab outside the adapter section is read as a call"; fi
+sed '/^# ---- end of the host adapter -/d' "$bl" >"$work/stray-below"
+if host_strays "$work/stray-below" >/dev/null; then fail "a script with no end marker passes the stray check"
+else pass; fi
+
+# SKILL.md routes step 0, the read-back after arming and the sweep through the adapter, and says
+# auto-merge is off on GitHub. It holds no glab or gh view or list of a placeholder, quoted or
+# not, for the orchestrator to run; the one left describes merge-read's own lookup.
 if grep -q "bin/bead-loop' host --protocol '<protocol file>' auth" "$skill" &&
    grep -q "bin/bead-loop' host --protocol '<protocol file>' detect" "$skill" &&
    grep -q 'loop auto-merge: off (GitHub)' "$skill" &&
-   grep -q "bin/bead-loop' host view '<n>'" "$skill"; then pass
-else fail "SKILL.md does not call bead-loop host for step 0 and the sweep, or say auto-merge is off on GitHub"; fi
+   grep -q "bin/bead-loop' host view '<iid>'" "$skill" &&
+   grep -q "bin/bead-loop' host text '<iid>'" "$skill"; then pass
+else fail "SKILL.md does not call bead-loop host for step 0, the arming read-back and the sweep, or say auto-merge is off on GitHub"; fi
+# shellcheck disable=SC2016  # the backticks are markdown, matched literally
+if grep -nE "(glab mr|gh pr) (view|list) [\"']?<" "$skill" | grep -vF '`gh pr view <n>`, its drop line' >"$work/skill-host"
+then fail "SKILL.md tells the orchestrator to read an MR itself: $(cat "$work/skill-host")"
+else pass; fi
 # The agent definition's never-merge line, and the refused-review-note rule there and in step 5,
 # name GitHub's spellings.
 # shellcheck disable=SC2016  # the backticks are markdown, matched literally

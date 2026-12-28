@@ -149,9 +149,10 @@ usage: bead-loop <subcommand> [arguments]
                        nothing, and print branch=absent, deleted or kept <why>
   host [--protocol <file>] <op> [arguments]
                        the host adapter, GitLab or GitHub: detect, auth, list-for-branch
-                       <branch>, view <n>, search <text>, open --target <b> --title <t>
-                       --body-file <path>, note <n> (stdin) or landed-sha <n>; one mr= line
-                       per MR or pull request, whatever the host
+                       <branch>, view <n>, text <n>, search <text>, open --target <b>
+                       --title <t> --body-file <path>, note <n> (stdin) or landed-sha <n>;
+                       one mr= line per MR or pull request, whatever the host, and text
+                       adds its title= and body= lines
   help                 print this text
 
 Exit 0: a verdict, in the printed line. Exit 1: could not run. Exit 2: usage error.
@@ -188,7 +189,7 @@ EOF
 # reasons; 34: lint, and readback's unready; 35: agent-def, agent-rules and agent-prefs; 36: no
 # output changed, only the agent's rules, for the owner question; 37: handback's
 # review= line and review entry stop, runstate's review-unfinished tag, and the agent's rule for
-# the review field).
+# the review field; 38: host's text op, which the sweep reads).
 # Not raised for
 # runstate printing `-` for an assignee bd answers as an empty string: that column
 # printed blank before, and `-` is the form SKILL.md already reads. Nor for branch-matches
@@ -201,7 +202,7 @@ EOF
 # assignee that is only white space, for the empty string's reason. Nor for host's GitLab calls
 # naming origin's project with -R and auth naming gitlab.com: every line is as before,
 # and an origin path that is not <group>/<project> is a did-NOT-run line, never a verdict.
-CONTRACT=37
+CONTRACT=38
 
 # The labels that keep a bead from dispatch before any protocol adds its own: step 2's
 # candidate list excludes them and the read-back reports `label` for them. One list, so the two
@@ -956,19 +957,11 @@ cmd_stale() {
     failed="$failed worktree-list"
   fi
 
-  # A full page is checked after the loop below, so a match on it still prints. On GitHub
-  # (loop_host) the search is gh_mr's `gh pr list --search`,
-  # its answer in GitLab's field names, so the rest of this source reads both hosts alike.
+  # A full page is checked after the loop below, so a match on it still prints. loop_mr's
+  # answer is in GitLab's field names on either host, so the rest of this source reads both alike.
   loop_host
-  mr_cli=glab
-  [ "$lh" = gitlab ] || mr_cli=gh
-  if if [ "$lh" = github ]; then
-       gh_mr search "$id" "$d/mr" "$d/mr-list.err"
-     else
-       glab mr list --all --search "$id" --per-page "$MR_PAGE" -F json >"$d/mr" \
-         2>"$d/mr-list.err" </dev/null
-     fi &&
-     jq -r --arg id "$id" --arg cli "$mr_cli" "$JQ_CLEAN"'
+  if loop_mr search "$id" "$d/mr" "$d/mr-list.err" &&
+     jq -r --arg id "$id" --arg cli "$lh_cli" "$JQ_CLEAN"'
        ($id | gsub("\\."; "\\.")) as $re
        | if type == "array" then .[] else error("\($cli) did not answer with a list") end
        | if (.iid | type) == "number" then . else error("an MR in the list has no iid") end
@@ -1006,7 +999,7 @@ cmd_stale() {
     # The reason goes first, ahead of anything glab or grep wrote, because relay_err shows
     # only three lines.
     if [ "$mr_count" -ge "$MR_PAGE" ]; then
-      { echo "$mr_cli answered a full page of $MR_PAGE MRs, so the bead's own may be past it"
+      { echo "$lh_cli answered a full page of $MR_PAGE MRs, so the bead's own may be past it"
         cat "$d/mr-list.err"; } >"$d/mr-list.page" 2>/dev/null
       mv "$d/mr-list.page" "$d/mr-list.err" 2>/dev/null
       mr_ok=no
@@ -1155,56 +1148,17 @@ bd_fetch() {
 }
 
 # repo_fetch <dir> <bd list filter>...: merge-read's and closed-mrs' preamble.
-# Sets repo to this repository's web URL, from
-# `glab repo view`, its answer left in <dir>/repo, then runs bd_fetch. Non-zero when either
-# fails. When glab fails, its stderr, captured to <dir>/err, is relayed as merge-read's per-MR
-# lookups relay theirs, at most three lines prefixed `glab repo view: ` (relay_err), ahead of
-# the caller's did NOT run line. When
-# glab exits 0 but its answer is not one JSON object whose web_url mr_refs can match, an
-# https:// URL of printable ASCII with no space, no parenthesis and no trailing slash, the
-# line ahead of it is `glab repo view's answer has no web_url`, in place of jq's own error or
-# nothing, and bd is not asked. Any other web_url, or two
-# answers setting $repo to two lines, would fail every URL reference with nothing said, and a
-# NUL, which the command substitution drops, would name another repository. That line is jq's
-# exit 4 (no web_url passed) or 5 (an answer it could not parse or index), read on jq 1.8.2;
-# any other exit, a crash or a jq that would not start, is jq's failure, not the answer's, so
-# up to three of jq's stderr lines are relayed, prefixed `jq: `, then `glab repo view's answer
-# did NOT read: jq exited <n>`. jq off PATH is `jq is not on PATH`, before glab is asked. Read
-# as an answer with no web_url, any of the three would point
-# the operator at GitLab rather than at their PATH.
-# On GitHub (loop_host) no host is asked for it: repo is
-# `https://<gh_r>`, read off origin's URL as the host adapter reads it, and an origin whose path
-# is not <owner>/<repo> is that line on stderr, non-zero. mr_refs matches it in any letter case.
+# Sets repo to this repository's web URL, as the host adapter's loop_repo reads it, then runs
+# bd_fetch. Non-zero when either fails, loop_repo's lines ahead of the caller's did NOT run
+# line and bd not asked. jq off PATH is `jq is not on PATH`, before any host is asked: read as
+# an answer with no web_url, it would point the operator at GitLab rather than at their PATH.
 repo_fetch() {
   if ! command -v jq >/dev/null 2>&1; then
     echo "jq is not on PATH" >&2
     return 1
   fi
   loop_host
-  if [ "$lh" = github ]; then
-    gh_repo_ok || { printf '%s\n' "$gr_why" >&2; return 1; }
-    repo=https://$gh_r
-    bd_fetch "$@"
-    return
-  fi
-  if ! glab repo view -F json </dev/null >"$1/repo" 2>"$1/err"; then
-    relay_err 'glab repo view: ' "$1/err" || :
-    return 1
-  fi
-  rf_rc=0
-  repo=$(jq -ner '[inputs] | if length == 1 then .[0].web_url else empty end
-                  | select(type == "string" and test("\\Ahttps://[!-'"'"'*-~]*[!-'"'"'*-.0-~]\\z"))' \
-    "$1/repo" 2>"$1/jq.err") || rf_rc=$?
-  case $rf_rc in
-    0) ;;
-    4|5)
-      echo "glab repo view's answer has no web_url" >&2
-      return 1 ;;
-    *)
-      relay_err 'jq: ' "$1/jq.err" || :
-      echo "glab repo view's answer did NOT read: jq exited $rf_rc" >&2
-      return 1 ;;
-  esac
+  loop_repo "$1" || return 1
   bd_fetch "$@"
 }
 
@@ -1749,10 +1703,9 @@ cmd_merge_read() {
 # bead's lines told apart by <key>, its position in bd's answer. A bead stays open until one
 # of its MRs names it (a row) or a lookup fails (dropped, no fallback past it); a bead still
 # open when its lines end is dropped with every miss it had. Rows to stdout, drops to stderr.
-# On GitHub (repo_fetch set $lh) each lookup is gh_mr's `gh pr view`, the number the URL's last
+# On GitHub (repo_fetch set $lh) each lookup is loop_mr's `gh pr view`, the number the URL's last
 # part, and a drop line names `gh pr view`; the row's `!<n>` is then the pull request's number.
 mr_rows() {
-  if [ "$lh" = github ]; then mv_cli='gh pr view'; else mv_cli='glab mr view'; fi
   cur=
   open=no
   : >"$1/miss"
@@ -1764,17 +1717,11 @@ mr_rows() {
       : >"$1/miss"
     fi
     [ "$open" = yes ] || continue
-    if [ "$lh" = github ]; then
-      mv_rc=0
-      gh_mr view "${ref##*/}" "$1/mr" "$1/err" || mv_rc=$?
-    else
-      mv_rc=0
-      glab mr view "${ref#!}" -F json </dev/null >"$1/mr" 2>"$1/err" || mv_rc=$?
-    fi
-    if [ "$mv_rc" != 0 ]; then
+    if [ "$lh" = github ]; then mv_n=${ref##*/}; else mv_n=${ref#!}; fi
+    if ! loop_mr view "$mv_n" "$1/mr" "$1/err"; then
       cat "$1/miss" >&2; open=no
-      printf '%s %s: %s did NOT run\n' "$id" "$ref" "$mv_cli" >&2
-      relay_err "$mv_cli: " "$1/err"
+      printf '%s %s: %s did NOT run\n' "$id" "$ref" "$lh_view" >&2
+      relay_err "$lh_view: " "$1/err"
     # The id is the cleaned one from pairs. Every regular-expression metacharacter in it is
     # escaped, not only `.`, so the MR must name that text literally. bd_fetch passes
     # only IDs of a bead ID's shape, so `.` is the one that can occur; the rest is defence in
@@ -2284,25 +2231,16 @@ cmd_handback_mrs() {
   }
   rc=0
   loop_host
-  if [ "$lh" = github ]; then
-    hm_cli='gh pr list'
-    hm_who=gh
-    if refname_ok "$1"; then
-      gh_mr branch "$1" "$d/mrs" "$d/err" || rc=$?
-    else
-      rm -rf "$d"
-      echo "mrs=bad: the branch is not a branch name"
-      exit 1
-    fi
-  else
-    hm_cli='glab mr list'
-    hm_who=glab
-    glab mr list --all --source-branch "$1" -F json </dev/null >"$d/mrs" 2>"$d/err" || rc=$?
-  fi
-  if [ "$rc" != 0 ]; then
-    relay_err "$hm_cli: " "$d/err"
+  if [ "$lh" = github ] && ! refname_ok "$1"; then
     rm -rf "$d"
-    echo "mrs=bad: $hm_cli did NOT run, exit $rc"
+    echo "mrs=bad: the branch is not a branch name"
+    exit 1
+  fi
+  loop_mr branch "$1" "$d/mrs" "$d/err" || rc=$?
+  if [ "$rc" != 0 ]; then
+    relay_err "$lh_list: " "$d/err"
+    rm -rf "$d"
+    echo "mrs=bad: $lh_list did NOT run, exit $rc"
     exit 1
   fi
   if ! jq -s -r "$JQ_CLEAN"'
@@ -2331,7 +2269,7 @@ cmd_handback_mrs() {
     ' "$d/mrs" >"$d/out" 2>"$d/jqerr"; then
     sed -n '1,3p' "$d/jqerr" >&2
     rm -rf "$d"
-    echo "mrs=bad: $hm_who's answer is not a list of MRs"
+    echo "mrs=bad: $lh_cli's answer is not a list of MRs"
     exit 1
   fi
   ran=yes
@@ -3625,14 +3563,14 @@ cmd_arm_mr() {
     return 0
   fi
   d=$(mktemp -d "${TMPDIR:-/tmp}/armmr.XXXXXX") || {
-    echo "mr=glab mr view did NOT run for !$iid"
+    echo "mr=$lh_view did NOT run for !$iid"
     exit 1
   }
   gl=1
   if [ -n "$iid" ]; then
     gl=0
-    glab mr view "$iid" -F json </dev/null >"$d/mr" 2>"$d/err" || gl=$?
-    relay_err 'glab mr view: ' "$d/err" || :
+    loop_mr view "$iid" "$d/mr" "$d/err" || gl=$?
+    relay_err "$lh_view: " "$d/err" || :
   fi
   if [ "$gl" = 0 ]; then
     if jq -r --arg want "$target" "$JQ_CLEAN"'
@@ -3659,7 +3597,7 @@ cmd_arm_mr() {
     fi
   else
     rm -rf "$d"
-    echo "mr=glab mr view did NOT run for !$iid"
+    echo "mr=$lh_view did NOT run for !$iid"
     exit 1
   fi
 }
@@ -4844,10 +4782,15 @@ cmd_branch_release() {
 # Every call the skills make to the repo's host, GitLab through glab or GitHub through gh, in one
 # place, so each spelling lives here once (decided 2026-12-01 by the owner; as
 # subcommands of this script rather than another script pair, the same day). /bead-loop's step
-# 0 and sweep call its detect, auth and view ops. merge-read, closed-mrs, stale and
-# handback-mrs keep their GitLab calls word for word and reach GitHub through loop_host and gh_mr
-# below, which share this adapter's origin reading and gh fields, so their output keeps its own
-# shape on both hosts; arm-mr stays GitLab-only.
+# 0, arming read-back and sweep call its detect, auth, view and text ops. merge-read, closed-mrs,
+# stale and handback-mrs reach either host through loop_host, loop_mr and loop_repo below, their
+# GitLab calls word for word as they were and their GitHub ones sharing this adapter's origin
+# reading and gh fields, so their output keeps its own shape on both hosts; arm-mr stays
+# GitLab-only.
+#
+# The section runs from the marker line above to the `end of the host adapter` one. Outside it
+# no line but a whole-line comment may name glab or gh: a message there takes the name from
+# $lh_cli, $lh_list or $lh_view (loop_host), and the suite fails on any other mention.
 #
 #   host [--protocol <file>] <op> [arguments]
 #
@@ -4882,6 +4825,11 @@ cmd_branch_release() {
 #                              or list=full <n> when the host answered a whole page (30 on
 #                              GitLab, glab's default, MR_PAGE on GitHub), so more may lie past it
 #   view <n>                   the one mr line; an answer for another number does not run
+#   text <n>                   view's line, then title=<title>, body=<count> and that many
+#                              `body: <line>` lines, the title and each line through JQ_CLEAN, so
+#                              nothing in either can pass for another line. A CRLF ends a line as
+#                              a newline does, one last newline adds none, and no body is body=0;
+#                              an answer with no title or no body field does not run
 #   search <text>              an mr line per match, lowest number first, then search=<n>, or
 #                              search=full <n> when the host answered a whole page of MR_PAGE (as
 #                              stale reads one)
@@ -4892,7 +4840,7 @@ cmd_branch_release() {
 #   note <n>                   post stdin, which must not be empty, as a note or comment: note=ok
 #   landed-sha <n>             landed=<sha or -> state=<s>
 # An op that could not run prints `host <op> did NOT run: <why>` on stderr, nothing on stdout, and
-# exits 1: the call failed, or its answer was not one JSON object (view, landed-sha) or one list
+# exits 1: the call failed, or its answer was not one JSON object (view, text, landed-sha) or one list
 # of them (list-for-branch, search) with a whole-number number. A usage error, exit 2, asks no
 # host: a <n> that is not a whole number above 0 (a bare `#<n>` included: on GitHub only a full
 # /pull/<n> URL is a reference, decided 2026-12-01 by the owner, and the number is taken from it
@@ -4962,9 +4910,17 @@ def norm($h): if type != "object" then error("an MR is not an object")
   elif $h == "github" then gh else gl end;
 def line: "mr=\(.n) state=\(.state | tok) branch=\(.branch | ref) head=\(.head | sha)"
   + " landed=\(.landed | sha) draft=\(.draft) conflicts=\(.conflicts) armed=\(.armed)"
-  + " target=\(.target | ref) url=\(.url | tok)";'
+  + " target=\(.target | ref) url=\(.url | tok)";
+def text($h): (if $h == "github" then "body" else "description" end) as $f
+  | if (.title | type) != "string" then error("the MR has no title")
+    elif (has($f) | not) or (.[$f] | type | . != "string" and . != "null")
+    then error("the MR has no \($f)")
+    else "title=\(.title | clean)",
+      (.[$f] // "" | split("\r\n") | join("\n") | rtrimstr("\n") | split("\n")
+       | "body=\(length)", (.[] | "body: \(clean)")) end;'
 
-# The gh fields every read asks for, one list, so view and the two lists cannot drift apart.
+# The gh fields every read asks for, one list, so view and the two lists cannot drift apart;
+# text asks for GH_LOOP_FIELDS, which adds title and body.
 GH_FIELDS=number,state,headRefName,headRefOid,mergeCommit,isDraft,mergeable,autoMergeRequest,baseRefName,url
 # glab mr list's page when no --per-page is given, read 2026-10-26 on glab 1.124.0 (MR_PAGE's
 # note). list-for-branch on GitLab makes the call handback-mrs makes, which passes none, so a
@@ -5089,23 +5045,94 @@ gl_repo() {
 
 # ---- the loop's host ----------------------------------------------------------------------------
 # The loop's own reads, stale, merge-read, closed-mrs and handback-mrs, and the arming check
-# arm-mr, ask the host through the two helpers below, so a GitHub-hosted repo runs the loop.
+# arm-mr, ask the host through loop_host, then loop_mr or loop_repo, so a GitHub-hosted repo runs
+# the loop.
 #
-# loop_host sets $lh to github when origin's URL names github.com, as origin_parts reads it, and
-# to gitlab otherwise: no origin, a local path or any other host included, so every GitLab repo,
-# and every scratch clone the suite runs these in, calls glab exactly as before. It reads no
-# protocol file; step 0 runs `host --protocol <file> auth`, which refuses a Host line that names
-# the other host from origin's, before any of these runs. Only a URL holding "github", in any
+# loop_host also sets the names the readers' messages print: $lh_cli, $lh_list and $lh_view.
+# They are text for a message, never a command to run. It sets $lh to github when origin's URL
+# names github.com, as origin_parts reads it, and to gitlab otherwise: no origin, a local path or
+# any other host included, so every GitLab repo, and every scratch clone the suite runs these
+# in, calls glab exactly as before. It reads no protocol file; step 0 runs
+# `host --protocol <file> auth`, which refuses a Host line that names the other host from
+# origin's, before any of these runs. Only a URL holding "github", in any
 # case, is split, so a GitLab run asks git for origin's URL and nothing else.
 loop_host() {
   lh=gitlab
+  lh_cli=glab
+  lh_list='glab mr list'
+  lh_view='glab mr view'
   lh_url=$(git remote get-url origin 2>/dev/null) || return 0
   case $lh_url in
     *[Gg][Ii][Tt][Hh][Uu][Bb]*) ;;
     *) return 0 ;;
   esac
   origin_parts || return 0
-  [ "$o_host" != github.com ] || lh=github
+  [ "$o_host" = github.com ] || return 0
+  lh=github
+  lh_cli=gh
+  lh_list='gh pr list'
+  lh_view='gh pr view'
+}
+
+# loop_mr <view|search|branch> <n, text or branch> <out> <err>: one read on the host loop_host
+# chose, its answer in <out> in GitLab's field names, its stderr in <err>, and the call's status.
+loop_mr() {
+  if [ "$lh" = github ]; then gh_mr "$@"; else gl_mr "$@"; fi
+}
+
+# gl_mr: loop_mr on GitLab, `glab mr view <n>`, `glab mr list --all --search <text>` a page of
+# MR_PAGE long, or `glab mr list --all --source-branch <branch>`. No -R: glab picks the project
+# from the current directory, as these reads always have (the known limits above). A <n> may be
+# an MR's URL, which glab takes too.
+gl_mr() {
+  case $1 in
+    view) glab mr view "$2" -F json </dev/null >"$3" 2>"$4" ;;
+    search) glab mr list --all --search "$2" --per-page "$MR_PAGE" -F json </dev/null >"$3" 2>"$4" ;;
+    branch) glab mr list --all --source-branch "$2" -F json </dev/null >"$3" 2>"$4" ;;
+  esac
+}
+
+# loop_repo <dir>: sets $repo to this repository's web URL, for repo_fetch, on the host
+# loop_host chose. On GitLab it is `glab repo view`'s web_url, the answer left in <dir>/repo.
+# When glab fails, its stderr, captured to <dir>/err, is relayed as merge-read's per-MR lookups
+# relay theirs, at most three lines prefixed `glab repo view: ` (relay_err). When
+# glab exits 0 but its answer is not one JSON object whose web_url mr_refs can match, an
+# https:// URL of printable ASCII with no space, no parenthesis and no trailing slash, the
+# line is `glab repo view's answer has no web_url`, in place of jq's own error or
+# nothing. Any other web_url, or two
+# answers setting $repo to two lines, would fail every URL reference with nothing said, and a
+# NUL, which the command substitution drops, would name another repository. That line is jq's
+# exit 4 (no web_url passed) or 5 (an answer it could not parse or index), read on jq 1.8.2;
+# any other exit, a crash or a jq that would not start, is jq's failure, not the answer's, so
+# up to three of jq's stderr lines are relayed, prefixed `jq: `, then `glab repo view's answer
+# did NOT read: jq exited <n>`.
+# On GitHub no host is asked for it: repo is
+# `https://<gh_r>`, read off origin's URL as the host adapter reads it, and an origin whose path
+# is not <owner>/<repo> is that line on stderr, non-zero. mr_refs matches it in any letter case.
+loop_repo() {
+  if [ "$lh" = github ]; then
+    gh_repo_ok || { printf '%s\n' "$gr_why" >&2; return 1; }
+    repo=https://$gh_r
+    return 0
+  fi
+  if ! glab repo view -F json </dev/null >"$1/repo" 2>"$1/err"; then
+    relay_err 'glab repo view: ' "$1/err" || :
+    return 1
+  fi
+  rf_rc=0
+  repo=$(jq -ner '[inputs] | if length == 1 then .[0].web_url else empty end
+                  | select(type == "string" and test("\\Ahttps://[!-'"'"'*-~]*[!-'"'"'*-.0-~]\\z"))' \
+    "$1/repo" 2>"$1/jq.err") || rf_rc=$?
+  case $rf_rc in
+    0) ;;
+    4|5)
+      echo "glab repo view's answer has no web_url" >&2
+      return 1 ;;
+    *)
+      relay_err 'jq: ' "$1/jq.err" || :
+      echo "glab repo view's answer did NOT read: jq exited $rf_rc" >&2
+      return 1 ;;
+  esac
 }
 
 # The fields the loop's GitHub reads ask for: the adapter's, and title and body, which the stale
@@ -5197,20 +5224,22 @@ host_call() {
   fi
 }
 
-# host_norm <one|list> <name> [<n>]: $hd/out read as one object, the MR numbered <n>, or one
-# list, normalised into $hd/lines, a list sorted by number, and its length as the host answered
-# it into $hd/count. On GitHub a list keeps only this repository's pull requests, by url: its
-# search syntax takes `repo:` qualifiers, so search text could otherwise bring in another
-# repository's numbers (found in review). Not that shape, or another number, is the op's did-NOT
-# line.
+# host_norm <one|text|list> <name> [<n>]: $hd/out read as one object, the MR numbered <n>, its
+# title and body lines after its own for text, or one list, normalised into $hd/lines, a list
+# sorted by number, and its length as the host answered it into $hd/count. On GitHub a list
+# keeps only this repository's pull requests, by url: its search syntax takes `repo:`
+# qualifiers, so search text could otherwise bring in another repository's numbers
+# (found in review). Not that shape, or another number, is the op's did-NOT line.
 host_norm() {
   hn_pre=
   [ "$host" = gitlab ] || hn_pre="https://$gh_r/pull/"
   if ! jq -s -r --arg h "$host" --arg k "$1" --arg want "${3:-}" --arg pre "$hn_pre" \
       "$JQ_CLEAN$JQ_HOST"'
       if length != 1 then error("not one JSON document") else .[0] end
-      | if $k == "one" then norm($h)
-          | if (.n | tostring) == $want then line else error("the answer is another MR") end
+      | if $k == "one" or $k == "text" then
+          (norm($h)
+           | if (.n | tostring) == $want then line else error("the answer is another MR") end),
+          (if $k == "text" then text($h) else empty end)
         elif type == "array" then
           ((length | tostring) | "count \(.)"),
           (map(norm($h))
@@ -5244,7 +5273,7 @@ cmd_host() {
     [ -n "$proto" ] || usage_error "host --protocol takes the protocol file"
     shift 2
   fi
-  [ "$#" -ge 1 ] || usage_error "host takes an op: detect, auth, list-for-branch, view, search, open, note or landed-sha"
+  [ "$#" -ge 1 ] || usage_error "host takes an op: detect, auth, list-for-branch, view, text, search, open, note or landed-sha"
   op=$1
   shift
   hd=
@@ -5254,7 +5283,7 @@ cmd_host() {
     list-for-branch)
       [ "$#" -eq 1 ] || usage_error "host list-for-branch takes one argument, the branch"
       refname_ok "$1" || usage_error "host list-for-branch: not a branch name: $1" ;;
-    view|landed-sha|note)
+    view|text|landed-sha|note)
       [ "$#" -eq 1 ] || usage_error "host $op takes one argument, the MR's number"
       host_n_ok "$1" ;;
     search)
@@ -5347,6 +5376,12 @@ cmd_host() {
     view:github|landed-sha:github)
       host_call 'gh pr view' gh pr view "$1" -R "$gh_r" --json "$GH_FIELDS"
       host_norm one 'gh pr view' "$1" ;;
+    text:gitlab)
+      host_call 'glab mr view' glab mr view "$1" -R "$gl_r" -F json
+      host_norm text 'glab mr view' "$1" ;;
+    text:github)
+      host_call 'gh pr view' gh pr view "$1" -R "$gh_r" --json "$GH_LOOP_FIELDS"
+      host_norm text 'gh pr view' "$1" ;;
     open:gitlab)
       host_call 'glab mr create' glab mr create -R "$gl_r" --target-branch "$2" \
         --source-branch "$cur" --title "$4" --description-file "$bf" --yes ;;
@@ -5388,7 +5423,7 @@ cmd_host() {
   esac
   n_lines=$(grep -c '' "$hd/lines") || n_lines=0
   n_raw=0
-  [ "$op" = view ] || n_raw=$(cat "$hd/count") || n_raw=0
+  case $op in view|text) ;; *) n_raw=$(cat "$hd/count") || n_raw=0 ;; esac
   ran=yes
   cat "$hd/lines" || ran=no
   rm -rf "$hd"
@@ -5407,6 +5442,7 @@ cmd_host() {
       else echo "$v=$n_lines$dr"; fi ;;
   esac
 }
+# ---- end of the host adapter --------------------------------------------------------------------
 
 [ "$#" -ge 1 ] || usage_error "no subcommand"
 sub=$1
