@@ -895,7 +895,8 @@ and takes every per-repo value from the repo's protocol file, or, in a repo with
 [the default protocol](reference-protocol-file.md#the-default-protocol-for-a-repo-with-none).
 
 **On a GitHub repo** (decided 2026-12-01 by the owner: `/bead-loop` and `/land-mr` only,
-the host adapter, and `/pull/<n>` URLs only), the host comes from the adapter, `bead-loop host`: step 0 runs
+the host adapter, and `/pull/<n>` URLs only; since 2026-12-28 `/bead-prep`'s close test reads
+GitHub through the same adapter), the host comes from the adapter, `bead-loop host`: step 0 runs
 `host detect`, prints `host: gitlab` or `host: github` and stops before claiming when it
 gives none, then `host auth` in place of `glab auth status`, and the sweep does the same.
 The loop's own reads ask `gh` where they ask `glab` on GitLab, each through the script, which
@@ -2165,10 +2166,14 @@ candidates:
   `blocks` edges into open beads, and each new Group C chain must earn its links against
   that count. Read 2026-10-30 on `bd` 1.3.2: 14 such edges, 9 of them behind a
   `not-slingable` head.
-- **A close rests on GitLab, not on the comment.** A comment saying a bead is fixed is the
+- **A close rests on the host, GitLab or GitHub, not on the comment.** A comment saying a
+  bead is fixed is the
   lead, and anyone with ledger access can write one naming any MR. So a close is proposed
   only on a merged MR of this project, to the default branch, whose title, description or
-  source branch names the bead back, with one exception, below. The MR's title is printed
+  source branch names the bead back, with one exception, below. The skill asks the host only
+  through `bead-loop host` (`detect`, `auth` and `text`), and `bead-prep close-ref` and
+  `close-check` judge the reference and the answer. On GitHub, where an MR is a pull
+  request, only its full URL is a reference: a bare number could name an issue. The MR's title is printed
   beside it, because a later revert is not something the check sees.
   **The exception is the documented-limit close.**
   Pass H asks the owner, in chat, whether to close as a documented limit, under the owner's
@@ -2340,14 +2345,16 @@ candidates:
   keeps each bead's lines that can decide it, 35 KB that day, which the model reads with
   the Read tool. A bead is read whole only when its lines make a proposal likely. A bead
   with no such line stays dispatchable; the loop still screens it at pick time.
-- **Work that must touch GitLab live is an operator task.** A bead whose work or
-  measurement needs a GitLab write or merge path against the server is proposed for
+- **Work that must touch the host live is an operator task.** A bead whose work or
+  measurement needs a write or merge path on live GitLab or GitHub is proposed for
   `not-slingable`; one measured through a selftest seam such as `LAND_GATES_SELFTEST`, or a
   stub that cannot reach the real binary, stays dispatchable. In one run on 2026-10-26 a
   review subagent's glab stub fell through to the real `glab` and ran `glab mr merge`
   against the repo twice. The projection's terms for it (`GitLab`, `glab api`, `REST`, `endpoint`, `live`,
   a measurement against the server) flagged 85 of 110 candidates on 2026-10-26, up from 80;
   a bare "measure" was left out, since it alone flagged 21 of the 30 with no other line.
+  `GitHub`, `gh api` and `api.github.com` joined the terms on 2026-12-28, but not `github.com/`, which starts
+  every Go import path and pull request URL.
 - **It has a script pair, started 2026-10-28**: `skills/bead-prep/bin/bead-prep` and its
   suite, `skills/bead-prep/tests/bead-prep-tests`. Its
   blocks move out of `SKILL.md` one at a time, as `/bead-loop`'s did: the footprint first,
@@ -2356,15 +2363,15 @@ candidates:
   Pass G's edge review, `bead-prep dep-review`, written there from the start,
   and Pass H's read-only `bead-prep decide-review`
   beside Group H's `bead-prep decide-apply`, the two written there from the start at
-  contract 10.
+  contract 10, then step 3's close test, `bead-prep close-ref` and `close-check`.
   Before the pair every block was `jq` or shell in the prose that the model retyped on
   every run, and nothing checked that what ran was what the skill said. The skill's text
   records three bugs in those blocks that reading did not reveal: a suspect pass that
   found no suspect anywhere, because it tested each file against `.` after a pipe had
   rebound it; a plain substring footprint test that credited `tools/check-commit-message`
   with 4 by-path hits it did not have; and a backtick scan that paired the wrong
-  backticks. That met the home repo's bar for runnable code. The suite stubs `bd` and
-  `glab`, also runs step 3's two suspect blocks, which `SKILL.md` still carries inline,
+  backticks. That met the home repo's bar for runnable code. The suite stubs `bd`,
+  `glab` and `gh`, also runs step 3's two suspect blocks, which `SKILL.md` still carries inline,
   and checks each pinned case against a copy broken
   the way its bug broke it. Gates 2 and 3 and CI cover the pair. `SKILL.md` calls the script only after its `version`
   subcommand prints the contract the skill expects.

@@ -10,12 +10,13 @@
 #
 # The contract, as bin/bead-loop's:
 #   - arguments only, plus TMPDIR from the environment; `footprint`, `ac-check`,
-#     `dep-review`, `decide-review` and `readback` read the files they are given and ask
-#     nothing else, no bd, no glab, no git; `label-check` reads only its arguments;
+#     `dep-review`, `decide-review`, `readback`, `close-ref` and `close-check` read the files
+#     they are given and ask nothing else, no bd, no glab, no gh, no git; `label-check` reads
+#     only its arguments;
 #     `triage-apply` and `decide-apply` are the two that write: `triage-apply` runs only
 #     `bd show`, `bd update --add-label` and `bd comments add`, and `decide-apply` only
-#     `bd show`, `bd comments add` and `bd update --remove-label spec-blocked`, never glab
-#     or git, and no bd config;
+#     `bd show`, `bd comments add` and `bd update --remove-label spec-blocked`, never glab,
+#     gh or git, and no bd config;
 #   - result lines on stdout, byte-identical to the block each subcommand replaces, and
 #     diagnostics on stderr;
 #   - exit 0 when it reached a verdict, 1 when it could not run (it has printed its `did NOT
@@ -69,6 +70,14 @@ usage: bead-prep <subcommand> [arguments]
                        step 0's check of --label: every value the invocation gave it, in
                        order, against the protocol's Blocking labels, comma-separated, or
                        `-` for none; `ok TAB <name>`, or `refused TAB <reason>`
+  close-ref <gitlab|github> <ref.txt>
+                       step 3's reference to an MR or a pull request: `ok TAB <n>`, or
+                       `refused TAB <reason>`; on GitHub only a full URL is one
+  close-check <gitlab|github> <default branch> <ref.txt> <mr.txt> <id> [<folded-into id>]
+                       step 3's conditions on that MR, <mr.txt> being what
+                       `bead-loop host text <n>` printed: `<id> TAB confirmed TAB <ref> TAB
+                       <landed sha> TAB <id named> TAB <title>`, or a
+                       `<id> TAB refused TAB <reason>` line per condition that fails
   help                 print this text
 
 Exit 0: a verdict, in the printed lines. Exit 1: could not run. Exit 2: usage error.
@@ -82,8 +91,8 @@ EOF
 # 7: readback; 8: label-check; 9: dep-review's narrowed form;
 # 10: decide-review and decide-apply; 11: decide-apply skips a recorded line the
 # bead does not hold; 12: decide-review quotes the newest H1 decision and refuses a
-# created_at outside YYYY-MM-DDTHH:MM:SSZ).
-CONTRACT=12
+# created_at outside YYYY-MM-DDTHH:MM:SSZ; 13: close-ref and close-check).
+CONTRACT=13
 
 # The labels step 1.1's ready read excludes before the protocol's Blocking labels, as
 # /bead-loop's pick does. The suite checks this against SKILL.md's block, so a name added to one
@@ -1357,6 +1366,95 @@ cmd_readback() {
   cat "$rb_tmp/out" || rb_fail "writing the result failed"
 }
 
+# Step 3's close test, for GitLab and GitHub alike. The host itself is asked only by SKILL.md's
+# call of `bead-loop host text`, the one host adapter, between these two; both read files alone.
+#   - close-ref: the reference the bead's evidence names, before the host is asked. It is bead
+#     text, so it comes by file, and only the digits this prints reach the adapter's command
+#     line. On GitLab a bare `!<n>` or an MR's full URL; on GitHub only a pull request's full
+#     URL, since a bare number could name an issue, as bead-loop's merge read has it (mr_refs).
+#     The whole file must be the one reference, so `other-repo!12` is none.
+#   - close-check: every condition on the MR the adapter printed, a line per one that fails. A URL
+#     must be the MR's own, which is how another repository's URL with the same number is
+#     refused: the adapter asked for this repository's. GitHub's is matched in any letter case.
+#     The ID match is the merge read's (mr_rows), over the title, the body and the branch, but
+#     stricter: a capital or `_` beside the ID makes it another one, since this can end in a close.
+#     The landed sha is the adapter's alone: a head can be off the default branch after a squash.
+#   - The adapter's text is checked whole: its line for the same number, the title, and as many
+#     body lines as it counted. Anything else, an empty file of a call that failed included, is
+#     no check, exit 1, never a refusal.
+# shellcheck disable=SC2016  # jq's text, not the shell's
+JQ_CLOSE='def show: gsub("[[:cntrl:]\\p{Cf}\\p{Zl}\\p{Zp}]"; " ") | .[0:200];
+  def ref: sub("[\r\n]+\\z"; "") as $r
+    | if ($h == "gitlab" and ($r | test("\\A(!|https://[^\\s()]+/-/merge_requests/)[1-9][0-9]*\\z")))
+         or ($h == "github" and ($r | test("\\Ahttps://[^\\s()]+/pull/[1-9][0-9]*\\z")))
+      then {r: $r, n: ($r | capture("(?<n>[0-9]+)\\z").n)} else {r: $r, n: null} end;
+  def badref: "not a reference on \($h): \(.r | show)";
+  def case: if $h == "github" then ascii_downcase else . end;
+  def names($i): ($i | gsub("(?<c>[.])"; "\\\(.c)")) as $re
+    | test("(?<![A-Za-z0-9_.-])" + $re + "(?![A-Za-z0-9_-]|\\.[0-9])");'
+
+# close_host_ok <host>: the two hosts bead-loop's `host detect` names.
+close_host_ok() { case $1 in gitlab | github) return 0 ;; *) return 1 ;; esac; }
+
+cmd_close_ref() {
+  [ "$#" = 2 ] || usage_error "close-ref takes <gitlab|github> <ref.txt>"
+  close_host_ok "$1" || usage_error "close-ref: the host is not gitlab or github"
+  { [ -r "$2" ] && [ -f "$2" ]; } || { echo "close-ref did NOT run: cannot read $2" >&2; exit 1; }
+  # shellcheck disable=SC2016  # jq's text, not the shell's
+  cr_out=$(jq -n -r --arg h "$1" --rawfile ref "$2" "$JQ_CLOSE"'
+    $ref | ref | if .n == null then "refused\t" + badref else "ok\t" + .n end') || {
+    echo "close-ref did NOT run: jq failed" >&2
+    exit 1
+  }
+  printf '%s\n' "$cr_out"
+}
+
+cmd_close_check() {
+  { [ "$#" = 5 ] || [ "$#" = 6 ]; } ||
+    usage_error "close-check takes <gitlab|github> <default branch> <ref.txt> <mr.txt> <id> [<folded-into id>]"
+  close_host_ok "$1" || usage_error "close-check: the host is not gitlab or github"
+  [ -n "$2" ] || usage_error "close-check: the default branch is empty"
+  for cc_id in "$5" "${6-$5}"; do
+    case $cc_id in
+      '' | [!A-Za-z0-9]* | *[!A-Za-z0-9._-]*) usage_error "close-check: an id is not a bead id" ;;
+    esac
+  done
+  for f in "$3" "$4"; do
+    { [ -r "$f" ] && [ -f "$f" ]; } || { echo "close-check did NOT run: cannot read $f" >&2; exit 1; }
+  done
+  # shellcheck disable=SC2016  # jq's text, not the shell's
+  cc_out=$(jq -n -r --arg h "$1" --arg default "$2" --rawfile ref "$3" --rawfile mr "$4" \
+    --arg id "$5" --arg folded "${6-}" "$JQ_CLOSE"'
+    ($ref | ref) as $r
+    | ([$id, $folded] | map(select(. != ""))) as $ids
+    | ($mr | rtrimstr("\n") | split("\n")) as $l
+    | ($l[0] // "" | capture("\\Amr=(?<n>[0-9]+) state=(?<state>\\S+) branch=(?<branch>\\S+) head=\\S+ landed=(?<landed>\\S+) .*\\btarget=(?<target>\\S+) url=(?<url>\\S+)\\z")
+       // error("not an answer of the host adapter")) as $m
+    | $l[3:] as $body
+    | if ($l[1] // "" | startswith("title=") | not) or $l[2] != "body=\($body | length)"
+         or any($body[]; startswith("body: ") | not) then error("the answer of the host adapter is cut short") else . end
+    | if $r.n != null and $r.n != $m.n then error("the answer is for \($m.n), not \($r.n)") else . end
+    | ($l[1] | ltrimstr("title=")) as $title
+    | ([$title, $m.branch] + ($body | map(ltrimstr("body: "))) | join("\n")) as $text
+    | ([$ids[] | . as $i | select($text | names($i))] | first) as $named
+    | ($m.landed | if test("\\A[0-9a-f]{40}\\z") then . else null end) as $sha
+    | [ (if $r.n == null then $r | badref
+         elif ($r.r | startswith("!")) or ($r.r | case) == ($m.url | case) then empty
+         else "the reference is not the URL the host gives, \($m.url)" end),
+        (if $m.state != "merged" then "not merged: \($m.state)" else empty end),
+        (if $m.target != $default then "not into the default branch: \($m.target)" else empty end),
+        (if $named == null then "does not name \($ids | join(" or "))" else empty end),
+        (if $m.state == "merged" and $sha == null then "no landed commit" else empty end) ]
+    | if length > 0 then .[] | "\($id)\trefused\t\(.)"
+      else "\($id)\tconfirmed\t\(if $h == "github" then $m.url else "!" + $m.n end)\t\($sha[0:7])\t\($named)\t\($title | show)"
+      end' 2>&1) || {
+    printf 'close-check did NOT run: %s\n' "$(printf '%s\n' "$cc_out" | head -n 1 |
+      LC_ALL=C tr -d '\000-\010\013-\037\177')" >&2
+    exit 1
+  }
+  printf '%s\n' "$cc_out"
+}
+
 [ "$#" -ge 1 ] || usage_error "no subcommand"
 sub=$1
 shift
@@ -1370,6 +1468,8 @@ case $sub in
   dep-review) cmd_dep_review "$@" ;;
   readback) cmd_readback "$@" ;;
   label-check) cmd_label_check "$@" ;;
+  close-ref) cmd_close_ref "$@" ;;
+  close-check) cmd_close_check "$@" ;;
   help|-h|--help) usage ;;
   *) usage_error "unknown subcommand: $sub" ;;
 esac

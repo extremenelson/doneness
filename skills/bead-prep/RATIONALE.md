@@ -100,6 +100,16 @@ digit, so a paragraph moved back cannot carry one.
 
 ## 3. Pass B: close-ready
 
+- **Why the close test is in the script** (2026-12-28). Until then the step was prose around
+  one GitLab command, so a GitHub repo skipped the whole pass, and nothing tested the
+  conditions. The host is now read through `/bead-loop`'s host adapter alone, and
+  `close-ref` and `close-check` hold the conditions, so the suite runs them on both hosts.
+- **Why a URL is compared with the MR's own.** The adapter asks for this repo's MR of that
+  number whatever the reference said, so another repository's URL with the same number would
+  otherwise be confirmed from the wrong MR.
+- **Why `github` is not a signal in `github.com/`** (step 2's projection). In a Go repo every
+  import path holds it, so each bead naming a package would read as work on the live host.
+
 ### Suspects: a premise a later change may have fixed
 
 - **Why the pass exists.** One bead asked for step 3's stale-check sources to be labelled,
