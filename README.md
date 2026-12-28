@@ -525,7 +525,14 @@ needed to use the gate.
 make check   # read-only: format diff, go.mod diff, lint, tests with -race
 make fix     # rewrite formatting and go.mod/go.sum
 make guard-test  # the ledger guard and signal intake end to end, with real bd, dolt and bops (slow)
+make skills-test # the bead-loop and bead-prep suites, side by side (slow on macOS)
 ```
+
+Run `make skills-test` after a change under `skills/bead-loop/` or
+`skills/bead-prep/`. It needs `jq` and git, and no ledger, login or network.
+`make check` does not run it; a CI job of its own does, on every pull request
+and push to `main`. Each suite's output appears when that suite ends. A group it
+could not run is reported as `SKIPPED`, with the reason, and was not tested.
 
 Design and review notes: [`docs/designs/agent-ready-gate.md`](docs/designs/agent-ready-gate.md).
 

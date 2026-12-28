@@ -35,3 +35,16 @@ jobs:
       # The scaffold tests use `git worktree add --orphan` (git 2.42+).
       - run: git --version
       - run: make check
+
+  # A job of its own, so that `make check`, the commit gate, stays fast.
+  skills:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Without this locale the bead-loop suite reports its UTF-8 cases as
+      # SKIPPED.
+      - run: sudo locale-gen en_US.UTF-8
+      - run: make skills-test
