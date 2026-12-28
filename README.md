@@ -27,6 +27,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `doneness handback` | A Claude Code SubagentStop hook that refuses, once, a stop that leaves work unlanded ([Hand-back hook](#hand-back-hook)). |
 | `doneness new [flags] <name>` | Scaffold a new Go project with the gate already wired in. |
 | `doneness leak <mode>` | Find text a private denylist forbids before it is published (see below). |
+| `doneness land hook` | A Claude Code PreToolUse hook that leaves merging to a human ([below](#doneness-land-hook)). |
 | `doneness intake` | Open a bead from an alarm, failed deploy or error spike, or add a repeat to it ([`docs/signal-intake.md`](docs/signal-intake.md)). |
 | `doneness metrics [--days N] [--json]` | How this repository's bead loop did (default 7 days): slot use, claim-to-MR and MR-to-merge times, rework, stranded hand-backs, gate refusals, each with its source. Needs bd, and gh or glab. Exits 0 when complete, 1 when printed without the host's data, 2 on an error. |
 | `doneness risk [--json] <base>..<head>` | The risk level of a change, from the paths it touches ([Rating a change](#rating-a-change)). Reads the local repository only. |
@@ -41,6 +42,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `status` | proven | not proven | error | | | |
 | `adopt` | plan shown, or READY | NOT READY (files written, but the gate is red or your protocol file lacks lines) | error | | | |
 | `leak` | clean, or no denylist (warns) | found | usage or setup error; in `hook` mode, block | | | |
+| `land hook` | the command may run | | refused, with the reason on stderr; or a usage error | | | |
 | `intake` | all recorded | some not recorded | bad payload or setup error | | | |
 | `risk` | level printed, whatever it is | | error, incl. an invalid **Risk paths** line | | | |
 | `upgrade` | committed, or already pinned | | error; nothing changed | | | |
@@ -367,6 +369,64 @@ already public. What these modes do not see:
   or where it fails or takes over 30 seconds (offline, or credentials only a
   prompt would give), a new branch's whole history is scanned, and one leak
   already public blocks it.
+
+## `doneness land hook`
+
+An agent may open a merge request; a human merges it. This Claude Code
+PreToolUse hook holds that line whatever the agent was told. It reads each shell
+command (the Bash and Monitor tools) before it runs, and refuses with exit 2 and
+a reason:
+
+- **A merge, or arming auto-merge**, on GitHub or GitLab: `gh pr merge`,
+  `glab mr merge` and `accept`, `glab mr create --auto-merge`, GitLab's `/merge`
+  quick action, and the same through `gh api` or `glab api`, REST and GraphQL.
+- **A push option that does either**, such as
+  `git push -o merge_request.auto_merge`.
+- **A push to the target branch or the default branch**, spelled out
+  (`git push origin HEAD:main`) or implied: a plain `git push` on that branch, or
+  one that your upstream, `push.default` or `remote.<name>.push` sends there. A
+  dry run counts as a push. So does a push of every branch (`--all`, `--mirror`).
+- **`--no-verify`** on a commit or a push, and `-n` on a commit.
+
+The target branch is the **Target branch** in `docs/agent-protocol.md`, and the
+default branch is what `origin/HEAD` names in your clone. With only the first
+known, `main` and `master` are refused too. With neither, every push is refused
+until you run `git remote set-head origin --auto`.
+
+It fails closed. A payload it cannot read is refused, and so is a command that
+names `git`, `gh` or `glab` with a part it cannot read where that part decides
+the outcome: `git push origin $BRANCH`, `gh pr $ACTION`, an unclosed quote. Write
+that part out. Any other command passes. The hook contacts no host and runs only
+`git` commands that read.
+
+`doneness adopt` does not register it yet. To use it, add
+`doneness land hook` as a PreToolUse hook with the matcher `Bash|Monitor` in your
+Claude Code settings. Claude Code runs the command anyway if the binary is
+missing.
+
+**Limits.** It stops mistakes, not a determined bypass; branch protection on the
+host is what enforces the rule. It does not read:
+
+- What another program runs: a script file, a `make` target, a git, gh or glab
+  alias, a shell function or alias from your start-up files, an MCP tool, or a
+  here-document given to anything but a shell.
+- A command name held in a variable (`$TOOL pr merge 5`), when nothing on the
+  line names the tool.
+- Calls to a host's API made without gh or glab, such as with `curl`, and API
+  calls that change a branch without merging a request, such as an update to a
+  git ref.
+- Other ways to update a remote branch, such as `git send-pack` or
+  `git subtree push`, and other ways to skip git's hooks, such as
+  `git -c core.hooksPath=...`.
+- Push options set in git config (`push.pushOption`).
+- A `/merge` quick action read from a file.
+- Whether a `cd` succeeds, or whether a branch of `if`, `||` or `case` runs: it
+  takes every `cd` on the line as done, from left to right.
+
+It also refuses a few harmless commands. A branch switch can fail, so on the
+target branch `git checkout feat; git push` is refused; join the two with `&&`.
+Text in a command that it takes for a git, gh or glab command can be refused too;
+put such text in a file.
 
 ## `doneness new`
 
