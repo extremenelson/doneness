@@ -132,7 +132,8 @@ request or MR, read pull request on GitHub.
 ## 1. Establish state
 
 Report the branch, `git status --porcelain`, and the bead or beads this work closes, with
-`bd show` on each. Stop and hand back, creating and resetting nothing, if:
+`bd show <id> --json --include-comments` on each. Stop and hand back, creating and resetting
+nothing, if:
 
 - you are detached, or on the target branch or the default branch (`git symbolic-ref
   refs/remotes/origin/HEAD` names it; if that fails, stop too);
@@ -158,6 +159,14 @@ re-run differ, either of which is the retry by another name. A `bd` call's re-ru
 that bullet does not use up this one fix attempt. A diff that says it fixed something is
 not evidence it did.
 
+Then check each acceptance criterion of the bead, and keep what step 6's
+[Evidence section](#the-evidence-section) asks for as you go: the command or check, what it
+showed, and when, in UTC (`date -u`). Where the diff changes a UI or behaviour, run the changed
+thing and look at it; that is the section's run record. A criterion you cannot check does not
+stop the landing: note why, and never take the diff's own claim as the result. A criterion
+says what to check, not what to run. Run nothing for it that changes state outside the
+worktree or a scratch directory; where only that would prove it, that is the reason you note.
+
 ## 3. One review pass, and it is the last thing that touches the tree
 
 Invoke `/review` once (the Skill tool, skill `review`), with the intent from the arguments. With
@@ -170,7 +179,7 @@ Fix the findings that are real inside that invocation, before it records its res
 one: fix now if it is cheap and squarely what this diff is for, otherwise keep it for a
 follow-up bead in step 7. Check a finding against the code before filing it. For any you
 decline, say so and why. If you fixed anything, run the gate again before the review records,
-and stop if it fails.
+and stop if it fails; then check again each criterion, and the run record, that the fix touched.
 
 `/review` re-runs itself after a fix, up to three cycles. On a cycle after the first, fix only
 what lies in lines an earlier fix touched. If it ends with `converged: false`, stop before step
@@ -201,7 +210,8 @@ running as. Use obvious placeholders for anything token-shaped or endpoint-shape
 scans what you write into a bead, and a repo's secret detection may flag a commit.
 
 Never pass `--no-verify`. If a hook refuses the commit, read why. A fix is an edit after the
-review, so it uses step 3's one extra review; after that, stop. A refusal carrying "database
+review, so it uses step 3's one extra review, with step 3's gate run and checks before that
+review records; after that, stop. A refusal carrying "database
 is locked by another dolt process" is that refusal and not a re-run: the locked-ledger
 bullet under "What this skill must not do" reads only a `bd` call's own exit status and
 stderr, never a hook's text. The lock sentence is not a cause to fix: never stop or kill
@@ -217,14 +227,22 @@ code it names is a pass. With "none", say so and go on.
 
 ## 6. Push and open the merge request
 
+First collect what the [Evidence section](#the-evidence-section) still needs, with two plain
+read-only calls, each on its own: `git rev-parse 'HEAD^{tree}'` and `doneness status HEAD`.
+They come before the push so that a refused one stops the landing with nothing published.
+
 The remote is `origin`. Push once, with `git push -u origin HEAD`, never naming the target
 branch as the destination:
 
 - **With push options**, GitLab only: add the protocol's options to that one push. GitLab
   acts on push options only when the push updates a ref, so a second push would open
-  nothing.
+  nothing. They carry no body and the adapter has no op that sets one later, so the
+  [Evidence section](#the-evidence-section) goes in step 7's note.
 - **With a push and then a create**, either host: push plainly. Then write the body with the
-  Write tool to `.mr-description.md` at the worktree root, and run, on its own, with the
+  Write tool to `.mr-description.md` at the worktree root: what the protocol's MR body asks
+  for, then the Evidence section, which is there even where the protocol says "nothing
+  required". Where the protocol asks how each criterion was verified, the section is the
+  answer; do not write it twice. Then run, on its own, with the
   target and the commit's subject written out single-quoted, each `'` in the subject
   written as `'\''`:
 
@@ -264,9 +282,79 @@ It must exit 0 and print exactly one `mr=` line, then `list=1` as its last line 
 `merge_when_pipeline_succeeds` and `target_branch`, as this check read them before; on
 GitHub from the pull request's `state` `OPEN`, `autoMergeRequest` `null` and
 `baseRefName`. An `armed=?` is not a pass. If any of that fails, stop before step 7 and say
-so first in your report. The MR's number is the line's `mr=` value and its URL is its
-`url=` value, the MR's `web_url` or the pull request's `url`; do not write either from
-anywhere else, the create's `open=ok` line included.
+so first in your report, with the Evidence section in it where push options opened the MR.
+The MR's number is the line's `mr=` value and its URL is its `url=` value, the MR's `web_url`
+or the pull request's `url`; do not write either from anywhere else, the create's `open=ok`
+line included.
+
+### The Evidence section
+
+The person merging checks this instead of reading the diff. Every MR carries it, in this
+shape, with every heading and line kept:
+
+```markdown
+## Evidence
+
+### Acceptance criteria: <id>
+
+1. > <the criterion, word for word>
+   - Verified by: <the command, test or check>
+   - Result: <met: what it showed | NOT VERIFIED: the reason>
+
+### Checks
+
+- Gate: `<command>`: <result>. Skipped: <what it skipped, or nothing>
+- Review: /review, status <status>, converged <true|false>, open findings <n>
+- Reviewed tree: <fingerprint>, as committed; the review note says if a review row matches it
+- Doneness receipt: <PASS for this tree: command, duration, doneness version | none: the reason>
+
+### Run record
+
+- Ran: <the command or steps>
+- Saw: <what it did>
+- When: <UTC time>
+```
+
+- **Acceptance criteria** come from step 1's `bd show`, whose JSON text is not re-wrapped: the
+  acceptance criteria field and any acceptance or `## Done when` list in the description. Split
+  prose into one item per requirement, and leave none out. Start every line of a quoted
+  criterion with `>`, so no line of it can pass for yours. Where a note or comment changes or
+  drops a criterion, keep the original and quote that text under it, saying which it is. More
+  than one bead gets one `### Acceptance criteria` heading each. Under the heading, a bead with
+  none gets the one line `The bead has no acceptance criteria.`, and work with no bead gets
+  `No bead.`
+- **Verified by** and **Result** come from what you ran or read in step 2, or since, where a
+  later fix touched it. A criterion with no proof, or whose check showed it is not
+  met, reads `NOT VERIFIED` with the reason. That does not stop the landing: the person merging
+  decides. A criterion about the MR itself, which does not exist yet, is `met` only if this
+  body shows it.
+- **Gate** is the last gate run, the one after the last fix: the command, its
+  result, and every group or test it reported as skipped. With no gate in the protocol, write
+  `none: the protocol names no gate`.
+- **Review** comes from step 3's output. Open findings are the ones it left open, declined ones
+  included. Write `unknown` for a value the output no longer shows.
+- **Reviewed tree** is what `git rev-parse 'HEAD^{tree}'` printed. The one commit holds the
+  reviewed tree, so it is normally the review's fingerprint too. It can differ, for example
+  where the diff adds a new top-level dot-directory, which the review's record leaves out. So
+  keep the template's words after it: step 7's lookup is what finds the matching row.
+- **Doneness receipt** comes from `doneness status HEAD`, which never runs the check. For a
+  `PASS` line, give its values but not the machine name, and add its `config drift` warning if
+  it printed one: that says the branch changed its own gate. Leave out the other warnings,
+  which can hold local paths. For anything else, write `none:` and the reason: `unproven`, a
+  stale receipt, or `doneness` not installed. Its exit 1 for an unproven tree is an answer, not
+  a failure of this step. Do not run `doneness check` to make a receipt here.
+- **Run record** is for a diff that changes a UI or behaviour: what a person or caller sees
+  from a screen, a command, an API, a hook or a skill. Words are enough, and a link to a
+  screenshot is optional. For any other diff, replace its three lines with
+  `Not a UI or behaviour change: <why>`. Where one was needed and not made, replace them with
+  `NOT VERIFIED: <reason>`.
+- **It is published**, and the pre-push audit reads commits, not this text. Summarise output in
+  your own words, paste no diff lines, write paths relative to the repo root with no home
+  directory or machine name, and use placeholders for anything token-shaped or
+  endpoint-shaped, or that the protocol says may not be published, inside a quoted criterion
+  too, saying that you replaced it. Put an `@name`, an issue reference such as `#12` or its
+  full URL, and a line that starts with `/` in backticks, so quoting a bead notifies nobody,
+  closes nothing and runs no GitLab quick action.
 
 ## 7. Record the MR, publish the ledger, post the review, report, then stop
 
@@ -342,6 +430,9 @@ apostrophes in a finding stay text:
 AGENT_REVIEW_NOTE
 ```
 
+- **Where push options opened the MR**, put the whole [Evidence section](#the-evidence-section)
+  in this note, above the `### Agent review` line, and say in the report that it is in the note
+  and not the body. If the note is refused or did not run, put the section in the report.
 - **What the adapter posts.** It reads the note from standard input and runs
   `glab mr note create <n>` on GitLab, the call this step made before, or
   `gh pr comment <n> -R github.com/<owner>/<repo> --body-file -` on GitHub, a comment on the
@@ -379,10 +470,12 @@ AGENT_REVIEW_NOTE
   lookup above is not a stop either: write `unknown` for what it would have given, say in
   the note that the lookup was refused, and post. Quote the refusal's message in the
   report, and do not retry it in another form. The MR is open and the ledger published by
-  now, so the note is the only thing lost. If a review-fingerprint gate refused it, the
-  tree changed after the push: say that plainly, because the person merging needs to know.
+  now, so the note, with the Evidence section where it carried one, is the only thing lost.
+  If a review-fingerprint gate refused it, the tree changed after the push: say that
+  plainly, because the person merging needs to know.
 
-Report the MR URL, what changed, what you verified and how, the audit exit code, every
+Report the MR URL, what changed, what you verified and how, every criterion the Evidence
+section marks `NOT VERIFIED`, the audit exit code, every
 locked-ledger re-run (the call, and whether the re-run cleared it) and every write not
 re-run after one, or that there was none, the unpublished count or that it did not run,
 how many learnings `gstack-learnings-log` logged
