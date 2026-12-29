@@ -34,8 +34,9 @@ type Command struct {
 
 // ReadCommands reads every command a shell command line would run, scripts
 // given to sh -c and eval and substitutions included. It is the reading the
-// ledger guard uses, with two differences that keep text from being read as
-// commands: of a quoted word only the substitutions it runs are read, and a
+// ledger guard uses, with three differences that keep text from being read as
+// commands: of a quoted word only the substitutions it runs are read, one in
+// double quotes keeps quotes of its own (see simpleCommands), and a
 // here-document is left out unless it may reach a shell. ok is false when
 // part of the line could not be read.
 func ReadCommands(line string) (cmds []Command, ok bool) {
@@ -75,32 +76,85 @@ func substitutions(w word) []string {
 			out = append(out, text[i+1:end])
 			done = end + 1
 		case strings.HasPrefix(text[i:], "$("):
-			start := i + 2
-			depth, quote := 1, byte(0)
-			for i = start; i < len(text); i++ {
-				switch c := text[i]; {
-				case c == '\\' && quote != '\'':
-					i++
-				case quote != 0:
-					if c == quote {
-						quote = 0
-					}
-				case c == '\'' || c == '"':
-					quote = c
-				case c == '(':
-					depth++
-				case c == ')':
-					depth--
-				}
-				if depth == 0 {
-					break
-				}
-			}
-			done = min(i, len(text))
-			out = append(out, text[start:done])
+			done = substEnd([]byte(text), i+2)
+			out = append(out, text[i+2:done])
 		}
 	}
 	return out
+}
+
+// substEnd returns the index of the ) that ends the $(...) whose text starts at
+// s[i], or len(s) where none does. The ) of a case pattern counts as one.
+func substEnd[T byte | rune](s []T, i int) int {
+	depth := 1
+	first := true // a # here starts a comment
+	for ; i < len(s); i++ {
+		c := rune(s[i])
+		switch c {
+		case '\\':
+			i++
+			if i < len(s) && s[i] == '\n' {
+				continue // a line continuation: the shell drops both
+			}
+		case '\'':
+			i = closing(s, i+1, c, false)
+		case '$':
+			if i+1 < len(s) && s[i+1] == '\'' {
+				i = closing(s, i+2, '\'', true)
+			}
+		case '`':
+			i = closing(s, i+1, c, true)
+		case '"':
+			i = quoteEnd(s, i+1)
+		case '#':
+			if first {
+				i = closing(s, i+1, '\n', false)
+				c = '\n'
+			}
+		case '(':
+			depth++
+		case ')':
+			if depth--; depth == 0 {
+				return i
+			}
+		}
+		first = strings.ContainsRune(" \t\r\n;&|()<>", c)
+	}
+	return len(s)
+}
+
+// quoteEnd returns the index of the " that ends the double-quoted text that
+// starts at s[i], or len(s).
+func quoteEnd[T byte | rune](s []T, i int) int {
+	for ; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '`':
+			i = closing(s, i+1, '`', true)
+		case '"':
+			return i
+		case '$':
+			if i+1 < len(s) && s[i+1] == '(' {
+				i = substEnd(s, i+2)
+			}
+		}
+	}
+	return len(s)
+}
+
+// closing returns the index of the next end from s[i], or len(s). With escapes,
+// one behind a backslash does not count.
+func closing[T byte | rune](s []T, i int, end rune, escapes bool) int {
+	for ; i < len(s); i++ {
+		switch {
+		case escapes && s[i] == '\\':
+			i++
+		case rune(s[i]) == end:
+			return i
+		}
+	}
+	return len(s)
 }
 
 var (
