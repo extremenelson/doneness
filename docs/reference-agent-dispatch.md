@@ -997,7 +997,8 @@ Decided 2026-10-01:
     `arm-labels`, `arm-mr`, `arm-paths`, `arm`, `pull`, `heartbeat`, `publish`, `elapsed`,
     `unpublished` and `sweep-plan`. One more, `closed-mrs`, is a read no block made: for
     each bead the run marked `mr` that has since closed, it prints a row in the merge read's
-    format, looked up from the bead's `mr:` entries alone.
+    format, looked up from the bead's `mr:` entries alone. `correction` is not a block's
+    either: it files the sweep's correction beads.
   - `skills/bead-loop/tests/bead-loop-tests` is its suite. The land gates run it when `bin/` or `tests/` changes; CI also runs it when
     `SKILL.md` does.
   - **Other repos reach the script only as `<skill dir>/bin/bead-loop`.** `<skill dir>` is
@@ -2456,10 +2457,14 @@ A hand-landed bead is the likeliest to have been claimed on another machine. Dec
     `blocked by !<m>` where `!<m>` lists it as a follow-up, passes the whole-ID check, and
     reached on a miss it reports the bead against that MR where last-wins dropped it. The
     sweep's per-row ask still guards the close.
-- **What it does.** It acts only on `merged`: close with the sha that landed, not the noted
+- **What it does.** It closes and cleans up only on `merged`: close with the sha that landed, not the noted
   head sha, remove the worktree, delete the local branches, and `bd dolt push` once. It never
   forces a worktree removal and never pushes a branch deletion; what it cannot remove it
   reports. The ledger is shared, so it shows each bead's assignee and asks before acting.
+- **What it files.** For each MR a person rejected, or changed after the agent handed it over,
+  one bead with the diff and the comments that asks the owner which rule would have caught it,
+  labelled `correction` and `spec-blocked`. A clean merge files none. The rules are in the
+  skill's step 5, and what counts and why in its `RATIONALE.md`.
 - **A merged row the user declines is released or left claimed, as the user says.** Decided
   2026-10-10 by the owner. Left claimed, it stays
   `in_progress`, so every loop run's step 0 reports it again and no run dispatches it.

@@ -986,6 +986,281 @@ run_gl "$ghh" '' handback-mrs feat/x-a1
 expect "handback-mrs on github: an empty gh answer did not run" 1 \
   "mrs=bad: gh pr list did NOT run, exit 1" "gh pr list: gh exited 0 with an empty answer"
 
+# ---- correction ---------------------------------------------------------------------------------
+# One bead per MR a person rejected or changed after its hand-over, on either host. gh and glab
+# answer from $FIX; doneness appends what it is sent to $FIX/signals and answers $FIX/answer, or a
+# created bead. git is git, but its fetch from origin goes to a bare repository here, which holds
+# the MRs' refs as each host names them. That doneness files one bead, once, is its own tests'.
+cog=$work/co-repo
+co_remote=$work/co-remote.git
+gx init -q --bare "$co_remote"
+gx init -q "$cog"
+co_commit() {
+  printf '%s\n' "$2" >"$cog/$1"
+  gx -C "$cog" add "$1"
+  gx -C "$cog" commit -q -m "change $1" -m 'Co-authored-by: A Person <person@example.com>'
+  gx -C "$cog" rev-parse HEAD
+}
+co_base=$(co_commit base.txt base)
+# 21 is rejected; 22 is handed over and merged as it was, with the target merged in after; 23 has
+# a commit past its hand-over; 24 was rewritten.
+gx -C "$cog" checkout -q -b b21
+co_21=$(co_commit r.txt 'a rejected line')
+gx -C "$cog" checkout -q -b b23 "$co_base"
+co_23a=$(co_commit e.txt 'as handed over')
+co_23=$(co_commit e.txt 'as the person fixed it')
+gx -C "$cog" checkout -q -b b24 "$co_base"
+co_24=$(co_commit w.txt 'rewritten')
+gx -C "$cog" checkout -q -b target "$co_base"
+co_commit m.txt 'work on the target' >/dev/null
+gx -C "$cog" checkout -q -b b22 "$co_base"
+co_22a=$(co_commit c.txt 'a clean line')
+gx -C "$cog" merge -q --no-edit target
+co_22=$(gx -C "$cog" rev-parse HEAD)
+for co_n in 21 22 23 24; do
+  gx -C "$cog" push -q "$co_remote" "b$co_n:refs/pull/$co_n/head" "b$co_n:refs/merge-requests/$co_n/head"
+done
+# A clone with the target alone, so each head has to be fetched.
+coc=$work/co-clone
+gx init -q "$coc"
+gx -C "$coc" fetch -q "$co_remote" 2>/dev/null || true
+gx -C "$cog" push -q "$co_remote" target:refs/heads/main
+gx -C "$coc" fetch -q "$co_remote" main:refs/remotes/origin/main
+co_git=$(shim git "if [ \"\$1\" = fetch ]; then
+  for a in \"\$@\"; do r=\$a; done
+  echo \"\$r\" >>\"\$FIX/fetched\"
+  exec '$hgit_real' fetch -q --no-tags --no-write-fetch-head '$co_remote' \"\$r\"
+fi
+exec '$hgit_real' \"\$@\"")
+# shellcheck disable=SC2016  # the shim bodies are scripts of their own, expanded when they run
+co_gh=$(shim gh 'case "$1 $2" in
+  "pr view") cat "$FIX/pr-$3.json" ;;
+  "api --hostname") [ ! -f "$FIX/api.err" ] || { cat "$FIX/api.err" >&2; exit 1; }
+    cat "$FIX/inline.json" ;;
+  *) echo "gh shim: unexpected arguments: $*" >&2; exit 3 ;;
+esac')
+# shellcheck disable=SC2016
+co_glab=$(shim glab 'case "$1 $2" in
+  "repo view") cat "$FIX/repo.json" ;;
+  "mr view") cat "$FIX/mr-$3.json" ;;
+  "api projects/:fullpath/merge_requests/21/notes?per_page=100&order_by=created_at&sort=desc")
+    cat "$FIX/notes.json" ;;
+  *) echo "glab shim: unexpected arguments: $*" >&2; exit 3 ;;
+esac')
+# shellcheck disable=SC2016
+co_done=$(shim doneness '[ "$*" = intake ] || exit 3
+cat >>"$FIX/signals"
+[ ! -f "$FIX/doneness.err" ] || { cat "$FIX/doneness.err" >&2; exit 1; }
+if [ -f "$FIX/answer" ]; then cat "$FIX/answer"; else echo "created t-new"; fi')
+cof=$work/co-fix
+mkdir "$cof"
+# run_co <id>, from the clone.
+run_co() {
+  rm -f "$cof/signals" "$cof/fetched"
+  rc=0
+  (cd "$coc" && PATH="$co_git:$bd_fix:$co_gh:$co_glab:$co_done:$PATH" FIX=$cof TMPDIR=$htmp \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null "$bl" correction "$1" </dev/null) \
+    >"$out" 2>"$err" || rc=$?
+  for _co_left in "$htmp"/bead-loop-correction.*; do
+    [ -e "$_co_left" ] || continue
+    fail "correction $1: left its scratch directory behind"
+    rm -rf "$_co_left"
+  done
+}
+# co_bead <id> <line>...: a bead whose comments are the lines, one each, in order.
+co_bead() {
+  _cb=$1
+  shift
+  jq -n -c --arg id "$_cb" --args '{id: $id, status: "in_progress", notes: "", comments:
+    [$ARGS.positional | to_entries[] | {text: .value, created_at: "2026-12-01T0\(.key):00:00Z"}]}' "$@"
+}
+# co_pr <n> <STATE> <head> <title>: gh's answer, with two comments, a review and /land-mr's note.
+co_pr() {
+  jq -n -c --argjson n "$1" --arg s "$2" --arg h "$3" --arg t "$4" --arg u "$gh_url/$1" '
+    {number: $n, state: $s, headRefName: "b\($n)", headRefOid: $h, baseRefName: "main", url: $u,
+     title: $t, body: "", isDraft: false, mergeCommit: null, mergeable: "UNKNOWN", autoMergeRequest: null,
+     comments: [{createdAt: "2026-12-01T01:00:00Z", body: "an early remark"},
+                {createdAt: "2026-12-01T04:00:00Z", body: "no: `$(touch pwned)` belongs in the parser"},
+                {createdAt: "2026-12-01T00:00:00Z", body: "## Evidence\nagent text\n\n### Agent review (gstack /review)\nagent text"}],
+     reviews: [{submittedAt: null, state: "PENDING", body: "a draft not yet sent"},
+{submittedAt: "2026-12-01T03:00:00Z", state: "CHANGES_REQUESTED", body: ""},
+               {submittedAt: "2026-12-01T03:30:00Z", state: "COMMENTED", body: ""}]}' >"$cof/pr-$1.json"
+}
+co_pr 21 CLOSED "$co_21" 'feat: x (t-rej)'
+co_pr 22 MERGED "$co_22" 'feat: x (t-ok, t-same)'
+co_pr 23 MERGED "$co_23" 'feat: x (t-ed, t-two, t-again)'
+co_pr 29 CLOSED "$co_base" 'feat: x (t-in)'
+co_pr 24 MERGED "$co_24" 'feat: x (t-rw)'
+co_pr 25 OPEN "$co_21" 'feat: x (t-open)'
+co_pr 26 CLOSED "$co_21" 'feat: x (t-two)'
+printf '%s\n' '[{"created_at":"2026-12-01T02:00:00Z","path":"r.txt","line":null,"original_line":1,"body":"wrong layer"}]' \
+  >"$cof/inline.json"
+{ co_bead t-rej "MR: $gh_url/21 ($(echo "$co_21" | cut -c1-7))"
+  co_bead t-ok "MR: $gh_url/22 ($(echo "$co_22a" | cut -c1-7))"
+  co_bead t-same "MR: $gh_url/22 ($(echo "$co_22" | cut -c1-7))"
+  co_bead t-ed "PR: $gh_url/23 ($(echo "$co_23a" | cut -c1-7))" "$CR mr: $gh_url/23"
+  co_bead t-rw "MR: $gh_url/24 ($(echo "$co_23a" | cut -c1-7))"
+  co_bead t-open "$CR mr: $gh_url/25"
+  co_bead t-nosha "$CR mr: $gh_url/23"
+  co_bead t-other "MR: $gh_url/21 (1111111)"
+  co_bead t-text "see $gh_url/21, closed" "MR: https://github.com/other/repo/pull/21 (1111111)"
+  co_bead t-again "MR: $gh_url/23 ($(echo "$co_23a" | cut -c1-7))" "MR: $gh_url/23 ($(echo "$co_23" | cut -c1-7))"
+  co_bead t-in "MR: $gh_url/29 ($(echo "$co_base" | cut -c1-7))"
+  co_bead t-gone "MR: $gh_url/27 (1111111)"
+  co_bead t-moved "MR: $gh_url/28 (1111111)"
+  co_bead t-two "MR: $gh_url/26 ($(echo "$co_21" | cut -c1-7))" "MR: $gh_url/23 ($(echo "$co_23a" | cut -c1-7))"
+} | jq -s . >"$cof/beads.json"
+# In another case than the MRs' URLs: the source doneness is sent must not depend on it.
+gx -C "$coc" remote add origin git@github.com:Example-Org/Example-Repo.git
+
+run_bl correction
+if [ "$rc" = 2 ]; then pass; else fail "correction with no argument: want exit 2, got $rc"; fi
+run_bl correction --all
+if [ "$rc" = 2 ]; then pass; else fail "correction with a flag for an ID: want exit 2, got $rc"; fi
+
+run_co t-rej
+expect "correction: a rejected pull request is filed" 0 "correction !21=filed t-new closed" ""
+if [ "$(cat "$cof/fetched")" = refs/pull/21/head ]; then pass
+else fail "correction: want the pull request's own ref fetched, got $(cat "$cof/fetched")"; fi
+co_want=$(lines "Bead: t-rej" "MR: 21, feat: x (t-rej)" "Closed without merging." "" \
+  "Comments, newest first:" "" "[2026-12-01T04:00:00Z]" \
+  "no: \`\$(touch pwned)\` belongs in the parser" "" \
+  "[2026-12-01T03:00:00Z changes requested]" "" "" "[2026-12-01T02:00:00Z r.txt:1]" "wrong layer" "" \
+  "[2026-12-01T01:00:00Z]" "an early remark")
+if [ "$(jq -s length "$cof/signals")" = 1 ] && [ "$(jq -r .summary "$cof/signals")" = "$co_want" ] &&
+   [ "$(jq -r '"\(.kind) \(.source) \(.key)"' "$cof/signals")" = "correction https://$gh_r MR 21" ] &&
+   jq -r .logs "$cof/signals" | grep -qxF '+a rejected line' &&
+   ! jq -r .logs "$cof/signals" | grep -q 'work on the target'; then pass
+else fail "correction: the evidence of a rejected pull request: $(cat "$cof/signals")"; fi
+if [ ! -e "$coc/pwned" ]; then pass; else fail "correction ran a comment's text"; fi
+
+run_co t-ok
+expect "correction: a clean merge files nothing, the target merged in after the hand-over" 0 \
+  "correction !22=none unchanged" ""
+run_co t-same
+expect "correction: a merge of the very sha handed over files nothing" 0 "correction !22=none unchanged" ""
+if [ ! -e "$cof/signals" ] && [ ! -e "$cof/fetched" ]; then pass
+else fail "correction: a clean merge sent doneness something, or fetched"; fi
+
+run_co t-ed
+expect "correction: a commit past the hand-over is filed, one MR on two lines once" 0 \
+  "correction !23=filed t-new changed" ""
+if [ "$(jq -s length "$cof/signals")" = 1 ] &&
+   jq -r .summary "$cof/signals" | grep -q '^Merged with 1 commit(s) pushed after the hand-over' &&
+   jq -r .logs "$cof/signals" | grep -qxF '+as the person fixed it' &&
+   jq -r .logs "$cof/signals" | grep -qxF -- '-as handed over' &&
+   jq -r .logs "$cof/signals" | grep -q '^commit [0-9a-f]* change e.txt$' &&
+   ! grep -q 'person@example.com' "$cof/signals"; then pass
+else fail "correction: the evidence of a changed pull request: $(cat "$cof/signals")"; fi
+
+run_co t-two
+expect "correction: a rejected pull request before the one that landed is read too" 0 \
+  "$(lines "correction !23=filed t-new changed" "correction !26=filed t-new closed")" ""
+run_co t-in
+expect "correction: a rejected pull request whose commits are in the target" 0 \
+  "correction !29=filed t-new closed" ""
+if jq -r .summary "$cof/signals" | grep -qxF \
+     'Closed without merging. It changes nothing that main does not have, so there is no diff.'; then pass
+else fail "correction: an empty diff goes unsaid: $(cat "$cof/signals")"; fi
+for co_c in "t-again|correction !23=none unchanged" \
+            "t-rw|correction !24=unknown the branch no longer holds the sha handed over, so it was rewritten" \
+            "t-open|correction !25=none opened" \
+            "t-nosha|correction !23=skipped the MR does not name t-nosha" \
+            "t-other|correction !21=skipped the MR does not name t-other" \
+            "t-text|correction=none no MR on t-text"; do
+  run_co "${co_c%%|*}"
+  expect "correction: ${co_c%%|*}" 0 "${co_c#*|}" ""
+  if [ ! -e "$cof/signals" ]; then pass; else fail "correction: ${co_c%%|*} sent doneness something"; fi
+done
+co_pr 23 MERGED "$co_23" 'feat: x (t-nosha)'
+run_co t-nosha
+expect "correction: merged with no sha recorded is not known to be clean" 0 \
+  "correction !23=unknown no sha was recorded at the hand-over" ""
+
+# doneness decides whether the bead is new, and its refusal is that MR's failure.
+echo 'exists t-old' >"$cof/answer"
+run_co t-rej
+expect "correction: a bead filed before is named, not filed again" 0 "correction !21=exists t-old closed" ""
+echo 'appended t-old' >"$cof/answer"
+run_co t-rej
+expect "correction: a bead that had lost its evidence" 0 "correction !21=filed t-old closed" ""
+echo 'what' >"$cof/answer"
+run_co t-rej
+expect "correction: an answer that names no bead" 1 "" \
+  "correction !21 did NOT run: doneness intake did not answer with a bead"
+rm -f "$cof/answer"
+echo 'doneness intake: no' >"$cof/doneness.err"
+run_co t-rej
+expect "correction: doneness failing" 1 "" \
+  "$(lines 'doneness: doneness intake: no' 'correction !21 did NOT run: doneness intake failed')"
+rm -f "$cof/doneness.err"
+# Evidence that cannot be read whole is not filed in part.
+echo 'HTTP 502' >"$cof/api.err"
+run_co t-rej
+expect "correction: comments that cannot be read file nothing" 1 "" \
+  "$(lines 'gh: HTTP 502' "correction !21 did NOT run: the MR's comments could not be read")"
+if [ ! -e "$cof/signals" ]; then pass; else fail "correction: filed without its comments"; fi
+rm -f "$cof/api.err"
+# One MR that fails does not stop the next, and is not forgotten when that one works.
+mv "$cof/pr-23.json" "$cof/pr-23.gone"
+run_co t-two
+if [ "$rc" = 1 ] && [ "$(cat "$out")" = "correction !26=filed t-new closed" ] &&
+   grep -q '^correction !23 did NOT run: ' "$err"; then pass
+else fail "correction: one MR of two failing: got $rc [$(cat "$out")] [$(cat "$err")]"; fi
+mv "$cof/pr-23.gone" "$cof/pr-23.json"
+# A head that cannot be had is not judged from what is here.
+co_pr 27 CLOSED 1111111111111111111111111111111111111111 'feat: x (t-gone)'
+co_pr 28 CLOSED 1111111111111111111111111111111111111111 'feat: x (t-moved)'
+gx -C "$cog" push -q "$co_remote" b21:refs/pull/28/head
+run_co t-gone
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ ! -e "$cof/signals" ] &&
+   grep -qxF 'correction !27 did NOT run: git fetch of refs/pull/27/head failed' "$err"; then pass
+else fail "correction: a ref origin does not have: got $rc [$(cat "$out")] [$(cat "$err")]"; fi
+run_co t-moved
+expect "correction: a ref that does not hold the MR's head" 1 "" \
+  "correction !28 did NOT run: refs/pull/28/head does not hold the MR's head"
+# A stacked pull request whose target was never fetched here.
+jq -c '.baseRefName = "stack"' "$cof/pr-21.json" >"$cof/pr-21.stack"
+mv "$cof/pr-21.json" "$cof/pr-21.main"
+mv "$cof/pr-21.stack" "$cof/pr-21.json"
+run_co t-rej
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ ! -e "$cof/signals" ] && [ "$(tail -n 1 "$err")" = \
+     "correction !21 did NOT run: origin/stack and the MR's head have no merge base here" ]; then pass
+else fail "correction: a target that is not here: got $rc [$(cat "$out")] [$(cat "$err")]"; fi
+mv "$cof/pr-21.main" "$cof/pr-21.json"
+run_co t-none
+if [ "$rc" = 1 ] && [ ! -s "$out" ] &&
+   [ "$(tail -n 1 "$err")" = "correction did NOT run: bd show's answer for t-none did not parse" ]; then pass
+else fail "correction: a bead bd does not have: want a did-NOT line, got $rc: $(cat "$err")"; fi
+
+# GitLab: glab's calls, its system notes left out, and the MR's ref by GitLab's name.
+gx -C "$coc" remote set-url origin "$gl_origin"
+gx -C "$coc" gc -q --prune=now 2>/dev/null || true
+printf '%s\n' '{"web_url":"https://gitlab.com/example-group/example-proj"}' >"$cof/repo.json"
+jq -n -c --arg h "$co_21" --arg u "$gl_url/21" '{iid: 21, state: "closed", source_branch: "b21",
+  sha: $h, target_branch: "main", web_url: $u, title: "feat: x (t-gl)", description: ""}' >"$cof/mr-21.json"
+printf '%s\n' '[{"created_at":"2026-12-01T03:00:00Z","system":true,"body":"closed"},
+ {"created_at":"2026-12-01T02:40:00Z","system":false,"internal":true,"body":"for members only"},
+ {"created_at":"2026-12-01T02:20:00Z","system":false,"confidential":true,"body":"for members only"},
+ {"created_at":"2026-12-01T02:00:00Z","system":false,"body":"not this way",
+  "position":{"new_path":"r.txt","new_line":1}}]' >"$cof/notes.json"
+co_bead t-gl "MR: $gl_url/21 (1111111)" | jq -s . >"$cof/beads.json"
+run_co t-gl
+expect "correction on gitlab: a rejected MR is filed" 0 "correction !21=filed t-new closed" ""
+if [ "$(jq -r .summary "$cof/signals" | sed -n '5,$p')" = \
+     "$(lines "Comments, newest first:" "" "[2026-12-01T02:00:00Z r.txt:1]" "not this way")" ]; then pass
+else fail "correction on gitlab: the comments: $(jq -r .summary "$cof/signals")"; fi
+if [ "$(cat "$cof/fetched")" = refs/merge-requests/21/head ]; then pass
+else fail "correction on gitlab: want the MR's own ref fetched, got $(cat "$cof/fetched")"; fi
+# The heading that marks the agent's own note is the one /land-mr posts.
+if grep -qxF '### Agent review (gstack /review)' "$root/skills/land-mr/SKILL.md" &&
+   grep -qF '### Agent review \\(gstack /review\\)' "$bl"; then pass
+else fail "correction looks for another heading than the review note /land-mr posts"; fi
+
+# SKILL.md calls it in the sweep, and only there.
+if [ "$(grep -c "bin/bead-loop' correction '<id>'" "$skill")" = 1 ]; then pass
+else fail "SKILL.md does not call bead-loop correction once"; fi
+
 # Every glab and gh call sits in the script's adapter section, between its two marker lines.
 # host_strays <script>: prints each line outside the section that names glab or gh as a word and
 # is not a whole-line comment, or that uses one of the names loop_host sets ($lh_cli, $lh_list,

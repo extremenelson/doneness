@@ -97,15 +97,15 @@ func checkBd(e *env) {
 
 	// doneness intake: open a bead, then find it again.
 	sig := intake.Signal{Source: "ci", Kind: "alarm", Key: "k", Title: "An alarm", Summary: "zebrafish-1"}
-	id, created, err := intake.Record(ctx, dir, sig, "It is quiet.", func(string) bool { return false }, e.bd)
-	if err != nil || !created {
-		e.Fatalf("bd: doneness intake opened no bead (created %v): %v", created, err)
+	id, did, err := intake.Record(ctx, dir, sig, "It is quiet.", func(string) bool { return false }, e.bd)
+	if err != nil || did != intake.Created {
+		e.Fatalf("bd: doneness intake opened no bead (%q): %v", did, err)
 	}
-	again, created, err := intake.Record(ctx, dir, sig, "", func(string) bool { return false }, e.bd)
-	if err != nil || created || again != id {
-		e.Errorf("bd: a repeated signal went to %q (created %v, %v), not to %q", again, created, err, id)
+	again, did, err := intake.Record(ctx, dir, sig, "", func(string) bool { return false }, e.bd)
+	if err != nil || did != intake.Appended || again != id {
+		e.Errorf("bd: a repeated signal went to %q (%q, %v), not to %q", again, did, err, id)
 	}
-	e.fields(e.said("bd list --external-ref"), field{"[].id", is(id)}, field{"[].status", is("open")}, field{"[].created_at", stamp})
+	e.fields(e.said("bd list --external-ref"), field{"[].id", is(id)}, field{"[].status", is("open")}, field{"[].created_at", stamp}, field{"[].comment_count", number})
 
 	head := e.create(dir, "the head", "--labels", "topic")
 	waits := e.create(dir, "the dependent")

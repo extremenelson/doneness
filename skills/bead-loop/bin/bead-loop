@@ -31,7 +31,8 @@
 #     the `bops-*` subcommands and that call ask bops, capped by `timeout` or `gtimeout` at
 #     BEAD_LOOP_BOPS_CAP seconds; `host` reads the protocol file it is given and asks git
 #     for origin's URL, then glab or gh about that repository, and `host note` reads stdin;
-#     and where origin is on github.com, `stale`, `merge-read`, `closed-mrs` and
+#     `correction` asks bd and glab, fetches from origin, and has doneness write a bead;
+#     and where origin is on github.com, `stale`, `merge-read`, `closed-mrs`, `correction` and
 #     `handback-mrs` ask gh in glab's place, and `arm-mr` asks neither (loop_host);
 #   - result lines on stdout, byte-identical to the block each subcommand replaces, and
 #     diagnostics on stderr, also as the block printed them;
@@ -76,6 +77,9 @@ usage: bead-loop <subcommand> [arguments]
   merge-read           the merge read: a row per in_progress bead naming one of this repo's MRs
   closed-mrs <label>   the closed-MR read: merge-read's row for each closed bead of the run
                        whose span holds an mr: entry, looked up from those entries
+  correction <id>      the sweep's: for each MR on the bead that a person rejected, or changed after
+                       its hand-over, file one bead asking which rule would have caught it:
+                       correction !<n>=filed <bead> <why>, exists, none, skipped or unknown
   other-runs <label>   other loop runs' beads in flight, <label> being this run's
   ready [--exclude-label <a,b>] [--label <name>] [--parent <id>] [--offset <n>]
         [--pool <p> --primary <p> --pools "<names>"]
@@ -190,7 +194,7 @@ EOF
 # output changed, only the agent's rules, for the owner question; 37: handback's
 # review= line and review entry stop, runstate's review-unfinished tag, and the agent's rule for
 # the review field; 38: host's text op, which the sweep reads; 39: host's risk-label op, which
-# /land-mr calls, and the agent's rule for a refused one).
+# /land-mr calls, and the agent's rule for a refused one; 40: correction).
 # Not raised for
 # runstate printing `-` for an assignee bd answers as an empty string: that column
 # printed blank before, and `-` is the form SKILL.md already reads. Nor for branch-matches
@@ -203,7 +207,7 @@ EOF
 # assignee that is only white space, for the empty string's reason. Nor for host's GitLab calls
 # naming origin's project with -R and auth naming gitlab.com: every line is as before,
 # and an origin path that is not <group>/<project> is a did-NOT-run line, never a verdict.
-CONTRACT=39
+CONTRACT=40
 
 # The labels that keep a bead from dispatch before any protocol adds its own: step 2's
 # candidate list excludes them and the read-back reports `label` for them. One list, so the two
@@ -354,6 +358,15 @@ def mr_pairs($i; $b): reverse
   | .[]
   | "k\($i) \($b.id | tostring | clean) \(clean)"
     + " \($b.assignee | who)";'
+
+# names($id): does the MR's title or description, in GitLab's field names, name the bead as a
+# whole ID? mr_rows and correction share it. Every regular-expression metacharacter in the id is
+# escaped, not only `.`, so the MR must name that text literally. bd_fetch passes only IDs of a
+# bead ID's shape, so `.` is the one that can occur; the rest is defence in depth.
+# shellcheck disable=SC2016  # jq's $id, not the shell's
+JQ_NAMES='def names($id): ($id | gsub("(?<c>[\\\\.^$|?*+()\\[\\]{}])"; "\\\(.c)")) as $re
+  | ((.title // "") + "\n" + (.description // ""))
+  | test("(?<![a-z0-9.-])" + $re + "(?![a-z0-9-]|\\.[0-9])");'
 
 # relay_err <prefix> <file>: another program's stderr, relayed to ours as stale, merge-read and
 # handback-mrs relay glab's. At most its first three lines, each with <prefix> ahead of it, so
@@ -1723,14 +1736,9 @@ mr_rows() {
       cat "$1/miss" >&2; open=no
       printf '%s %s: %s did NOT run\n' "$id" "$ref" "$lh_view" >&2
       relay_err "$lh_view: " "$1/err"
-    # The id is the cleaned one from pairs. Every regular-expression metacharacter in it is
-    # escaped, not only `.`, so the MR must name that text literally. bd_fetch passes
-    # only IDs of a bead ID's shape, so `.` is the one that can occur; the rest is defence in
-    # depth.
-    elif ! row=$(jq -r --arg id "$id" "$JQ_CLEAN"'
-        ($id | gsub("(?<c>[\\\\.^$|?*+()\\[\\]{}])"; "\\\(.c)")) as $re
-        | select(((.title // "") + "\n" + (.description // ""))
-                 | test("(?<![a-z0-9.-])" + $re + "(?![a-z0-9-]|\\.[0-9])"))
+    # The id is the cleaned one from pairs.
+    elif ! row=$(jq -r --arg id "$id" "$JQ_CLEAN$JQ_NAMES"'
+        select(names($id))
         | [$id, "!\(.iid)", .state, .source_branch, .sha,
            ([.merge_commit_sha, .squash_commit_sha,
              (if .state == "merged" then .sha else empty end)]
@@ -1791,6 +1799,171 @@ cmd_closed_mrs() {
   fi
   rm -rf "$d"
   [ "$ran" = yes ] || exit 1
+}
+
+# The sweep's correction read: for each MR recorded on bead <id>, did a person reject it or change
+# it after it was handed over? If so, file one bead, through `doneness intake`, that asks the
+# owner which rule would have caught it.
+# Not a port. The MRs are those on the bead's `MR:`, `PR:` and `loop-run:... mr:` lines, which the
+# landing skill and the loop write, so an earlier MR that was rejected before its bead landed
+# through a later one is read too; a reference in any other text is not. As in the merge read,
+# the MR must name the bead. Rejected is closed without merging. Changed is merged with commits
+# on the source branch past the sha the landing skill recorded beside the URL, the last one if it
+# recorded several: an agent is done when it hands over. Merges of the target into the branch do
+# not count, nor is a commit's author read, since a person and their agents often share one.
+# Stdout is a line per MR, by number, or one for a bead with none:
+#   correction !<n>=filed <bead> <closed|changed>    a new bead, or the evidence one had lost
+#   correction !<n>=exists <bead> <closed|changed>   filed before; nothing written
+#   correction !<n>=none <opened|unchanged>          or another state the host gives
+#   correction !<n>=skipped the MR does not name <id>
+#   correction !<n>=unknown <why>                    merged, and what was handed over is not known
+#   correction=none no MR on <id>
+# An MR that could not be read or filed is `correction !<n> did NOT run: <why>` on stderr, after
+# up to three lines of the failed tool's own, and the others still run; exit 1 at the end.
+# The evidence, the MR's title, comments and diff, is other people's text. It goes to doneness on
+# stdin as JSON, never as an argument, and doneness withholds each line the leak denylist matches
+# before it writes. The sha of an MR's head is fetched from origin, no ref is written.
+# Reads bd, the host, git and doneness, in the current directory's repository.
+cmd_correction() {
+  { [ "$#" -eq 1 ] && id_shape_ok "$1"; } || usage_error "correction takes one argument, a bead ID"
+  id=$1
+  co_all() { printf 'correction did NOT run: %s\n' "$1" >&2; exit 1; }
+  for co_t in jq doneness; do
+    command -v "$co_t" >/dev/null 2>&1 || co_all "$co_t is not on PATH"
+  done
+  cd_=$(mktemp -d "${TMPDIR:-/tmp}/bead-loop-correction.XXXXXX") || co_all "mktemp failed"
+  trap 'rm -rf "$cd_"' EXIT
+  trap 'rm -rf "$cd_"; exit 129' HUP
+  trap 'rm -rf "$cd_"; exit 130' INT
+  trap 'rm -rf "$cd_"; exit 143' TERM
+  loop_host
+  loop_repo "$cd_" || co_all "origin's repository could not be read"
+  relay_run '' 'bd show' "$cd_/show.err" bd show --include-comments --json "$id" >"$cd_/bead" ||
+    co_all "bd show $id failed"
+  # `<n> <sha or ->`, one per MR.
+  jq -r --arg repo "$repo" --arg h "$lh" --arg id "$id" "$JQ_SPAN$JQ_MRREFS"'
+      if type == "array" and length == 1 and .[0].id == $id then .[0] else error("not the bead") end
+      | [ entry_lines[]
+          | capture("^(?:MR|PR|loop-run:[^ ]+ mr): (?<r>.*)$").r
+          | . as $l
+          | [mr_refs($repo; $h)][0] | select(. != null)
+          | { n: (iid | tonumber), sha: ([$l | capture("\\((?<s>[0-9a-f]{7,40})\\)").s][0]) } ]
+      | group_by(.n)[]
+      | "\(.[0].n) \([.[].sha | values] | last // "-")"' "$cd_/bead" >"$cd_/mrs" 2>"$cd_/err" || {
+    relay_err 'jq: ' "$cd_/err"
+    co_all "bd show's answer for $id did not parse"
+  }
+  if [ ! -s "$cd_/mrs" ]; then
+    echo "correction=none no MR on $id"
+    return 0
+  fi
+  co_rc=0
+  while read -r co_n co_sha; do
+    co_one "$co_n" "$co_sha" </dev/null || co_rc=1
+  done <"$cd_/mrs"
+  return "$co_rc"
+}
+
+# co_fail <why> [<prefix>]: one MR's did-NOT line, $cd_/err relayed first when a prefix is given.
+co_fail() {
+  [ "$#" -lt 2 ] || relay_err "$2: " "$cd_/err"
+  printf 'correction !%s did NOT run: %s\n' "$co_n" "$1" >&2
+  return 1
+}
+
+# co_one <n> <handed-over sha or ->: one MR of $id, its line printed, non-zero for a did-NOT one.
+co_one() {
+  co_v="correction !$1="
+  loop_mr view "$1" "$cd_/mr" "$cd_/err" || { co_fail "$lh_view failed" "$lh_view"; return 1; }
+  # state, head sha, target, and whether it names the bead, `?` for a value of another shape.
+  co_row=$(jq -er --arg id "$id" --arg n "$1" "$JQ_NAMES"'
+      def word: if type == "string" and test("\\A[A-Za-z0-9._/-]+\\z") then . else "?" end;
+      if (.iid | tostring) != $n then error("the answer is another MR") else . end
+      | "\(.state | word) \(.sha | word) \(.target_branch | word) \(names($id))"' \
+    "$cd_/mr" 2>"$cd_/err") || { co_fail "$lh_view's answer did not parse" jq; return 1; }
+  read -r co_state co_head co_target co_names <<EOF
+$co_row
+EOF
+  if [ "$co_names" != true ]; then
+    echo "${co_v}skipped the MR does not name $id"
+    return 0
+  fi
+  case $co_state in
+    closed) co_what=closed ;;
+    merged) co_what=changed ;;
+    *) echo "${co_v}none $co_state"; return 0 ;;
+  esac
+  case $co_head in ''|*[!0123456789abcdef]*) co_fail "the MR has no head sha"; return 1 ;; esac
+  if [ "$co_what" = changed ]; then
+    [ "$2" != - ] || { echo "${co_v}unknown no sha was recorded at the hand-over"; return 0; }
+    case $co_head in "$2"*) echo "${co_v}none unchanged"; return 0 ;; esac
+  fi
+  if ! git cat-file -e "$co_head^{commit}" 2>/dev/null; then
+    if [ "$lh" = github ]; then co_ref=refs/pull/$1/head; else co_ref=refs/merge-requests/$1/head; fi
+    git fetch -q --no-tags --no-write-fetch-head origin "$co_ref" </dev/null >/dev/null 2>"$cd_/err" ||
+      { co_fail "git fetch of $co_ref failed" 'git fetch'; return 1; }
+    git cat-file -e "$co_head^{commit}" 2>/dev/null ||
+      { co_fail "$co_ref does not hold the MR's head"; return 1; }
+  fi
+  if [ "$co_what" = changed ]; then
+    if ! co_from=$(git rev-parse -q --verify "$2^{commit}" 2>/dev/null) ||
+       ! git merge-base --is-ancestor "$co_from" "$co_head" 2>/dev/null; then
+      echo "${co_v}unknown the branch no longer holds the sha handed over, so it was rewritten"
+      return 0
+    fi
+    # --first-parent keeps to the branch, so a merge of the target brings in none of its commits.
+    co_count=$(git rev-list --count --first-parent --no-merges "$co_from..$co_head" 2>"$cd_/err") ||
+      { co_fail "git rev-list failed" 'git rev-list'; return 1; }
+    [ "$co_count" != 0 ] || { echo "${co_v}none unchanged"; return 0; }
+    co_said="Merged with $co_count commit(s) pushed after the hand-over at $2."
+    # The subject alone: the rest of a message can end in names and addresses, as a suggestion
+    # committed on GitHub does.
+    git log --first-parent --no-merges --reverse --no-show-signature --no-color --no-ext-diff \
+      --no-textconv -p --format='commit %h %s%n' "$co_from..$co_head" >"$cd_/diff" 2>"$cd_/err" ||
+      { co_fail "git log failed" 'git log'; return 1; }
+  else
+    co_said="Closed without merging."
+    co_from=$(git merge-base "refs/remotes/origin/$co_target" "$co_head" 2>"$cd_/err") ||
+      { co_fail "origin/$co_target and the MR's head have no merge base here" 'git merge-base'; return 1; }
+    git diff --no-color --no-ext-diff --no-textconv "$co_from" "$co_head" >"$cd_/diff" 2>"$cd_/err" ||
+      { co_fail "git diff failed" 'git diff'; return 1; }
+    [ -s "$cd_/diff" ] ||
+      co_said="$co_said It changes nothing that $co_target does not have, so there is no diff."
+  fi
+  loop_comments "$1" "$cd_/comments" "$cd_/err" ||
+    { co_fail "the MR's comments could not be read" "$lh_cli"; return 1; }
+  # doneness keeps the first 4 KiB of the summary and 16 KiB of the diff; this only bounds what it
+  # is sent, since it refuses input over 4 MiB.
+  if ! { head -c 65536 "$cd_/comments" >"$cd_/said" && head -c 262144 "$cd_/diff" >"$cd_/start"; } 2>"$cd_/err" ||
+     ! jq -n --arg id "$id" --arg n "$1" --arg repo "$repo" --arg said "$co_said" \
+         --slurpfile mr "$cd_/mr" --rawfile comments "$cd_/said" --rawfile diff "$cd_/start" '
+         # Both hosts ignore case in a project path, and two clones can spell it in two ways.
+         { source: ($repo | ascii_downcase), kind: "correction", key: "MR \($n)",
+           title: "Which rule would have caught the correction to \($id)? (MR \($n))",
+           summary: ("Bead: \($id)\nMR: \($n), \($mr[0].title | tostring | gsub("\\s+"; " "))\n\($said)\n\n"
+             + (if $comments == "" then "It has no comments." else "Comments, newest first:\n\n" + $comments end)),
+           logs: $diff }' >"$cd_/signal" 2>"$cd_/err"
+  then
+    co_fail "the evidence could not be put together" jq
+    return 1
+  fi
+  if ! doneness intake <"$cd_/signal" >"$cd_/filed" 2>"$cd_/err"; then
+    co_fail "doneness intake failed" 'doneness'
+    return 1
+  fi
+  # Its warning that no denylist is set is worth reading on a run that worked.
+  relay_err 'doneness: ' "$cd_/err" || :
+  read -r co_did co_bead co_more <"$cd_/filed" || :
+  case $co_did in
+    created|appended) co_did=filed ;;
+    exists) ;;
+    *) co_did= ;;
+  esac
+  if [ -z "$co_did" ] || [ -n "$co_more" ] || ! id_shape_ok "$co_bead"; then
+    co_fail "doneness intake did not answer with a bead"
+    return 1
+  fi
+  echo "$co_v$co_did $co_bead $co_what"
 }
 
 # SKILL.md's "Other runs' work in flight", ported
@@ -4784,7 +4957,7 @@ cmd_branch_release() {
 # place, so each spelling lives here once (decided 2026-12-01 by the owner; as
 # subcommands of this script rather than another script pair, the same day). /bead-loop's step
 # 0, arming read-back and sweep call its detect, auth, view and text ops. merge-read, closed-mrs,
-# stale and handback-mrs reach either host through loop_host, loop_mr and loop_repo below, their
+# stale, correction and handback-mrs reach either host through loop_host, loop_mr and loop_repo below, their
 # GitLab calls word for word as they were and their GitHub ones sharing this adapter's origin
 # reading and gh fields, so their output keeps its own shape on both hosts; arm-mr stays
 # GitLab-only.
@@ -4876,7 +5049,7 @@ cmd_branch_release() {
 # the Host line reader has none of max-agents' guards against a near-miss spelling; open, note
 # and risk-label write to the host from a command line with no glab word in it, which the land gate, keyed
 # on that word, does not see; the loop's own GitLab reads (stale, merge-read, closed-mrs,
-# handback-mrs, arm-mr) still pass no -R, so glab picks their project itself and they can read
+# correction, handback-mrs, arm-mr) still pass no -R, so glab picks their project itself and they can read
 # another project's MR of the same number than the one open made there; and open reads origin's
 # fetch URL, so a pushurl naming another project opens the MR from that project's branch of the
 # same name. open passes `--head <current branch>` on GitHub and
@@ -5053,7 +5226,7 @@ gl_repo() {
 }
 
 # ---- the loop's host ----------------------------------------------------------------------------
-# The loop's own reads, stale, merge-read, closed-mrs and handback-mrs, and the arming check
+# The loop's own reads, stale, merge-read, closed-mrs, correction and handback-mrs, and the arming check
 # arm-mr, ask the host through loop_host, then loop_mr or loop_repo, so a GitHub-hosted repo runs
 # the loop.
 #
@@ -5211,6 +5384,46 @@ gh_mr() {
     return 1
   }
   rm -f "$3.gh"
+}
+
+# loop_comments <n> <out> <err>: what people wrote on MR <n>, as text in <out>, newest first, since
+# the reason for a rejection comes last: `[<when> <where>]`, then the comment. <where> is a review's
+# verdict or an inline comment's file and line. Left out are GitLab's own notes and its internal
+# ones, which only members may read, a review of ours not yet submitted, the review note /land-mr
+# posts, whose heading can come after its Evidence section, and who wrote each, which a public
+# ledger need not repeat. <out> is empty when there are none. On GitHub the inline comments are a
+# call of their own, as gh pr view does not give them. Each api call reads the newest 100,
+# GitLab's own notes among them. Non-zero when a call fails, its stderr in <err>.
+loop_comments() {
+  if [ "$lh" = github ]; then
+    gh_repo_ok || { printf '%s\n' "$gr_why" >"$3"; return 1; }
+    gh pr view "$1" -R "$gh_r" --json comments,reviews </dev/null >"$2.raw" 2>"$3" || return 1
+    gh api --hostname github.com \
+      "repos/${gh_r#github.com/}/pulls/$1/comments?per_page=100&sort=created&direction=desc" \
+      </dev/null >"$2.inline" 2>"$3" || return 1
+  else
+    : >"$2.inline"
+    glab api "projects/:fullpath/merge_requests/$1/notes?per_page=100&order_by=created_at&sort=desc" \
+      </dev/null >"$2.raw" 2>"$3" || return 1
+  fi
+  jq -s -r --arg h "$lh" '
+    (if $h == "github" then
+       (.[0] | (.comments[] | {at: .createdAt, body}),
+               (.reviews[] | select(.state != "PENDING" and (.body != "" or .state == "CHANGES_REQUESTED"))
+                | {at: .submittedAt, where: (.state | ascii_downcase | gsub("_"; " ")), body})),
+       (.[1][] | {at: .created_at, where: "\(.path):\(.line // .original_line // "?")", body})
+     else
+       .[0][] | select(.system != true and .internal != true and .confidential != true)
+       | {at: .created_at, body, where: (.position // {} | (.new_path // .old_path) as $p
+          | if $p then "\($p):\(.new_line // .old_line // "?")" else null end)}
+     end)
+    | select((.body // "") | test("(^|\n)### Agent review \\(gstack /review\\)") | not)' \
+    "$2.raw" "$2.inline" >"$2.each" 2>"$3" &&
+    jq -s -r 'sort_by(.at) | reverse
+      | map("[" + ([.at, .where] | map(values) | join(" ")) + "]\n" + (.body // "") + "\n") | join("\n")' \
+      "$2.each" >"$2" 2>"$3" || return 1
+  # An empty list prints one empty line.
+  grep -q '[^[:space:]]' "$2" || : >"$2"
 }
 
 host_op_unrun() {
@@ -5603,6 +5816,7 @@ case $sub in
   max-agents) cmd_max_agents "$@" ;;
   merge-read) cmd_merge_read "$@" ;;
   closed-mrs) cmd_closed_mrs "$@" ;;
+  correction) cmd_correction "$@" ;;
   other-runs) cmd_other_runs "$@" ;;
   find-run) cmd_find_run "$@" ;;
   ready) cmd_ready "$@" ;;

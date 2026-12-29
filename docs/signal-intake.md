@@ -17,7 +17,7 @@ One JSON object, or several one after another:
 | Field | |
 |---|---|
 | `source` | Required. The system that raised it, such as `alertmanager`. |
-| `kind` | Required. `alarm`, `failed-deploy` or `error-spike`. |
+| `kind` | Required. `alarm`, `failed-deploy` or `error-spike`. (`correction` is [the bead loop's](#corrections).) |
 | `key` | Required. What names this problem within the source, the same each time it fires. |
 | `title` | Required. The bead's title. |
 | `summary`, `logs`, `at` | Text. `at` is when it fired. |
@@ -80,6 +80,26 @@ One-line fields are cut at 200 bytes, `summary` and the links at 4 KiB each, and
 such as `!12` gets a space in it, because the bead loop would take it for the
 bead's own. `links` are kept whole, so do not send a link to one of this
 repository's merge requests there.
+
+## Corrections
+
+The post-merge sweep, `/bead-loop --cleanup`, sends the kind `correction` for a merge
+request that a person closed without merging, or that got new commits after an agent handed
+it over. You do not send it yourself. It differs from a signal in four ways:
+
+- The bead asks the owner which rule would have caught the correction. It is labelled
+  `correction` and `spec-blocked`, so no agent works on it until the owner answers.
+- A repeat adds nothing, and prints `exists <id>`, whether that bead is open or closed. If the
+  open bead has no comment, its evidence was lost: the repeat adds it and prints
+  `appended <id>`.
+- `logs` holds the diff, and its first 16 KiB are kept rather than its last.
+- Each line of evidence starts with `| `, so that no line of a diff or a comment can pass for
+  the owner's own `Decided <date> by the owner`.
+
+What is published is cut and withheld as above. It includes the merge request's title, diff
+and comments, and the subjects of the new commits, without the names of who wrote them.
+GitLab's internal notes and a review not yet submitted are left out. Where more people can
+read the ledger than the code, the sweep asks you before it files one.
 
 ## Recipes
 

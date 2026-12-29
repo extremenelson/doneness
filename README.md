@@ -28,7 +28,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `doneness new [flags] <name>` | Scaffold a new Go project with the gate already wired in. |
 | `doneness leak <mode>` | Find text a private denylist forbids before it is published (see below). |
 | `doneness land hook` | A Claude Code PreToolUse hook that leaves merging to a human ([below](#doneness-land-hook)). |
-| `doneness intake` | Open a bead from an alarm, failed deploy or error spike, or add a repeat to it ([`docs/signal-intake.md`](docs/signal-intake.md)). |
+| `doneness intake` | Open a bead from an alarm, failed deploy or error spike, or add a repeat to it ([`docs/signal-intake.md`](docs/signal-intake.md)). The bead loop's sweep also files through it a question about each merge request a person rejected or changed. |
 | `doneness metrics [--days N] [--json]` | How this repository's bead loop did (default 7 days): slot use, claim-to-MR and MR-to-merge times, rework, stranded hand-backs, gate refusals, each with its source. Needs bd, and gh or glab. Exits 0 when complete, 1 when printed without the host's data, 2 on an error. |
 | `doneness risk [--json] <base>..<head>` | The risk level of a change, from the paths it touches ([Rating a change](#rating-a-change)). Reads the local repository only. |
 | `doneness upgrade [--bead <id>] [<version>]` | Move the doneness version this repository pins, in one commit on a new branch ([Pinning a version](#pinning-a-version)). |

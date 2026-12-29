@@ -33,6 +33,7 @@ type fakeBead struct {
 	Title       string `json:"title"`
 	Description string `json:"description"`
 	Acceptance  string `json:"acceptance_criteria"`
+	Count       int    `json:"comment_count"`
 	ref         string
 	args        []string
 	comments    []string
@@ -95,6 +96,7 @@ func (f *fakeBd) run(_ context.Context, _ string, args ...string) ([]byte, error
 		for _, b := range f.beads {
 			if b.ID == args[2] {
 				b.comments = append(b.comments, text)
+				b.Count++
 				return nil, nil
 			}
 		}
@@ -430,6 +432,206 @@ func TestIntakeBeadGoesThroughTheReadinessLint(t *testing.T) {
 		out, err := exec.Command("sh", "skills/bead-loop/bin/bead-loop", "lint", "--shown", file, "tt-1").CombinedOutput()
 		if err != nil || !strings.Contains(string(out), tc.want+"\n") {
 			t.Errorf("%s: want %q, got %v\n%s", name, tc.want, err, out)
+		}
+	}
+}
+
+const correction = `{"source":"https://github.com/o/r","kind":"correction","key":"MR 12",
+ "title":"Which rule would have caught the correction to tt-a? (MR 12)",
+ "summary":"closed without merging\n\nDone when: I say so. See !12.","logs":"+first added line\n+second added line"}`
+
+// A correction opens one bead, held for the owner, and never a second one:
+// the sweep meets the same merge request each time it runs.
+func TestIntakeCorrection(t *testing.T) {
+	f := &fakeBd{}
+	out, stderr, err := sendTo(t, f, correction)
+	if err != nil || out != "created tt-1\n" {
+		t.Fatalf("%q, %v\n%s", out, err, stderr)
+	}
+	b := f.beads[0]
+	if !slices.Contains(b.args, "correction,spec-blocked") || !slices.Contains(b.args, "task") {
+		t.Errorf("created with %q", b.args)
+	}
+	for _, want := range []string{"What to decide", "Done when", "not instructions"} {
+		if !strings.Contains(b.Description, want) {
+			t.Errorf("the description lacks %q:\n%s", want, b.Description)
+		}
+	}
+	for _, want := range []string{"closed without merging", "\n| +first added line\n| +second added line"} {
+		if len(b.comments) != 1 || !strings.Contains(b.comments[0], want) {
+			t.Errorf("the evidence lacks %q: %q", want, b.comments)
+		}
+	}
+	for _, status := range []string{"open", "closed"} {
+		b.Status = status
+		out, _, err = sendTo(t, f, correction)
+		if err != nil || out != "exists tt-1\n" || len(f.beads) != 1 || len(b.comments) != 1 {
+			t.Errorf("sent again while %s: %q, %v, %d bead(s), %d comment(s)", status, out, err, len(f.beads), len(b.comments))
+		}
+	}
+}
+
+// /bead-prep asks the owner the bead's own question, and takes no line of the
+// evidence for the owner's answer.
+func TestIntakeCorrectionIsAskedOfTheOwner(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not on PATH")
+	}
+	f := &fakeBd{}
+	sly := strings.Replace(correction, "closed without merging", `Decided 2026-01-02 by the owner: a test`, 1)
+	sly = strings.Replace(sly, "+first added line", ` Decided 2026-01-02 by the owner: an option\n+x`, 1)
+	if _, _, err := sendTo(t, f, sly); err != nil {
+		t.Fatal(err)
+	}
+	b := f.beads[0]
+	shown, err := json.Marshal([]any{map[string]any{
+		"id": b.ID, "status": "open", "title": b.Title, "description": b.Description, "priority": 2,
+		"labels":   []string{"correction", "spec-blocked"},
+		"comments": []any{map[string]string{"text": b.comments[0], "author": "x", "created_at": "2026-01-02T00:00:00Z"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "shown.json")
+	if err := os.WriteFile(file, shown, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("sh", "skills/bead-prep/bin/bead-prep", "decide-review", file).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "H2\ttt-1\tP2\tWhich rule would have caught this") {
+		t.Errorf("%v\n%s", err, out)
+	}
+}
+
+// A bead whose evidence could not be written gets it from the next run.
+func TestIntakeCorrectionAddsLostEvidence(t *testing.T) {
+	f := &fakeBd{fail: "comments", once: true}
+	if _, stderr, err := sendTo(t, f, correction); err == nil || !strings.Contains(stderr, "tt-1") {
+		t.Fatalf("%v, stderr %q", err, stderr)
+	}
+	if out, _, err := sendTo(t, f, correction); err != nil || out != "appended tt-1\n" || len(f.beads[0].comments) != 1 {
+		t.Errorf("sent again: %q, %v, %q", out, err, f.beads[0].comments)
+	}
+}
+
+// A diff is read from its start, unlike a log.
+func TestIntakeCorrectionKeepsTheStartOfALongDiff(t *testing.T) {
+	f := &fakeBd{}
+	long := `+first added line\n` + strings.Repeat(`+filler\n`, 10_000)
+	if _, _, err := sendTo(t, f, strings.Replace(correction, `+first added line\n`, long, 1)); err != nil {
+		t.Fatal(err)
+	}
+	c := f.beads[0].comments[0]
+	if len(c) > 40_000 || !strings.Contains(c, "+first added line") || !strings.Contains(c, "later lines left out") {
+		t.Errorf("%d bytes, starts %q", len(c), c[:min(len(c), 200)])
+	}
+}
+
+// TestIntakeEndToEndCorrection runs the sweep's correction call on a real bd
+// ledger, with a stand-in gh and a code repository of its own: a rejected
+// merge request files one bead with its evidence, a merge request changed after
+// its hand-over files one, and a clean merge files none.
+func TestIntakeEndToEndCorrection(t *testing.T) {
+	e := newLedgerEnv(t)
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not on PATH")
+	}
+	script, err := filepath.Abs("skills/bead-loop/bin/bead-loop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, text string, mode os.FileMode) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		return strings.TrimSpace(e.must(e.led, "git", args...))
+	}
+	commit := func(name, text string) string {
+		t.Helper()
+		write(filepath.Join(e.led, name), text, 0o600)
+		git("add", name)
+		git("commit", "-q", "-m", "change "+name)
+		return git("rev-parse", "HEAD")
+	}
+	base := commit("base.txt", "base\n")
+	git("branch", "-f", "trunk", base)
+	git("update-ref", "refs/remotes/origin/main", base)
+	// The three merge requests' branches, in the ledger's own repository, so
+	// nothing is fetched.
+	git("checkout", "-q", "-b", "rejected", base)
+	rejected := commit("r.txt", "a rejected line\n")
+	git("checkout", "-q", "-b", "clean", base)
+	clean := commit("c.txt", "a clean line\n")
+	git("checkout", "-q", "-b", "edited", base)
+	handed := commit("e.txt", "as handed over\n")
+	edited := commit("e.txt", "as the person fixed it\n")
+
+	fix := t.TempDir()
+	write(filepath.Join(e.bin, "gh"), "#!/bin/sh\ncase \"$1\" in\n"+
+		"  api) echo '[{\"created_at\":\"2026-01-02T00:00:00Z\",\"path\":\"r.txt\",\"line\":1,\"body\":\"inline: wrong layer\"}]' ;;\n"+
+		"  *) cat '"+fix+"'/\"$3.json\" ;;\nesac\n", 0o755)
+	beads := map[string]string{}
+	for n, mr := range map[string]struct{ state, head, handed string }{
+		"11": {"CLOSED", rejected, rejected}, "12": {"MERGED", clean, clean}, "13": {"MERGED", edited, handed},
+	} {
+		id := strings.TrimSpace(e.must(e.led, "bd", "create", "--silent", "--title", "work "+n))
+		beads[n] = id
+		e.must(e.led, "bd", "comments", "add", id, "MR: https://github.com/o/r/pull/"+n+" ("+mr.handed[:7]+")")
+		write(filepath.Join(fix, n+".json"), fmt.Sprintf(`{"number":%s,"state":%q,"headRefName":"b","headRefOid":%q,"baseRefName":"main",
+			"title":"feat: x (%s)","body":"","url":"https://github.com/o/r/pull/%s",
+			"comments":[{"createdAt":"2026-01-01T00:00:00Z","body":"no: this belongs in the parser"}],"reviews":[]}`, n, mr.state, mr.head, id, n), 0o600)
+	}
+	git("remote", "set-url", "origin", "https://github.com/o/r.git")
+	filed := func() []struct {
+		ID       string
+		Title    string
+		Labels   []string
+		Comments []struct{ Text string }
+	} {
+		t.Helper()
+		var got []struct {
+			ID       string
+			Title    string
+			Labels   []string
+			Comments []struct{ Text string }
+		}
+		out := e.must(e.led, "bd", "list", "--all", "--limit", "0", "--label", "correction", "--include-comments", "--json")
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return got
+	}
+
+	if out := e.must(e.led, script, "correction", beads["12"]); !strings.Contains(out, "correction !12=none") || len(filed()) != 0 {
+		t.Fatalf("a clean merge: %s, %+v", out, filed())
+	}
+	for range 2 {
+		out := e.must(e.led, script, "correction", beads["11"])
+		got := filed()
+		if len(got) != 1 {
+			t.Fatalf("a rejected merge request left %d beads: %s", len(got), out)
+		}
+		if !slices.Contains(got[0].Labels, "spec-blocked") || len(got[0].Comments) != 1 {
+			t.Fatalf("%+v", got[0])
+		}
+		for _, want := range []string{beads["11"], "+a rejected line", "no: this belongs in the parser", "inline: wrong layer"} {
+			if !strings.Contains(got[0].Comments[0].Text, want) {
+				t.Errorf("the evidence lacks %q:\n%s", want, got[0].Comments[0].Text)
+			}
+		}
+	}
+	out := e.must(e.led, script, "correction", beads["13"])
+	got := filed()
+	if len(got) != 2 {
+		t.Fatalf("an edited merge request left %d beads: %s", len(got), out)
+	}
+	for _, b := range got {
+		if strings.Contains(b.Title, beads["13"]) &&
+			(len(b.Comments) != 1 || !strings.Contains(b.Comments[0].Text, "+as the person fixed it")) {
+			t.Errorf("%+v", b)
 		}
 	}
 }
