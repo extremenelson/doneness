@@ -245,6 +245,186 @@ func TestRefusesImpliedPushToTarget(t *testing.T) {
 		wantAllowed(t, dir, "git checkout -b new; git push -u origin HEAD")
 		wantRefused(t, dir, "git checkout main; git checkout feat; git push", "if the branch switch before it fails")
 	})
+	// What stands in a group after && runs only where the switch succeeded.
+	t.Run("after a switch and a group", func(t *testing.T) {
+		dir := newRepo(t)
+		gitRun(t, dir, "checkout", "-q", "main")
+		for _, c := range []string{
+			"git checkout -b new && { make check; git add -A; } && git push -u origin HEAD",
+			"git checkout -b new && {\n make check\n git push -u origin HEAD\n}",
+			"git checkout -b new && if make check; then echo ok; else echo no; fi && git push -u origin HEAD",
+			"git checkout -b new && for f in a b; do { echo $f; } done && git push -u origin HEAD",
+			"git checkout -b new && while false; do true || true; done && git push -u origin HEAD",
+			"git checkout -b new && (case x in a) true;; (b) false;; esac; true) && git push -u origin HEAD",
+			"git checkout -b new && { make check; } 2>&1 | tail -5 && git push -u origin HEAD",
+			"git checkout -b new && if a; then { b; }; elif { c; }; then d; else { e; }; fi && git push -u origin HEAD",
+			"git checkout -b new && until ! { a; }; do time { b; }; done && git push -u origin HEAD",
+			"git checkout -b new && select x in a b; do c; done && git push -u origin HEAD",
+			"git checkout -b new && { echo on $(date) for review; make check; } && git push -u origin HEAD",
+			"git checkout -b new && { echo \"$(date)\"; make check; } && git push -u origin HEAD",
+			"git checkout -b new && echo $(date) && { echo \"$(date)\"; make check; } && git push -u origin HEAD",
+			"git checkout -b new && for f in $(ls); do echo `date`; done && git push -u origin HEAD",
+			"out=\"$(git checkout -b new 2>&1)\" && git push -u origin HEAD",
+			"out=$(git checkout -b new 2>&1) && git push -u origin HEAD",
+			"{ out=\"$(git checkout -b new 2>&1)\" && git push -u origin HEAD; }",
+			"(out=\"$(git checkout -b new 2>&1)\" && git push -u origin HEAD)",
+			"(git checkout -b new) 2>&1 && git push -u origin HEAD",
+			"bash -c 'git checkout -b new' && git push -u origin HEAD",
+			"eval 'git checkout -b new' && git push -u origin HEAD",
+			"git checkout -b new && ! grep -r TODO . && git push -u origin HEAD",
+			"git checkout -b new && echo \"$(date)\" $(date) && git push -u origin HEAD",
+			"if true; then out=\"$(git checkout -b new)\" && git push -u origin HEAD; fi",
+			"time out=\"$(git checkout -b new)\" && git push -u origin HEAD",
+			"while out=\"$(git checkout -b new)\" && git push -u origin HEAD; do c; done",
+			"if a; then b; elif out=\"$(git checkout -b new)\" && git push -u origin HEAD; then c; fi",
+			"if a; then b; else out=\"$(git checkout -b new)\" && git push -u origin HEAD; fi",
+			"if out=\"$(git checkout -b new)\" && git push -u origin HEAD; then c; fi",
+			"until out=\"$(git checkout -b new)\" && git push -u origin HEAD; do c; done",
+			"for i in a b; do out=\"$(git checkout -b new)\" && git push -u origin HEAD; done",
+			"git checkout -b new && case if in a) b;; esac && git push -u origin HEAD",
+			"bash -c 'HUSKY=0 git checkout -b new' && git push -u origin HEAD",
+			"(git checkout feat) && git checkout -b new $(git merge-base HEAD origin/main) && git push -u origin HEAD",
+			"! true && git checkout -b new && git push -u origin HEAD",
+			"! true && (git checkout -b new) && git push -u origin HEAD",
+			// A substitution in the switch's own words.
+			"git checkout -b new $(git merge-base HEAD origin/main) && git push -u origin HEAD",
+			"git checkout -b new `git merge-base HEAD origin/main` && git push -u origin HEAD",
+			"git checkout -b new $(git merge-base HEAD origin/main) --no-track && make check && git push -u origin HEAD",
+			"git checkout -b new HEAD~$(echo 1) \"$(date)\" && git push -u origin HEAD",
+			"{ git checkout -b new $(git merge-base HEAD origin/main) && make check; } && git push -u origin new",
+		} {
+			wantAllowed(t, dir, c)
+		}
+		for _, c := range []string{
+			"git checkout -b new && { make check; }; git push -u origin HEAD",
+			"git checkout -b new && { make check; } || true; git push -u origin HEAD",
+			"git checkout -b new; { make check; } && git push -u origin HEAD",
+			"{ git checkout -b new; true; } && git push -u origin HEAD",
+			"if false; then (git checkout -b new) fi && git push -u origin HEAD",
+			"git checkout -b new && echo {; git push -u origin HEAD",
+			"git checkout -b new && '{' a; git push -u origin HEAD",
+			"git checkout -b new && '{' a; git push -u origin HEAD; }",
+			"git checkout -b new && { a; fi; git push -u origin HEAD; }",
+			"git checkout -b new && case x in a) true;; if) true;; esac; git push -u origin HEAD",
+			// Words after a substitution open no group.
+			"git checkout -b new && echo on $(date) for review; git push -u origin HEAD",
+			"git checkout -b new && echo on `date` if needed; git push -u origin HEAD",
+			"git checkout -b new && echo on $(date) for review; git push -u origin HEAD; echo $(date) done",
+			"git checkout -b new && echo on `date` for review\ngit push -u origin HEAD\necho `date` done",
+			"git checkout -b new && echo $(date) for \"$(whoami)\"; git push -u origin HEAD; echo $(date) done",
+			"git checkout -b new && echo $(echo $(date)) if needed; git push -u origin HEAD; echo $(date) fi",
+			"(git checkout -b new && echo on $(date) for review; true) && git push -u origin HEAD",
+			"git checkout -b new && echo \"$(case x in a) echo 1;; esac)\"; git push -u origin HEAD",
+			// A switch in a quoted substitution is in the group its command opens.
+			"{ out=\"$(git checkout -b new 2>&1)\"; echo \"$out\"; git push -u origin HEAD; }",
+			"if out=\"$(git checkout -b new 2>&1)\"; then echo ok; else echo \"$out\"; git push -u origin HEAD; fi",
+			"if ! out=\"$(git checkout -b new 2>&1)\"; then echo \"$out\"; git push -u origin HEAD; fi",
+			// Another command's status, or a !, hides that the switch failed.
+			"echo \"$(git checkout -b new)\" && git push -u origin HEAD",
+			"echo $(git checkout -b new) && git push -u origin HEAD",
+			"export out=\"$(git checkout -b new)\" && git push -u origin HEAD",
+			"export out=$(git checkout -b new) && git push -u origin HEAD",
+			"export a=1 out=`git checkout -b new` && git push -u origin HEAD",
+			"echo $(date) out=$(git checkout -b new) && git push -u origin HEAD",
+			"echo $(date) out=\"$(git checkout -b new)\" && git push -u origin HEAD",
+			"echo $(git checkout -b new $(git merge-base HEAD origin/main)) && git push -u origin HEAD",
+			"git checkout -b new $(git merge-base HEAD origin/main); git push -u origin HEAD",
+			"! git checkout -b new $(git merge-base HEAD origin/main) && git push -u origin HEAD",
+			"a=\"$(git checkout -b new)\" b=\"$(true)\" && git push -u origin HEAD",
+			"a=\"$(git checkout -b new)\" b=$(true) && git push -u origin HEAD",
+			"! git checkout -b new && git push -u origin HEAD",
+			"! (git checkout -b new) && git push -u origin HEAD",
+			"! out=\"$(git checkout -b new)\" && git push -u origin HEAD",
+			"! out=$(git checkout -b new) && git push -u origin HEAD",
+			"! bash -c 'git checkout -b new' && git push -u origin HEAD",
+			"! eval 'git checkout -b new' && git push -u origin HEAD",
+			// zsh's short forms leave the end out.
+			"! git checkout -b new && { echo a } && git push -u origin HEAD",
+			"git checkout -b new && { echo a }; git push -u origin HEAD",
+			"git checkout -b new && for f in a b; echo $f; git push -u origin HEAD",
+			"git checkout -b new && for x (a b) { echo $x; }; git push -u origin HEAD",
+			"git checkout -b new && if [[ -d docs ]] { echo a }; git push -u origin HEAD",
+			"(if (false) git checkout -b new) && git push -u origin HEAD",
+		} {
+			wantRefused(t, dir, c, "if the branch switch before it fails")
+		}
+		// The ) of a pattern ends no subshell, so the cd still holds.
+		other := newRepo(t)
+		wantRefused(t, other, "(cd "+dir+" && case x in a) true;; esac; git push)", pushes)
+	})
+	// git checkout restores files where the word is no branch.
+	t.Run("after a checkout of files", func(t *testing.T) {
+		dir := newRepo(t)
+		gitRun(t, dir, "checkout", "-q", "main")
+		if err := os.Mkdir(filepath.Join(dir, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "docs", "a.md"), []byte("a\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, dir, "add", "-A")
+		gitRun(t, dir, "commit", "-q", "-m", "docs")
+		gitRun(t, dir, "branch", "docs/new")
+		gitRun(t, dir, "branch", "docx")
+		gitRun(t, dir, "branch", "gone/gone")
+		for _, c := range []string{
+			"git checkout docs && git commit -am x && git push",
+			"git checkout docs && git commit -am x && git push origin HEAD",
+			"git checkout docs/ && git push",
+			"git checkout doc* && git push",
+			// xargs gives the names of files.
+			"git diff --name-only | xargs git checkout feat -- && git push",
+			"git diff --name-only | xargs git checkout feat && git push origin HEAD",
+			"git checkout HEAD && git push",
+			"git checkout feat a.md && git push",
+			"git checkout gone && git push",
+		} {
+			wantRefused(t, dir, c, pushes)
+		}
+		// A branch, local or only on the remote, is still followed.
+		gitRun(t, dir, "update-ref", "refs/remotes/origin/far", "HEAD")
+		gitRun(t, dir, "update-ref", "refs/remotes/origin/a/far", "HEAD")
+		for _, b := range []string{"docs/new", "far", "a/far", "feat --"} {
+			wantAllowed(t, dir, "git checkout "+b+" && git push")
+			wantAllowed(t, dir, "git checkout "+b+" && git push origin HEAD")
+		}
+		// With a file of that name, git may not switch.
+		gitRun(t, dir, "update-ref", "refs/remotes/origin/docs", "HEAD")
+		gitRun(t, dir, "update-ref", "refs/remotes/origin/docx", "HEAD")
+		wantRefused(t, dir, "git checkout doc* && git push", pushes)
+		wantRefused(t, dir, "git checkout docs && git push", pushes)
+		wantAllowed(t, dir, "git switch docs && git push")
+
+		gitRun(t, dir, "checkout", "-q", "feat")
+		for _, c := range []string{
+			"git checkout docs && git push",
+			"git diff --name-only | xargs git checkout main -- && git push",
+			"git diff --name-only | xargs git checkout HEAD -- && git push",
+			"git checkout HEAD -- && git push",
+			"git checkout HEAD && git push",
+			"git checkout -f && git push",
+			"git diff --name-only | xargs git checkout -- && git push",
+			"git diff --name-only | xargs git checkout --ours && git push",
+			"git diff --name-only | xargs git checkout --theirs && git push",
+			"git diff --name-only | xargs -I{} git checkout --theirs {} && git push",
+			"git diff --name-only | xargs -I{} git checkout --ours {} && git push",
+			"git diff --name-only | xargs -I{} git checkout {} docs && git push",
+		} {
+			wantAllowed(t, dir, c)
+		}
+		wantRefused(t, dir, "git checkout main -- && git push", pushes)
+		// Without a file name, GNU xargs runs the plain switch.
+		wantRefused(t, dir, "git diff --name-only | xargs git checkout main && git push", pushes)
+		// xargs may give the branch.
+		for _, c := range []string{
+			"git branch | fzf | xargs git checkout && git push",
+			"git branch | fzf | xargs -I{} git checkout {} && git push",
+			"git branch | fzf | xargs -I % git checkout % && git push",
+			"git branch | fzf | xargs -I{} sh -c 'git checkout {}' && git push",
+		} {
+			wantRefused(t, dir, c, "may change the branch")
+		}
+	})
 	// A cd in a subshell ends with it.
 	t.Run("after a subshell", func(t *testing.T) {
 		other, dir := newRepo(t), newRepo(t)

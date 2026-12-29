@@ -443,10 +443,16 @@ host is what enforces the rule. It does not read:
 - A `.doneness.json` that is no longer in the work tree: a commit that removes the
   gate needs no receipt.
 - Whether a `cd` succeeds, or whether a branch of `if`, `||` or `case` runs: it
-  takes every `cd` on the line as done, from left to right.
+  takes every `cd` and branch switch on the line as run, from left to right. It
+  reads the body of a loop once.
+- Whether a branch switch in `<(...)`, or in a list of commands given to
+  `! eval`, succeeds: it takes it as done.
+- A branch that `xargs -I` puts in place of a word other than `{}` or `%`.
 
 It also refuses a few harmless commands. A branch switch can fail, so on the
 target branch `git checkout feat; git push` is refused; join the two with `&&`.
+What `xargs git checkout` is given may be a branch, so a push after it is refused
+unless it names the branch; for files, write `xargs git checkout --`.
 A commit in a directory it cannot read (`cd "$REPO" && git commit`) is refused in
 any repository, since that one may have a check; write the path out. gstack keeps
 one review log per branch, so a commit on another branch than the one you reviewed

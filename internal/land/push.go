@@ -26,11 +26,12 @@ type head struct {
 type heads struct {
 	all     []head // the branch each switch asked for, in order
 	sure    bool   // the last one succeeded, or what follows does not run
-	depth   int    // how many subshells deep its status counts
+	depth   int    // how many groups deep its status counts
+	nested  bool   // it ran in a group that has ended
 	chained bool   // an && at that depth follows it
 }
 
-// separate takes in a separator read depth subshells deep. One deeper than the
+// separate takes in a separator read depth groups deep. One deeper than the
 // switch runs only where the switch succeeded, or changes nothing if it is ahead
 // of it. A pipe hides the switch's failure only within its own pipeline: after
 // an && it belongs to a later one.
@@ -66,16 +67,19 @@ func (h *hook) root(dir string) string {
 	return dir
 }
 
-func (h *hook) setHead(dir string, to head) {
+// setHead records that a switch left dir's work tree on to. It returns nil
+// where dir is not known.
+func (h *hook) setHead(dir string, to head) *heads {
 	if dir == "" {
-		return
+		return nil
 	}
 	root := h.root(dir)
 	if h.heads[root] == nil {
 		h.heads[root] = &heads{}
 	}
 	at := h.heads[root]
-	*at = heads{all: append(at.all, to), sure: true, depth: len(h.subshells)}
+	*at = heads{all: append(at.all, to), sure: !h.negated, depth: len(h.groups)}
+	return at
 }
 
 // headsAt are the branches a push from dir may find checked out, the likeliest
@@ -182,7 +186,7 @@ func (h *hook) git(args []leak.Word, fed bool) string {
 	case "push":
 		return h.push(dir, args, odd, fed)
 	case "checkout", "switch":
-		h.checkout(dir, sub.Text, args)
+		h.checkout(dir, sub.Text, args, fed)
 	case "branch":
 		p := options{long: []string{"--set-upstream-to"}, short: "u"}.parse(args)
 		if p.has("-u", "--set-upstream-to", "--unset-upstream", "-m", "-M", "--move") {
@@ -209,8 +213,9 @@ func (h *hook) git(args []leak.Word, fed bool) string {
 
 var newBranchFlags = []string{"-b", "-B", "-c", "-C", "--create", "--force-create", "--orphan"}
 
-// checkout records the branch a checkout or switch leaves checked out.
-func (h *hook) checkout(dir, sub string, args []leak.Word) {
+// checkout records the branch a checkout or switch leaves checked out. What
+// xargs adds to a fed one is the branch where none is named yet, else files.
+func (h *hook) checkout(dir, sub string, args []leak.Word, fed bool) {
 	o := options{long: []string{"--orphan", "--conflict", "--pathspec-from-file"}, short: "bB"}
 	if sub == "switch" {
 		o = options{long: []string{"--create", "--force-create", "--orphan", "--conflict"}, short: "cC"}
@@ -232,20 +237,38 @@ func (h *hook) checkout(dir, sub string, args []leak.Word) {
 		h.setHead(dir, to)
 		return
 	}
-	if len(p.pos) != 1 || p.ended {
+	if fed && len(p.pos) == 0 && !p.ended && !p.has("--ours", "--theirs") {
+		h.setHead(dir, head{unknown: true})
+		return
+	}
+	if len(p.pos) != 1 || p.pos[0].Text == "HEAD" || p.has("--ours", "--theirs") ||
+		p.ended && (fed || args[len(args)-1].Text != "--") {
 		return // files, or no change of branch
 	}
 	b := p.pos[0]
 	switch {
+	case b.Text == "{}" || b.Text == "%": // the usual words for what xargs -I gives
+		h.setHead(dir, head{unknown: true})
 	case b.Dyn || strings.HasPrefix(b.Text, "-") || strings.HasPrefix(b.Text, "@{"):
 		h.setHead(dir, head{unknown: true})
 	case p.has("-t", "--track"):
 		h.setHead(dir, head{branch: tracked(b), upstream: tracked(b)})
 	case dir != "":
-		// The word may name a file. It is a branch where git knows one.
-		refs, err := h.gitOut(dir, "for-each-ref", "refs/heads/"+b.Text, "refs/remotes/*/"+b.Text)
-		if sub == "switch" || err != nil || refs != "" {
-			h.setHead(dir, head{branch: b.Text})
+		// The word may name a file. It is a branch where git knows one of that
+		// very name: for docs, for-each-ref lists docs/new too.
+		out, err := h.gitOut(dir, "for-each-ref", "--format=%(refname)", "refs/heads/"+b.Text, "refs/remotes/*/"+b.Text)
+		refs := strings.Fields(out)
+		local := sub == "switch" || err != nil || slices.Contains(refs, "refs/heads/"+b.Text)
+		if !local && !slices.ContainsFunc(refs, func(ref string) bool {
+			return strings.HasPrefix(ref, "refs/remotes/") && strings.HasSuffix(ref, "/"+b.Text)
+		}) {
+			return
+		}
+		at := h.setHead(dir, head{branch: b.Text})
+		// Known on a remote only, git may take it for a file of that name. A
+		// fed one switches only where xargs is given nothing.
+		if _, err := os.Lstat(filepath.Join(dir, b.Text)); fed || !local && err == nil {
+			at.sure = false
 		}
 	}
 }
