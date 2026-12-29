@@ -7,7 +7,7 @@ isolation: worktree
 
 # Loop agent rules
 
-Contract of these rules: 39
+Contract of these rules: 40
 Before anything else, compare that number with the brief's `Contract` line. If they differ, or
 there is no such line, the run and these rules are from different versions: change nothing and
 hand back with the status `stopped: rules mismatch`.

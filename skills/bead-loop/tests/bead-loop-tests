@@ -7,7 +7,7 @@
 #
 # Exit: 0 all cases passed, 1 at least one failed. The summary line ends the output, in the
 # same form as skills/bead-prep/tests/bead-prep-tests. Every case here is hermetic: no real
-# `bd`, `bops`, `glab`, `gh` or `dolt`, and no network. A group that cannot run prints a SKIPPED
+# `bd`, `bops`, `glab`, `gh`, `dolt` or `doneness`, and no network. A group that cannot run prints a SKIPPED
 # notice and is counted in the summary rather than passing.
 #
 # Shims: `shim <name> <body>` writes an executable named <name> into a directory of its own
@@ -60,7 +60,7 @@ esac
 stubs=$work/stubs
 mkdir "$stubs"
 marks=$work/marks
-for t in bd bops glab gh dolt; do
+for t in bd bops glab gh dolt doneness; do
   printf '#!/bin/sh\necho "%s $*" >>"%s"\nexit 99\n' "$t" "$marks" >"$stubs/$t"
   chmod +x "$stubs/$t"
 done
@@ -68,7 +68,7 @@ PATH=$stubs:$PATH
 export PATH
 # A scratch directory mounted noexec would send each call on to the real tool, so the suite stops
 # unless a stub is what PATH finds and can run. The cases' shims are under $work too.
-for t in bd bops glab gh dolt; do
+for t in bd bops glab gh dolt doneness; do
   t_rc=0
   if [ "$(command -v "$t" || :)" = "$stubs/$t" ]; then "$stubs/$t" 2>/dev/null || t_rc=$?; fi
   if [ "$t_rc" != 99 ]; then
@@ -171,7 +171,7 @@ ctlq='a?labels=ok?arm=0?[2Kz'
 #   5-ledger-sweep-and-branch   pull, heartbeat, publish, elapsed and unpublished, sweep-plan,
 #                               branch-release
 #   6-host                      the host adapter, `host` and its ops on GitLab and GitHub, added
-#                               2026-12-01
+#                               2026-12-01, and correction, which reads both hosts
 # A part is a fragment, not a script: it is not executable and refuses to run on its own. Its
 # shebang is there so shellcheck knows its shell. A new section goes into the part
 # it belongs with, or into a seventh part listed here; keep each part well under 1 GB when linted.

@@ -2052,6 +2052,26 @@ human what to run by hand.
   deletes nothing.
 - **No remote deletion push**: the land gate refuses any push from the target branch, and the
   MR's delete-source-branch setting is the place for it.
+- **The correction beads** (contract 40). Each time a person rejects or changes an agent's MR,
+  some lint, gate, test or instruction was missing, so the sweep asks for it while the
+  evidence is at hand.
+  - **What counts.** Rejected is closed without merging, as `doneness metrics` counts it.
+    Changed is any commit on the branch past the sha the landing skill records beside the MR's
+    URL, because an agent is done when it hands over. The commit's author is not read: a
+    person and their agents often push as one account. So an agent's own late push counts too,
+    and the owner closes that bead. A merge of the target into the branch does not count, nor
+    does a conflict resolved in one. A branch rebased after the hand-over reads `unknown`,
+    since its new commits cannot be told from the old ones by sha.
+  - **`spec-blocked` is the label for the owner**: it already means a question only the owner
+    can answer, it keeps the bead from every pick, and `/bead-prep`'s Group H asks it in chat.
+    `correction` is beside it so these can be listed on their own.
+  - **It files through `doneness intake`**, which already treats outside text as data, cuts it
+    to size, withholds each line the leak denylist matches and finds an earlier bead by its
+    external reference. A second copy of that in shell could drift from it. So a machine
+    without `doneness`, or with one older than the kind, files nothing and says so.
+  - **It reads the bead's whole record**, not the row's MR, so an MR rejected before its bead
+    landed through a later one is not lost. What is lost: an MR whose bead was closed outside
+    the sweep.
 
 ## What this skill must not do
 

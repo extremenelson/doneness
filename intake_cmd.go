@@ -21,6 +21,10 @@ the current directory's ledger. Reads one or more JSON objects on stdin. The
 first signal with a given source and key creates a bead; a repeat adds a comment
 to it while it is open. The payload and recipes are in docs/signal-intake.md.
 
+The kind "correction" is for the bead loop's sweep: a merge request a person
+rejected or changed. It files one question for the owner. A repeat prints
+"exists" and adds nothing, unless the open bead has lost its evidence.
+
 Lines that match the leak denylist are withheld. The ledger is not pushed.
 
 Exit status: 0 all recorded, 1 some not recorded (stderr numbers them, or says
@@ -99,21 +103,17 @@ func intakeMain(args []string, stdin io.Reader, stdout, stderr io.Writer, bd lea
 	defer stop()
 	failed := false
 	for i, s := range signals {
-		id, created, err := intake.Record(ctx, dir, s, criteria, deny, bd)
+		id, did, err := intake.Record(ctx, dir, s, criteria, deny, bd)
 		if err != nil {
 			failed = true
 			where := ""
-			if created {
+			if did == intake.Created {
 				where = " (created " + id + " without its evidence)"
 			}
 			report(fmt.Sprintf("signal %d not recorded%s: ", i+1, where), err)
 			continue
 		}
-		verb := "appended"
-		if created {
-			verb = "created"
-		}
-		_, _ = fmt.Fprintln(stdout, verb, id)
+		_, _ = fmt.Fprintln(stdout, did, id)
 	}
 	if failed {
 		return exitCode(1)

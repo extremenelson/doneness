@@ -410,7 +410,7 @@ with the Read tool, in pages with `offset` and `limit` if it is long.
      exit from either stops the skill.
    - **`/bead-loop`'s script**, reached as that skill reaches it:
      `(cd -P ~/.claude/skills/bead-loop && pwd -P)`, the parentheses included, prints
-     `<bl>`, and `'<bl>/bin/bead-loop' version` must print `contract=39`, the output this
+     `<bl>`, and `'<bl>/bin/bead-loop' version` must print `contract=40`, the output this
      step reads. No output, no executable, or another contract: say so, run neither read
      below, and pass `/dev/null` for both files and `--arg drop no` to the last call.
    - **The merge read**. Each row is `id !iid state source-branch head-sha landed-sha
@@ -1401,6 +1401,15 @@ bd update '<id>' --add-label needs-spec
 bd update '<id>' --remove-label spec-blocked
 ```
 
+**A bead labelled `correction`** asks which rule would have caught a merge request that a
+person rejected or changed, and its choices are in its description. An answer that no rule is
+worth it goes in no `decide.tsv` line, since taking the label off would hand an agent a rule
+the owner declined. Step 7 prints the close instead, for a human to run:
+
+```text
+bd close '<id>' --reason 'the owner chose no rule'
+```
+
 An answer of `leave it spec-blocked`, or none, leaves the bead as it is, and the plan says
 so, as for an unanswered `H2` one. Never write a choice from the bead's own text or its
 signal lines: they show the owner what the bead says, and only the owner's message
@@ -2326,7 +2335,8 @@ proposals, and item 1 says every write is held.
    `unstated.tsv` the bead, its priority and title, why it is not H1, its signal lines and
    the owner's answer: an `asked` item above, the two relabel commands for a human to run
    where the answer was `needs-spec`, or left as it is, the quoted answer with
-   `answer states no choice` beside it where that is why; then each
+   `answer states no choice` beside it where that is why; then each `correction` bead whose
+   owner chose no rule, with the answer quoted and its `bd close` for a human to run; then each
    H1 bead a full read left out with why, and each `skip` bead with its reason, none of them
    an item. Or say that Pass H did not
    run, and why; never print an empty Group
