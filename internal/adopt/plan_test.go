@@ -250,6 +250,61 @@ func TestSharedHook(t *testing.T) {
 			t.Error("shared mode would edit info/exclude")
 		}
 	}
+	if hooks, err := gate.ReadHooks(c.New); err != nil || len(hooks) != 3 {
+		t.Errorf("%d shared hooks, want 3 (err %v):\n%s", len(hooks), err, c.New)
+	}
+	if !strings.Contains(strings.Join(p.SideEffects, "\n"), "the land hook refuses every shell command") {
+		t.Errorf("shared mode does not say what a missing binary costs others: %q", p.SideEffects)
+	}
+}
+
+// A repository adopted before the land and hand-back hooks gets them by adopting
+// again, and once more changes nothing.
+func TestAdoptAgainAddsTheNewHooks(t *testing.T) {
+	isolate(t)
+	root := repo(t, map[string]string{"Makefile": "check:\n\ttrue\n"})
+	bin := fakeBin(t)
+	path := filepath.Join(root, ".claude", "settings.local.json")
+	files(t, root, map[string]string{".claude/settings.local.json": `{"model": "opus", "hooks": {
+		"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "doneness land hook"}]}],
+		"Stop": [{"hooks": [{"type": "command", "command": "/old/doneness hook --budget 1770s", "timeout": 1800}]}]}}`})
+	p := build(t, Options{Root: root, Binary: bin})
+	if !strings.Contains(strings.Join(p.Warnings, "\n"), `land hook matcher "Bash" does not cover Monitor commands`) {
+		t.Errorf("no warning for the matcher it kept: %q", p.Warnings)
+	}
+	if err := p.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooks, err := gate.ReadHooks(b)
+	if err != nil || len(hooks) != 3 || !strings.Contains(string(b), `"model": "opus"`) {
+		t.Fatalf("%d hooks, want 3 beside the old settings (err %v):\n%s", len(hooks), err, b)
+	}
+	for _, h := range hooks {
+		if h.Binary != bin {
+			t.Errorf("%s runs %q, want %q", h.Kind.Name, h.Binary, bin)
+		}
+	}
+	if again := build(t, Options{Root: root, Binary: bin}); change(again, "settings.local.json") != nil {
+		t.Error("adopting once more changes the settings")
+	}
+}
+
+func TestAdoptWarnsAboutHooksItCannotReplace(t *testing.T) {
+	isolate(t)
+	root := repo(t, map[string]string{"Makefile": "check:\n\ttrue\n"})
+	files(t, root, map[string]string{".claude/settings.local.json": `{"hooks": {
+		"PreToolUse": [{"hooks": [{"type": "command", "command": "./guard.sh && doneness land hook"}]}]}}`})
+	p := build(t, Options{Root: root, Binary: filepath.Join(filepath.Dir(fakeBin(t)), "doneness-dev")})
+	warnings := strings.Join(p.Warnings, "\n")
+	for _, want := range []string{"left the land hook in ", "does more than run doneness: ./guard.sh && doneness land hook", "this binary is called doneness-dev"} {
+		if !strings.Contains(warnings, want) {
+			t.Errorf("no warning with %q:\n%s", want, warnings)
+		}
+	}
 }
 
 func TestLocalHookGoesToMainCheckout(t *testing.T) {

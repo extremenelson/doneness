@@ -103,8 +103,8 @@ func runCheck(args []string) error {
 // the check.
 func runStatus(args []string) error {
 	fl := newFlags("doneness status", "usage: doneness status [<rev>]\n\n"+
-		"Reports whether the working tree (or <rev>) is proven by a receipt, and warns\n"+
-		"about gate setup problems. Never runs the check.\n"+
+		"Reports whether the working tree (or <rev>) is proven by a receipt and which\n"+
+		"hooks are registered, and warns about setup problems. Never runs the check.\n"+
 		"Exit status: 0 proven, 1 not proven, 2 error.")
 	if done, err := parse(fl, args, 1); done {
 		return err
@@ -133,6 +133,13 @@ func runStatus(args []string) error {
 		fmt.Printf("  unproven (last attempt RED: %s, %s ago)\n", rep.LastRed.Kind, time.Since(rep.LastRed.At).Round(time.Second))
 	default:
 		fmt.Println("  unproven")
+	}
+	for _, h := range rep.Hooks {
+		where := "not registered; `doneness adopt --apply` adds it (with --shared where the other hooks are in .claude/settings.json)"
+		if len(h.Files) > 0 {
+			where = "registered in " + strings.Join(h.Files, ", ")
+		}
+		fmt.Printf("  %s: %s\n", h.Name, where)
 	}
 	for _, p := range rep.Problems {
 		fmt.Println("warning:", p)

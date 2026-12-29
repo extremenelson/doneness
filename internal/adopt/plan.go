@@ -42,7 +42,7 @@ type Plan struct {
 	Detection     Detection
 	Command       string
 	CommandSource string
-	HookFile      string   // where the Stop hook goes
+	HookFile      string   // where the hooks go
 	Files         []string // every file adopt relies on, changed or not, for display
 	Changes       []Change
 	Paste         []protocol.Paste // what the protocol file lacks; adopt does not edit one that exists
@@ -154,10 +154,13 @@ func (p *Plan) addHook(ctx context.Context, opts Options) error {
 			return errors.New("cannot determine this binary's absolute path for the local hook; use --shared or install doneness")
 		}
 		if isTemporary(bin) {
-			p.Warnings = append(p.Warnings, fmt.Sprintf("the hook will call %s, which looks like a temporary build (go run?); install doneness (go install) and re-run adopt", bin))
+			p.Warnings = append(p.Warnings, fmt.Sprintf("the hooks will call %s, which looks like a temporary build (go run?); once it is gone, the land hook refuses every shell command. Install doneness (go install) and re-run adopt", bin))
+		}
+		if name := filepath.Base(bin); name != gate.BinaryName {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("this binary is called %s; adopt and status recognize only hooks that run %s, so adopting again would add second copies. Rename it and re-run adopt", name, gate.BinaryName))
 		}
 	}
-	cmd, err := gate.HookCommand(bin, opts.HookTimeout)
+	regs, err := gate.HookRegistrations(bin, opts.HookTimeout)
 	if err != nil {
 		return err
 	}
@@ -166,15 +169,29 @@ func (p *Plan) addHook(ctx context.Context, opts Options) error {
 	if err != nil {
 		return err
 	}
-	h := hookEntry{Type: "command", Command: cmd, Timeout: int(opts.HookTimeout / time.Second)}
-	merged, note, err := mergeSettings(old, h, opts.Shared && old != nil)
+	merged, note, err := mergeSettings(old, regs, opts.Shared && old != nil)
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
+	}
+	registered, err := gate.ReadHooks(merged)
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if problem := gate.MatcherProblem(registered); problem != "" { // a replaced hook keeps its group's matcher
+		p.Warnings = append(p.Warnings, problem+" in "+path)
+	}
+	for _, r := range registered {
+		if !r.Kind.RunsOnly(r.Command) {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("left the %s in %s as it is, because its command does more than run doneness: %s\n"+
+				"  Move the rest to a hook of its own and adopt again", r.Kind.Name, path, r.Command))
+		}
 	}
 	p.HookFile = path
 	p.add(Change{Path: path, Rel: rel(opts.Root, path), Old: old, New: merged, Note: note})
 
-	if !opts.Shared {
+	if opts.Shared {
+		p.SideEffects = append(p.SideEffects, "for anyone who uses Claude Code here without a current doneness on PATH, the land hook refuses every shell command")
+	} else {
 		ignored, err := isIgnored(ctx, dir, ".claude/settings.local.json")
 		if err != nil {
 			return err
@@ -185,7 +202,7 @@ func (p *Plan) addHook(ctx context.Context, opts Options) error {
 				return err
 			}
 			p.exclude = &excludeEdit{path: exclude, line: "/.claude/settings.local.json"}
-			p.SideEffects = append(p.SideEffects, fmt.Sprintf("append %s to %s so the personal hook is never committed", p.exclude.line, exclude))
+			p.SideEffects = append(p.SideEffects, fmt.Sprintf("append %s to %s so the personal hooks are never committed", p.exclude.line, exclude))
 		}
 	}
 	return nil
@@ -219,7 +236,7 @@ func rulesBlock(command string) string {
 	fmt.Fprintf(&b, "- Done means `doneness check` passes. It runs `%s` (from `%s`) and records a receipt for the exact tree it tested.\n", command, gate.ConfigFile)
 	b.WriteString("- A Stop hook runs the gate when you finish. While it is red you are sent back with the failure; after 3 red attempts the session ends marked NOT DONE.\n")
 	b.WriteString("- The check only verifies. If it fails on formatting or generated files, fix them; do not weaken the check.\n")
-	fmt.Fprintf(&b, "- Never edit `%s`, the Stop hook or this block to get past the gate.\n", gate.ConfigFile)
+	fmt.Fprintf(&b, "- Never edit `%s`, the doneness hooks or this block to get past the gate.\n", gate.ConfigFile)
 	b.WriteString("- One task per git worktree. Before you say a branch is done, `doneness status` must say PASS.\n")
 	if _, err := exec.LookPath("bd"); err == nil {
 		b.WriteString("- Issues live in beads: run `bd prime` at session start; one bead per branch.\n")

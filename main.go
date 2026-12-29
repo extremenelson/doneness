@@ -47,9 +47,9 @@ const usage = `usage: doneness <command> [flags]
 commands:
   adopt          add the done-gate to this repository (dry run unless --apply)
   check          run this repository's check and record a receipt when it passes
-  status [<rev>] is the working tree (or <rev>) proven? never runs the check
-  hook           the Claude Code Stop hook (installed by adopt and new)
-  handback       a SubagentStop hook: refuse once a stop that leaves work unlanded
+  status [<rev>] is the tree proven, and which hooks are registered? never runs the check
+  hook           the Claude Code Stop hook (adopt and new install all three hooks)
+  handback       the SubagentStop hook: refuse once a stop that leaves work unlanded
   leak <mode>    find text a private denylist forbids, before it is published
   land hook      the PreToolUse hook that leaves merging to a human
   intake         open or update a bead from an alarm, failed deploy or error spike

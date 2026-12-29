@@ -1,7 +1,7 @@
 // Package scaffold creates a new Go project from the embedded templates: a
 // container layout (a bare repository plus a "main" worktree) or a flat
 // repository, with the Makefile verb contract, lint config, agent rules, CI,
-// the done-gate config and its Claude Code Stop hook, and optionally a beads
+// the done-gate config and the Claude Code hooks, and optionally a beads
 // database.
 package scaffold
 
@@ -47,12 +47,35 @@ type Config struct {
 	Flat   bool   // ordinary single-checkout repo instead of a container
 	Git    bool
 	Beads  bool
+}
 
-	// HookCommandJSON is the Stop-hook command as a JSON string literal
-	// (quotes included), set by Create for the settings template.
-	HookCommandJSON string
-	// HookTimeoutSeconds is HookTimeout in seconds, for the settings template.
-	HookTimeoutSeconds int
+// Hook is one Claude Code hook as the settings template writes it.
+type Hook struct {
+	Event, Matcher string
+	CommandJSON    string // a JSON string literal, quotes included
+	TimeoutSeconds int
+}
+
+// Hooks are the Claude Code hooks, for the settings template. The scaffold's
+// settings.json is committed and shared, so they look doneness up on PATH rather
+// than naming this machine's binary.
+func (Config) Hooks() ([]Hook, error) {
+	regs, err := gate.HookRegistrations("", HookTimeout)
+	if err != nil {
+		return nil, err
+	}
+	var hooks []Hook
+	for _, r := range regs {
+		quoted, err := gate.EncodeJSON(r.Command, false)
+		if err != nil {
+			return nil, err
+		}
+		hooks = append(hooks, Hook{
+			Event: r.Kind.Event, Matcher: r.Kind.Matcher,
+			CommandJSON: string(quoted), TimeoutSeconds: int(r.Timeout / time.Second),
+		})
+	}
+	return hooks, nil
 }
 
 // WorkDir is where the project's files live: the main worktree inside the
@@ -70,19 +93,6 @@ func Create(cfg Config, out io.Writer) error {
 	if _, err := os.Stat(cfg.Dir); err == nil {
 		return fmt.Errorf("%s already exists; refusing to overwrite", cfg.Dir)
 	}
-
-	// The scaffold's settings.json is committed and shared, so the hook
-	// looks the gate up on PATH rather than naming this machine's binary.
-	hook, err := gate.HookCommand("", HookTimeout)
-	if err != nil {
-		return err
-	}
-	quoted, err := gate.EncodeJSON(hook, false)
-	if err != nil {
-		return err
-	}
-	cfg.HookCommandJSON = string(quoted)
-	cfg.HookTimeoutSeconds = int(HookTimeout / time.Second)
 
 	if err := initRepo(cfg, out); err != nil {
 		return err

@@ -1,15 +1,20 @@
 {
   "hooks": {
-    "Stop": [
+{{- range $i, $h := .Hooks}}{{if $i}},{{end}}
+    "{{$h.Event}}": [
       {
+{{- if $h.Matcher}}
+        "matcher": "{{$h.Matcher}}",
+{{- end}}
         "hooks": [
           {
             "type": "command",
-            "command": {{.HookCommandJSON}},
-            "timeout": {{.HookTimeoutSeconds}}
+            "command": {{$h.CommandJSON}},
+            "timeout": {{$h.TimeoutSeconds}}
           }
         ]
       }
     ]
+{{- end}}
   }
 }

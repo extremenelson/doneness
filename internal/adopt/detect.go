@@ -1,6 +1,6 @@
 // Package adopt retrofits an existing repository with an enforced
 // definition of done: it detects the repository's own check command, writes
-// the gate config, installs the Claude Code Stop hook and an agent-rules
+// the gate config, installs the Claude Code hooks and an agent-rules
 // block, and (with Apply) proves the gate goes green once.
 package adopt
 

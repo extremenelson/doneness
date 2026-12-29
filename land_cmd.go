@@ -54,7 +54,8 @@ func landMain(args []string, stdin io.Reader, stderr io.Writer) error {
 	ctx, stop := signalContext(landBudget)
 	defer stop()
 	if reason := land.Check(ctx, stdin); reason != "" {
-		_, _ = fmt.Fprintf(stderr, "doneness land hook: refused this command: %s.\n", reason)
+		// The reason can quote what git said, or the command.
+		_, _ = fmt.Fprintf(stderr, "doneness land hook: refused this command: %s.\n", gate.RefusalText(reason))
 		return exitCode(2)
 	}
 	return nil

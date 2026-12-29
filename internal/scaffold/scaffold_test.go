@@ -66,7 +66,7 @@ func TestRenderRefusesToOverwrite(t *testing.T) {
 
 // TestEmbeddedTemplatesRender: every shipped template parses and executes.
 func TestEmbeddedTemplatesRender(t *testing.T) {
-	cfg := Config{Name: "demo", Module: "example.com/demo", HookCommandJSON: `"true"`, HookTimeoutSeconds: 1800}
+	cfg := Config{Name: "demo", Module: "example.com/demo"}
 	if err := render(templates, cfg, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}

@@ -2,12 +2,12 @@ package gate
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/extremenelson/doneness/internal/protocol"
@@ -31,12 +31,14 @@ type StatusReport struct {
 	Proven   bool     // Receipt satisfies this tree's config, version and platform
 	Stale    string   // why an existing receipt does not count
 	LastRed  *LastRed // latest local failure for Tree, when not proven
+	Hooks    []HookStatus
 	Problems []string // integrity warnings: config, hook
 }
 
 // Status reports whether opts.Rev (or the working tree) has a receipt that
-// proves it, plus integrity problems: an uncommitted or drifted gate config,
-// and a missing or broken Stop hook. It never runs the check.
+// proves it and where each hook is registered, plus integrity problems: an
+// uncommitted or drifted gate config, a missing Stop hook, and any hook whose
+// binary is gone or whose matcher leaves tools out. It never runs the check.
 func Status(ctx context.Context, opts StatusOptions) (StatusReport, error) {
 	version := opts.Version
 	if version == "" {
@@ -118,10 +120,8 @@ func Status(ctx context.Context, opts StatusOptions) (StatusReport, error) {
 	} else if p != "" {
 		rep.Problems = append(rep.Problems, p)
 	}
-	hookProblems, err := hookStatus(ctx, opts.Root)
-	if err != nil {
-		return rep, err
-	}
+	hooks, hookProblems := hookStatus(ctx, opts.Root)
+	rep.Hooks = hooks
 	rep.Problems = append(rep.Problems, hookProblems...)
 	return rep, nil
 }
@@ -209,10 +209,17 @@ func configDrift(ctx context.Context, root, rev string) (string, error) {
 	return "", err
 }
 
-// hookStatus checks that a Claude Code Stop hook runs the gate, in the
-// settings files Claude Code reads for this repository, and that a hook
-// pinned to an absolute binary path still points at an executable.
-func hookStatus(ctx context.Context, root string) ([]string, error) {
+// HookStatus says which settings files register a hook.
+type HookStatus struct {
+	Name  string
+	Files []string // none: not registered
+}
+
+// hookStatus finds each hook in the settings files Claude Code reads for this
+// repository. It warns when no Stop hook runs the gate, when a hook pinned to an
+// absolute binary path no longer points at an executable, and when a matcher
+// leaves out a tool the hook is for.
+func hookStatus(ctx context.Context, root string) (hooks []HookStatus, problems []string) {
 	files := []string{
 		filepath.Join(root, ".claude", "settings.json"),
 		filepath.Join(root, ".claude", "settings.local.json"),
@@ -222,34 +229,46 @@ func hookStatus(ctx context.Context, root string) ([]string, error) {
 		files = append(files, filepath.Join(main, ".claude", "settings.local.json"))
 	}
 
-	var problems []string
-	found := false
+	for _, k := range hookKinds {
+		hooks = append(hooks, HookStatus{Name: k.Name})
+	}
+	warn := func(p string) {
+		if !slices.Contains(problems, p) { // hooks in one file share a binary
+			problems = append(problems, p)
+		}
+	}
 	for _, f := range files {
-		cmds, err := stopHookCommands(f)
+		b, err := os.ReadFile(f)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
+		var found []RegisteredHook
+		if err == nil {
+			found, err = ReadHooks(b)
+		}
 		if err != nil {
-			problems = append(problems, fmt.Sprintf("hook settings unreadable: %s: %v", f, err))
+			warn(fmt.Sprintf("hook settings unreadable: %s: %v", f, err))
 			continue
 		}
-		for _, c := range cmds {
-			bin, ok := HookBinary(c)
-			if !ok {
-				continue
+		if p := MatcherProblem(found); p != "" {
+			warn(p + " in " + f)
+		}
+		for _, r := range found {
+			h := &hooks[slices.IndexFunc(hooks, func(h HookStatus) bool { return h.Name == r.Kind.Name })]
+			if !slices.Contains(h.Files, f) {
+				h.Files = append(h.Files, f)
 			}
-			found = true
-			if filepath.IsAbs(bin) {
-				if fi, err := os.Stat(bin); err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
-					problems = append(problems, fmt.Sprintf("hook binary missing: %s (in %s); re-run `doneness adopt --apply`", bin, f))
+			if filepath.IsAbs(r.Binary) {
+				if fi, err := os.Stat(r.Binary); err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
+					warn(fmt.Sprintf("hook binary missing: %s (in %s); re-run `doneness adopt --apply`", r.Binary, f))
 				}
 			}
 		}
 	}
-	if !found {
-		problems = append(problems, "hook missing: no `doneness hook` Stop hook in .claude/settings.json or settings.local.json; run `doneness adopt --apply`")
+	if len(hooks[0].Files) == 0 { // the Stop hook is first in hookKinds
+		warn("hook missing: no `doneness hook` Stop hook in .claude/settings.json or settings.local.json; run `doneness adopt --apply`")
 	}
-	return problems, nil
+	return hooks, problems
 }
 
 // MainCheckout is the repository's main working tree (the first entry of
@@ -268,35 +287,4 @@ func MainCheckout(ctx context.Context, root string) (string, error) {
 		return root, nil
 	}
 	return strings.TrimPrefix(lines[0], "worktree "), nil
-}
-
-// stopHookCommands returns the command strings of every Stop hook in a
-// Claude Code settings file.
-func stopHookCommands(path string) ([]string, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var s struct {
-		Hooks struct {
-			Stop []struct {
-				Hooks []struct {
-					Type    string `json:"type"`
-					Command string `json:"command"`
-				} `json:"hooks"`
-			} `json:"Stop"`
-		} `json:"hooks"`
-	}
-	if err := json.Unmarshal(b, &s); err != nil {
-		return nil, err
-	}
-	var cmds []string
-	for _, group := range s.Hooks.Stop {
-		for _, h := range group.Hooks {
-			if h.Type == "command" {
-				cmds = append(cmds, h.Command)
-			}
-		}
-	}
-	return cmds, nil
 }

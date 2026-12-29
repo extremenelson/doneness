@@ -22,12 +22,12 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 |---|---|
 | `doneness adopt [--apply]` | Retrofit the current repository (see below). Dry run by default. |
 | `doneness check` | Run the check from `.doneness.json` and record a receipt when it passes. |
-| `doneness status [<rev>]` | Is the working tree (or `<rev>`) proven? Never runs the check. |
+| `doneness status [<rev>]` | Is the working tree (or `<rev>`) proven, and which hooks are registered? Never runs the check. |
 | `doneness hook` | The Claude Code Stop hook (installed by `adopt` and `new`; you don't run it by hand). |
-| `doneness handback` | A Claude Code SubagentStop hook that refuses, once, a stop that leaves work unlanded ([Hand-back hook](#hand-back-hook)). |
+| `doneness handback` | The Claude Code SubagentStop hook, installed the same way: refuses, once, a stop that leaves work unlanded ([Hand-back hook](#hand-back-hook)). |
 | `doneness new [flags] <name>` | Scaffold a new Go project with the gate already wired in. |
 | `doneness leak <mode>` | Find text a private denylist forbids before it is published (see below). |
-| `doneness land hook` | A Claude Code PreToolUse hook that leaves merging to a human ([below](#doneness-land-hook)). |
+| `doneness land hook` | The Claude Code PreToolUse hook, installed the same way: leaves merging to a human ([below](#doneness-land-hook)). |
 | `doneness intake` | Open a bead from an alarm, failed deploy or error spike, or add a repeat to it ([`docs/signal-intake.md`](docs/signal-intake.md)). The bead loop's sweep also files through it a question about each merge request a person rejected or changed. |
 | `doneness metrics [--days N] [--json]` | How this repository's bead loop did (default 7 days): slot use, claim-to-MR and MR-to-merge times, rework, stranded hand-backs, gate refusals, each with its source. Needs bd, and gh or glab. Exits 0 when complete, 1 when printed without the host's data, 2 on an error. |
 | `doneness risk [--json] <base>..<head>` | The risk level of a change, from the paths it touches ([Rating a change](#rating-a-change)). Reads the local repository only. |
@@ -78,14 +78,13 @@ With `--apply` it writes:
 
 - **`.doneness.json`**: `{"gate": {"command": "..."}}`. Commit it, so new
   worktrees inherit the gate.
-- **The Stop hook**: by default in your personal
-  `.claude/settings.local.json` in the main checkout (Claude Code reads that
-  file for every worktree), pinned to this binary's absolute path, and added to
-  `.git/info/exclude` if git doesn't already ignore it. With `--shared` it goes
-  in the committed `.claude/settings.json` instead, as a minimal edit that
-  keeps the file's formatting, looking `doneness` up on `PATH`. If the binary is
-  missing, the hook lets the stop through with a visible warning rather than
-  trapping the agent.
+- **Three Claude Code hooks** ([below](#the-hooks-adopt-registers)): by default in
+  your personal `.claude/settings.local.json` in the main checkout (Claude Code
+  reads that file for every worktree), pinned to this binary's absolute path, and
+  added to `.git/info/exclude` if git doesn't already ignore it. With `--shared`
+  they go in the committed `.claude/settings.json` instead, as a minimal edit that
+  keeps the file's formatting, looking `doneness` up on `PATH`. Every other setting
+  and hook stays.
 - **A rules block** in `CLAUDE.md` (else `AGENTS.md`, else a new `CLAUDE.md`)
   between `<!-- doneness:begin ... -->` and `<!-- doneness:end -->` markers. A
   re-run replaces it.
@@ -105,6 +104,37 @@ It never moves the repository, commits, pushes or touches CI files. Running the
 gate records a receipt in `refs/notes/doneness` (git notes are not pushed
 by default) and keeps state under `$XDG_STATE_HOME/doneness`
 (`~/.local/state/doneness` by default).
+
+### The hooks adopt registers
+
+| Hook | Event | What it does | If `doneness` is missing, too old or crashes |
+|---|---|---|---|
+| Stop hook | `Stop` | Runs the check before an agent may finish ([In Claude Code](#in-claude-code)). | Missing: the stop goes through, with a warning. |
+| Land hook | `PreToolUse`, matcher `Bash\|Monitor` | Leaves merging to a human ([`doneness land hook`](#doneness-land-hook)). | **Every shell command is refused**, and the refusal says why. |
+| Hand-back hook | `SubagentStop` | Refuses, once, a dispatched agent's stop that leaves work unlanded ([Hand-back hook](#hand-back-hook)). | The stop goes through, with a note on stderr. |
+
+With `--shared`, and in a project from `doneness new`, that holds for everyone who
+opens the repository in Claude Code: without a current `doneness` on their `PATH`,
+the land hook refuses every shell command they or their agents ask Claude for. Have
+them install it before you commit the file. `doneness status` shows which file
+registers each hook.
+
+**A repository you adopted before the land and hand-back hooks existed** gets them
+when you adopt it again. Upgrade `doneness`, then in the repository run
+`doneness adopt` to see the change and `doneness adopt --apply` to make it, with the
+flags you used the first time (`--shared` above all: without it the hooks go in your
+personal file as well). A copy of one of these hooks that is already there, even one
+written by hand, is replaced where it is, never doubled, and keeps its group's
+matcher; adopt and `status` warn if that matcher leaves shell commands out. It loses
+the keys that would stop it from working: `async`, `asyncRewake`, `if`, `args` and
+`shell`. If the
+copy's command does more than run doneness, such as `./guard.sh && doneness land hook`,
+adopt leaves it as it is and warns: move the rest to a hook of its own and adopt again.
+A project from `doneness new` is updated the same way, with `--shared`.
+
+**To remove a hook**, delete its entry from the settings file `doneness status` names:
+the group under `hooks` whose `command` runs `doneness hook`, `doneness land hook` or
+`doneness handback`. The three are independent. Adopting again puts it back.
 
 ## Pinning a version
 
@@ -203,8 +233,8 @@ output. After 3 red attempts in a session the stop is allowed but reported as
 
 ### Hand-back hook
 
-`doneness handback` is a separate hook, for the SubagentStop event. Nothing
-registers it yet: `adopt` does not write it. It refuses a dispatched agent's stop
+`doneness handback` is a separate hook, for the SubagentStop event, which `adopt`
+and `new` [register](#the-hooks-adopt-registers). It refuses a dispatched agent's stop
 (exit status 2, with what is left on stderr) when the agent's own worktree,
 `.claude/worktrees/agent-<agent_id>`, has uncommitted or untracked files, or
 commits that are on no remote ref. It says nothing in any other directory. It is a
@@ -417,10 +447,10 @@ that part out. Any other command passes. The hook contacts no host and changes
 neither your files nor your index. It runs `git`, and gstack's
 `gstack-review-read` where a review is asked for.
 
-`doneness adopt` does not register it yet. To use it, add
-`doneness land hook` as a PreToolUse hook with the matcher `Bash|Monitor` in your
-Claude Code settings. Claude Code runs the command anyway if the binary is
-missing.
+`doneness adopt` and `doneness new` [register it](#the-hooks-adopt-registers), in a
+form that also refuses the command when the binary is missing, is too old to have
+the hook, or crashes. A plain `doneness land hook` in your settings does not: Claude
+Code runs the command anyway if the hook cannot start.
 
 **Limits.** It stops mistakes, not a determined bypass; branch protection on the
 host is what enforces the rule. It does not read:
@@ -473,8 +503,9 @@ doneness new -flat demo                      # an ordinary single checkout
 The module path prefix comes from `-prefix`, else `$DONENESS_PREFIX`, else
 `github.com/<git config github.user>`. The project gets a Makefile whose
 `check` only verifies (`make fix` rewrites formatting and `go.mod`),
-golangci-lint config, CI, agent rules, `.doneness.json` and the Stop hook in
-its committed `.claude/settings.json`. The container layout needs git 2.42+.
+golangci-lint config, CI, agent rules, `.doneness.json` and the
+[three hooks](#the-hooks-adopt-registers) in its committed `.claude/settings.json`.
+The container layout needs git 2.42+.
 
 ## Claude Code plugin
 
@@ -508,13 +539,14 @@ in a repo with a protocol file or a beads ledger it hands off to `land-mr` or
 `bead-loop`, which do.
 
 **The binary.** The plugin does not include `doneness`; it looks it up on `PATH`,
-as the shared Stop hook does. Bundling it would mean shipping a build for every
+as the shared hooks do. Bundling it would mean shipping a build for every
 platform, and it could differ from the one your hooks and terminal run. If it is
 missing, `/doneness:check` stops and prints the `go install` line above.
 
 **No hooks.** The plugin registers none. `doneness adopt` and `doneness new`
-write the Stop hook into a repository's own settings, and Claude Code would run a
-plugin's copy as well, so the gate would run twice on each stop.
+write the hooks into a repository's own settings, and Claude Code would run a
+plugin's copy as well, so the gate would run twice on each stop, and in every
+repository where the plugin is on.
 
 **Upgrade.** Refresh the marketplace first: `plugin update` alone compares against
 the copy it already has. Then restart Claude Code or run `/reload-plugins`.
@@ -546,7 +578,7 @@ repository standing in for GitHub, and no skill was run.
 ## Requirements
 
 macOS or Linux, git 2.42+ for the container layout, and `sh`. Claude Code for
-the Stop hook.
+the hooks.
 
 ## Helper scripts
 
