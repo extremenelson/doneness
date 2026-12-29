@@ -3,7 +3,7 @@ name: land-mr
 description: |
   Land the work on this branch through a merge request and stop there for a human to
   merge: verify with the repo's gate, one /review, commit with the bead ID, open the MR,
-  record it on the bead, and post the review on the MR. On GitLab or GitHub, where the MR is
+  record it on the bead, and post the review and a risk label on the MR. On GitLab or GitHub, where the MR is
   a pull request. Every per-repo value comes from the repo's protocol file. The default
   landing skill for a repo whose protocol file names no landing skill of its own. Use when
   asked to "land this", "open the MR", or "/land-mr". Takes an optional --protocol <path>
@@ -227,9 +227,9 @@ code it names is a pass. With "none", say so and go on.
 
 ## 6. Push and open the merge request
 
-First collect what the [Evidence section](#the-evidence-section) still needs, with two plain
-read-only calls, each on its own: `git rev-parse 'HEAD^{tree}'` and `doneness status HEAD`.
-They come before the push so that a refused one stops the landing with nothing published.
+First collect what the [Evidence section](#the-evidence-section) still needs, with three plain
+read-only calls, each on its own: `git rev-parse 'HEAD^{tree}'`, `doneness status HEAD` and
+`doneness risk 'origin/<target>..HEAD'`. They come before the push so that a refused one stops the landing with nothing published.
 
 The remote is `origin`. Push once, with `git push -u origin HEAD`, never naming the target
 branch as the destination:
@@ -307,6 +307,7 @@ shape, with every heading and line kept:
 - Review: /review, status <status>, converged <true|false>, open findings <n>
 - Reviewed tree: <fingerprint>, as committed; the review note says if a review row matches it
 - Doneness receipt: <PASS for this tree: command, duration, doneness version | none: the reason>
+- Risk: <level>, decided by <files> <or: unclassified, <the reason there is no level>>
 
 ### Run record
 
@@ -343,6 +344,15 @@ shape, with every heading and line kept:
   which can hold local paths. For anything else, write `none:` and the reason: `unproven`, a
   stale receipt, or `doneness` not installed. Its exit 1 for an unproven tree is an answer, not
   a failure of this step. Do not run `doneness check` to make a receipt here.
+- **Risk** comes from `doneness risk`: the level on its `risk:` line and the files under `decided
+  by`, each in backticks (a name that holds a backtick in double ones), the first 10 and a count
+  of the rest where there are more. Where it
+  prints `unclassified`, those are the files no level matches: say so, and add the highest level
+  that did match; with no file listed, say that no files changed. If it prints no `risk:` line,
+  the level is `unclassified` and the reason goes in place of the files: `doneness` is not
+  installed, is too old to have the command (`unknown command "risk"`), or failed, with its
+  error in your own words. That is an answer, not a failure of this step. Never work out a level
+  yourself. Step 7 sets the same level as the MR's label.
 - **Run record** is for a diff that changes a UI or behaviour: what a person or caller sees
   from a screen, a command, an API, a hook or a skill. Words are enough, and a link to a
   screenshot is optional. For any other diff, replace its three lines with
@@ -474,7 +484,23 @@ AGENT_REVIEW_NOTE
   If a review-fingerprint gate refused it, the tree changed after the push: say that
   plainly, because the person merging needs to know.
 
-Report the MR URL, what changed, what you verified and how, every criterion the Evidence
+**Then set the risk label**, so the level shows in the list of open MRs. One plain call, on its
+own, with `<n>` as in the note and `<level>` the Evidence section's Risk level, spelled as
+`doneness risk` prints it (`docs/tests`, `internal`, `schema`, `auth`, `infra` or
+`unclassified`):
+
+```sh
+'<bead-loop dir>/bin/bead-loop' host --protocol '<protocol file>' risk-label <n> '<level>'
+```
+
+It prints `risk-label=ok <label>`, such as `risk: docs-tests`. It makes the label if the repo has
+none by that name, takes any other risk label off the MR, and touches no other label. **A label
+that is not set never fails the landing.** On a `host risk-label did NOT run:` line, a usage error
+from a `/bead-loop` checkout older than the op, or a refusal by the harness or a repo's command
+gate, do not retry it in another form, and do not set the label with `glab` or `gh` yourself.
+Quote what it printed in the report; the level is still in the Evidence section.
+
+Report the MR URL, its risk level and whether the label was set, what changed, what you verified and how, every criterion the Evidence
 section marks `NOT VERIFIED`, the audit exit code, every
 locked-ledger re-run (the call, and whether the re-run cleared it) and every write not
 re-run after one, or that there was none, the unpublished count or that it did not run,
@@ -520,7 +546,7 @@ Auto-merge armed is always `n`. Then stop.
 - **Pass `--no-verify`, or work around a denied permission or a hook's refusal.** Stop and
   report. Three exceptions: a refused `gstack-learnings-log` call, because nothing in the
   landing path depends on one write landing, and a refused call of step 7's unpublished
-  count or of its review note, or a lookup for the note, because the MR and the ledger are
+  count, of its review note or a lookup for the note, or of its risk label, because the MR and the ledger are
   already published. Skip any of them, do not retry it in another form, say so, and carry
   on. Only the refusal is excepted, not the call: step 7's report says how many
   learnings were logged. The script's own rejection of a call (invalid JSON, a bad field,

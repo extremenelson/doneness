@@ -1866,7 +1866,7 @@ if grep -q "^Contract: $want_contract\$" "$skill" &&
 else fail "the brief and the agent definition do not both name contract $want_contract"; fi
 # That works only if the number moves with the rules, so their checksum is kept beside it. When
 # this fails, raise CONTRACT for a change to rules that have landed, then write the new pair.
-ad_pin='38 2993966227'
+ad_pin='39 2823857300'
 ad_now="$want_contract $(cksum <"$agentdef" | cut -d ' ' -f 1)"
 if [ "$ad_now" = "$ad_pin" ]; then pass
 else fail "the agent definition changed: want contract and checksum $ad_pin, got $ad_now"; fi

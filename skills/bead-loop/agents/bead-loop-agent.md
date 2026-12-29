@@ -7,7 +7,7 @@ isolation: worktree
 
 # Loop agent rules
 
-Contract of these rules: 38
+Contract of these rules: 39
 Before anything else, compare that number with the brief's `Contract` line. If they differ, or
 there is no such line, the run and these rules are from different versions: change nothing and
 hand back with the status `stopped: rules mismatch`.
@@ -129,8 +129,9 @@ both before editing):
   refused command quoted. The landing skill's review note on the MR (`glab mr note
   create`, on GitHub `bead-loop host note` or `gh pr comment`, and the lookups that fill
   it, run after the push and the ledger push by
-  `/land-work` and `/land-mr`) is skipped the same way when refused: if the harness, the
-  land gate or a repo's command gate refuses it, skip it, do not retry it in another form,
+  `/land-work` and `/land-mr`), and the risk label `/land-mr` then sets with `bead-loop host
+  risk-label`, are each skipped the same way when refused: if the harness, the
+  land gate or a repo's command gate refuses one, skip it, do not retry it in another form,
   say so in the hand-back quoting the refusal's message, and carry on. The landing
   skill's unpublished-ledger count (`/land-work`'s `bd where --json`, `ls` and
   `dolt -C ... sql`, or `/land-mr`'s skill-directory lookup and `bead-loop unpublished`,
