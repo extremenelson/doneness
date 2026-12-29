@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -28,5 +29,19 @@ func TestLandHookExitStatus(t *testing.T) {
 		if got != c.exit || !strings.Contains(stderr.String(), c.stderr) || c.stderr == "" && stderr.Len() > 0 {
 			t.Errorf("land %q on %q: exit %d, want %d; stderr, want %q:\n%s", c.args, c.stdin, got, c.exit, c.stderr, &stderr)
 		}
+	}
+}
+
+// As for the hand-back hook, Claude Code ignores a refusal whose stderr has this
+// phrase, and a reason can quote it from git.
+func TestLandRefusalNeverReadsAsAMissingScript(t *testing.T) {
+	isolateGit(t)
+	repo := t.TempDir()
+	gitOut(t, repo, "init", "-q")
+	writeIn(t, repo, ".doneness.json", `{"gate":{"command":"true"}}`)
+	in := fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"git add 'no such file' && git commit -m x"}}`, repo)
+	var stderr bytes.Buffer
+	if got := exitOf(landMain([]string{"hook"}, strings.NewReader(in), &stderr)); got != 2 || !strings.Contains(stderr.String(), "no such-file") {
+		t.Errorf("exit %d, want 2; stderr, want the phrase broken up:\n%s", got, &stderr)
 	}
 }

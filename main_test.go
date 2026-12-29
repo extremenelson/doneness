@@ -584,6 +584,48 @@ func TestHookEndToEnd(t *testing.T) {
 	if r := stop(); len(r) != 0 {
 		t.Fatalf("green gate: %v, want {}", r)
 	}
+
+	// The land and hand-back hooks, as registered, give the binary's own verdict.
+	regs, err := gate.HookRegistrations(bin, 120*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range regs[1:] { // a hook that Claude Code kills refuses nothing
+		if r.Timeout <= max(landBudget, handbackBudget) {
+			t.Errorf("%s: timeout %v does not outlast the hook's own budget", r.Kind.Name, r.Timeout)
+		}
+	}
+	wt := worktreeOf(agentWorktree(t, "a1"), "a1")
+	clean := stopPayload(wt, "a1")
+	verdict := func(kind gate.HookKind, stdin string) (int, string) {
+		t.Helper()
+		for _, r := range regs {
+			if r.Kind.Name == kind.Name {
+				cmd := exec.Command("/bin/sh", "-c", r.Command)
+				cmd.Stdin = strings.NewReader(stdin)
+				out, _ := cmd.CombinedOutput()
+				return cmd.ProcessState.ExitCode(), string(out)
+			}
+		}
+		t.Fatalf("no %s", kind.Name)
+		return 0, ""
+	}
+	bash := func(command string) string {
+		return fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":%q}}`, repo, command)
+	}
+	if code, out := verdict(gate.LandHook, bash("gh pr merge 5")); code != 2 || !strings.Contains(out, "refused this command: it merges") {
+		t.Errorf("land hook on a merge: exit %d, %q; want 2 with the reason", code, out)
+	}
+	if code, out := verdict(gate.LandHook, bash("ls")); code != 0 || out != "" {
+		t.Errorf("land hook on ls: exit %d, %q; want 0 and silence", code, out)
+	}
+	if code, out := verdict(gate.HandbackHook, clean); code != 0 || out != "" {
+		t.Errorf("hand-back hook on a clean tree: exit %d, %q; want 0 and silence", code, out)
+	}
+	writeIn(t, wt, "left.txt", "x\n")
+	if code, out := verdict(gate.HandbackHook, clean); code != 2 || !strings.Contains(out, "left.txt") {
+		t.Errorf("hand-back hook on work left behind: exit %d, %q; want 2 naming left.txt", code, out)
+	}
 }
 
 // T3: with no -prefix, no $DONENESS_PREFIX and no github.user, doneness new
@@ -643,6 +685,16 @@ func TestScaffoldGateWiring(t *testing.T) {
 	}
 	if h.Type != "command" || h.Command != want || h.Timeout != 1800 || !gate.IsGateHook(h.Command) {
 		t.Errorf("Stop hook = %+v, want command %q with timeout 1800", h, want)
+	}
+
+	hooks, err := gate.ReadHooks([]byte(readFile(t, filepath.Join(dir, ".claude/settings.json"))))
+	if err != nil || len(hooks) != 3 {
+		t.Fatalf("%d hooks, want the Stop, land and hand-back hooks: %+v, %v", len(hooks), hooks, err)
+	}
+	for _, h := range hooks {
+		if h.Binary != "" || h.Matcher != h.Kind.Matcher {
+			t.Errorf("%s: binary %q, matcher %q; want a PATH lookup and %q", h.Kind.Name, h.Binary, h.Matcher, h.Kind.Matcher)
+		}
 	}
 
 	cfg, err := gate.LoadConfig(dir)
@@ -710,6 +762,23 @@ func TestStatusCommand(t *testing.T) {
 	if c := code(err); c != 0 || !strings.Contains(out, `  PASS `) || !strings.Contains(out, `"true"`) || strings.Contains(out, "warning:") {
 		t.Errorf("after a pass: exit %d, output:\n%s", c, out)
 	}
+	for _, hook := range []string{"Stop hook", "land hook", "hand-back hook"} {
+		if !strings.Contains(out, "  "+hook+": registered in ") {
+			t.Errorf("status does not say the %s is registered:\n%s", hook, out)
+		}
+	}
+
+	// A repository adopted before the other two hooks existed.
+	settings := filepath.Join(dir, ".claude/settings.json")
+	all := readFile(t, settings)
+	writeIn(t, dir, ".claude/settings.json", `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"doneness hook"}]}]}}`)
+	out = captureStdout(t, func() { _ = run([]string{"status"}) })
+	for _, want := range []string{"  Stop hook: registered in ", "  land hook: not registered; `doneness adopt --apply` adds it", "  hand-back hook: not registered; "} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status with the Stop hook alone lacks %q:\n%s", want, out)
+		}
+	}
+	writeIn(t, dir, ".claude/settings.json", all)
 
 	out = captureStdout(t, func() { err = run([]string{"status", "HEAD"}) })
 	if c := code(err); c != 0 || !strings.HasPrefix(out, "HEAD (tree ") {

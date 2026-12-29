@@ -7,9 +7,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
+
+	"github.com/extremenelson/doneness/internal/gate"
 )
 
 const (
@@ -42,16 +43,11 @@ func runHandback(args []string) error {
 		return nil
 	}
 	fmt.Fprint(os.Stderr, "This work tree holds work that has not landed.\n\n"+
-		missingScript.ReplaceAllString(left, "$1$3-$2$4")+"\n"+
+		gate.RefusalText(left)+"\n"+
 		"Finish it through this repository's landing skill. If you cannot, add the\n"+
 		"needs-land label to your bead, with the reason, and then stop.\n")
 	return exitCode(2)
 }
-
-// missingScript matches what makes Claude Code ignore exit status 2: with either
-// phrase on stderr, it takes the hook for a script that a shell could not find.
-// A path or a commit subject can hold one.
-var missingScript = regexp.MustCompile(`(?i)(no such) (file)|(can't) (open)`)
 
 func oneLine(err error) string { return strings.Join(strings.Fields(err.Error()), " ") }
 

@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/extremenelson/doneness/internal/gate"
 )
 
-// hookEntry is the Stop-hook object adopt installs.
+// hookEntry is a hook object adopt installs.
 type hookEntry struct {
 	Type    string `json:"type"`
 	Command string `json:"command"`
@@ -22,66 +25,89 @@ func (h hookEntry) compact() string {
 	return fmt.Sprintf(`{"type": "command", "command": %s, "timeout": %d}`, cmd, h.Timeout)
 }
 
-// mergeSettings returns settings content with h as the gate's Stop hook:
-// an existing gate hook (any command gate.IsGateHook accepts) is replaced,
-// otherwise a new Stop group is added. Other settings are kept.
+func entryFor(r gate.HookRegistration) hookEntry {
+	return hookEntry{Type: "command", Command: r.Command, Timeout: int(r.Timeout / time.Second)}
+}
+
+// mergeSettings returns settings content with each of regs in it: every existing
+// copy of the same hook (any command its Kind recognizes) is replaced where it
+// is, or left as it is when its command runs something else too. With no copy, a
+// new group is added under the hook's event. Other settings are kept.
 //
 // minimal selects a text patch that leaves the rest of the file byte for
 // byte (for committed files, D17); it falls back to re-marshaling (and says
-// so in note) when the file has no "hooks" object or the patch would not
+// so in note) when the file has no "hooks" object or a patch would not
 // parse. old == nil means the file does not exist yet.
-func mergeSettings(old []byte, h hookEntry, minimal bool) (out []byte, note string, err error) {
+func mergeSettings(old []byte, regs []gate.HookRegistration, minimal bool) (out []byte, note string, err error) {
+	doc := map[string]any{}
 	if len(bytes.TrimSpace(old)) == 0 {
-		return marshalSettings(map[string]any{}, h)
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(old, &doc); err != nil {
+		minimal = false
+	} else if err := json.Unmarshal(old, &doc); err != nil {
 		return nil, "", fmt.Errorf("existing settings are not valid JSON (%v); fix or remove the file and re-run", err)
 	}
-	if !minimal {
-		return marshalSettings(doc, h)
+	if minimal {
+		patched, ok := old, true
+		for _, r := range regs {
+			if patched, ok = patchSettings(patched, r); !ok {
+				break
+			}
+		}
+		if ok {
+			return patched, "", nil
+		}
+		note = "rewrote the whole file: it has no \"hooks\" object that can be patched in place"
 	}
-	if patched, ok := patchSettings(old, h); ok {
-		return patched, "", nil
-	}
-	out, _, err = marshalSettings(doc, h)
-	return out, "rewrote the whole file: no \"hooks\" object to patch in place", err
+	out, err = marshalSettings(doc, regs)
+	return out, note, err
 }
 
-// marshalSettings inserts h into a decoded settings document and
+// marshalSettings inserts regs into a decoded settings document and
 // re-encodes it with two-space indentation.
-func marshalSettings(doc map[string]any, h hookEntry) ([]byte, string, error) {
+func marshalSettings(doc map[string]any, regs []gate.HookRegistration) ([]byte, error) {
 	hooks, _ := doc["hooks"].(map[string]any)
 	if hooks == nil {
 		if _, present := doc["hooks"]; present {
-			return nil, "", errors.New(`settings "hooks" is not an object`)
+			return nil, errors.New(`settings "hooks" is not an object`)
 		}
 		hooks = map[string]any{}
 	}
-	stop, _ := hooks["Stop"].([]any)
-	entry := map[string]any{"type": "command", "command": h.Command, "timeout": h.Timeout}
-	replaced := false
-	for _, g := range stop {
-		group, _ := g.(map[string]any)
-		list, _ := group["hooks"].([]any)
-		for i, item := range list {
-			m, _ := item.(map[string]any)
-			if c, _ := m["command"].(string); gate.IsGateHook(c) {
-				list[i] = entry
-				replaced = true
+	for _, r := range regs {
+		groups, isList := hooks[r.Kind.Event].([]any)
+		if v, present := hooks[r.Kind.Event]; present && v != nil && !isList {
+			return nil, fmt.Errorf("settings %q hooks are not a list", r.Kind.Event)
+		}
+		h := entryFor(r)
+		entry := map[string]any{"type": h.Type, "command": h.Command, "timeout": h.Timeout}
+		replaced := false
+		for _, g := range groups {
+			group, _ := g.(map[string]any)
+			list, _ := group["hooks"].([]any)
+			for i, item := range list {
+				m, _ := item.(map[string]any)
+				c, _ := m["command"].(string)
+				if _, ok := r.Kind.Binary(c); ok {
+					replaced = true
+					if r.Kind.RunsOnly(c) {
+						for _, key := range voidingKeys {
+							delete(m, key)
+						}
+						maps.Copy(m, entry)
+						list[i] = m
+					}
+				}
 			}
 		}
+		if !replaced {
+			group := map[string]any{"hooks": []any{entry}}
+			if r.Kind.Matcher != "" {
+				group["matcher"] = r.Kind.Matcher
+			}
+			groups = append(groups, group)
+		}
+		hooks[r.Kind.Event] = groups
 	}
-	if !replaced {
-		stop = append(stop, map[string]any{"hooks": []any{entry}})
-	}
-	hooks["Stop"] = stop
 	doc["hooks"] = hooks
-	b, err := gate.EncodeJSON(doc, true)
-	if err != nil {
-		return nil, "", err
-	}
-	return b, "", nil
+	return gate.EncodeJSON(doc, true)
 }
 
 // node is a JSON value with its byte span in the source.
@@ -146,8 +172,8 @@ func parseSpans(b []byte) (*node, error) {
 	return value()
 }
 
-// patchSettings splices h into b without reformatting anything else.
-func patchSettings(b []byte, h hookEntry) ([]byte, bool) {
+// patchSettings splices r into b without reformatting anything else.
+func patchSettings(b []byte, r gate.HookRegistration) ([]byte, bool) {
 	root, err := parseSpans(b)
 	if err != nil || root.delim != '{' {
 		return nil, false
@@ -156,37 +182,49 @@ func patchSettings(b []byte, h hookEntry) ([]byte, bool) {
 	if hooks == nil || hooks.delim != '{' {
 		return nil, false
 	}
+	h := entryFor(r)
 	group := `{"hooks": [` + h.compact() + `]}`
+	if r.Kind.Matcher != "" {
+		group = `{"matcher": "` + r.Kind.Matcher + `", ` + group[1:]
+	}
 
 	var out []byte
-	switch stop := hooks.get("Stop"); {
-	case stop == nil:
-		member := `"Stop": [` + group + `]`
-		out = insertMember(b, hooks, member)
-	case stop.delim != '[':
+	switch event := hooks.get(r.Kind.Event); {
+	case event == nil:
+		out = insertMember(b, hooks, `"`+r.Kind.Event+`": [`+group+`]`)
+	case event.delim != '[':
 		return nil, false
 	default:
-		if existing := findGateHook(stop); existing != nil {
-			out = splice(b, existing.start, existing.end, h.compact())
-		} else {
-			out = insertMember(b, stop, group)
+		existing := findHooks(event, r.Kind)
+		if len(existing) == 0 {
+			out = insertMember(b, event, group)
+			break
+		}
+		out = b
+		for _, item := range slices.Backward(existing) { // last first, so the spans before it stay true
+			if r.Kind.RunsOnly(item.get("command").str) {
+				out = splice(out, item.start, item.end, h.compactWith(b, item))
+			}
+		}
+		if bytes.Equal(out, b) {
+			return b, true
 		}
 	}
 
 	// The patch must parse and contain exactly the hook we meant to add.
 	var check struct {
-		Hooks struct {
-			Stop []struct {
-				Hooks []hookEntry `json:"hooks"`
-			} `json:"Stop"`
-		} `json:"hooks"`
+		Hooks map[string]json.RawMessage `json:"hooks"`
 	}
-	if json.Unmarshal(out, &check) != nil {
+	var groups []struct {
+		Hooks []json.RawMessage `json:"hooks"`
+	}
+	if json.Unmarshal(out, &check) != nil || json.Unmarshal(check.Hooks[r.Kind.Event], &groups) != nil {
 		return nil, false
 	}
-	for _, g := range check.Hooks.Stop {
-		for _, e := range g.Hooks {
-			if e == h {
+	for _, g := range groups {
+		for _, raw := range g.Hooks {
+			var e hookEntry
+			if json.Unmarshal(raw, &e) == nil && e == h { // someone else's hook need not decode
 				return out, true
 			}
 		}
@@ -194,10 +232,29 @@ func patchSettings(b []byte, h hookEntry) ([]byte, bool) {
 	return nil, false
 }
 
-// findGateHook returns the hook object inside a Stop array whose command
-// runs the gate.
-func findGateHook(stop *node) *node {
-	for _, g := range stop.kids {
+// voidingKeys are the members of a hook object with which adopt's command would
+// not do its work: run in the background, where it can refuse nothing, only for
+// some commands, or without sh. A replaced hook loses them.
+var voidingKeys = []string{"async", "asyncRewake", "if", "args", "shell"}
+
+// compactWith is compact with the other members of the hook object it replaces,
+// but for voidingKeys.
+func (h hookEntry) compactWith(b []byte, old *node) string {
+	s := strings.TrimSuffix(h.compact(), "}")
+	for i, key := range old.keys {
+		if key != "type" && key != "command" && key != "timeout" && !slices.Contains(voidingKeys, key) {
+			name, _ := json.Marshal(key) // a string always encodes
+			s += fmt.Sprintf(", %s: %s", name, b[old.kids[i].start:old.kids[i].end])
+		}
+	}
+	return s + "}"
+}
+
+// findHooks returns the hook objects inside an event's array whose command runs
+// the hook k.
+func findHooks(event *node, k gate.HookKind) []*node {
+	var found []*node
+	for _, g := range event.kids {
 		list := g.get("hooks")
 		if g.delim != '{' || list == nil || list.delim != '[' {
 			continue
@@ -206,12 +263,14 @@ func findGateHook(stop *node) *node {
 			if item.delim != '{' {
 				continue
 			}
-			if c := item.get("command"); c != nil && gate.IsGateHook(c.str) {
-				return item
+			if c := item.get("command"); c != nil {
+				if _, ok := k.Binary(c.str); ok {
+					found = append(found, item)
+				}
 			}
 		}
 	}
-	return nil
+	return found
 }
 
 // insertMember adds text as the last member/element of container, on its
