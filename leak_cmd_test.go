@@ -17,10 +17,14 @@ import (
 
 // TestMain clears CDPATH and BASHOPTS, which a developer's shell may
 // export: with either set, the hook may refuse the bare `cd <dir>` some
-// tests send it.
+// tests send it. It also keeps git from the machine's own configuration,
+// where doneness.requireDenylist may be on; isolateGit gives a test one of
+// its own.
 func TestMain(m *testing.M) {
 	_ = os.Unsetenv("CDPATH")
 	_ = os.Unsetenv("BASHOPTS")
+	_ = os.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	_ = os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	os.Exit(m.Run())
 }
 
@@ -220,11 +224,43 @@ func TestLeakRefusedScanReportsFindings(t *testing.T) {
 	}
 }
 
-// Every scanning mode warns once and passes without a denylist, or with one
-// that has no patterns, even over a repository and ledger that hold a leak.
-// (The push guard refuses instead: TestScanForPushWithoutDenylistRefuses.)
-func TestLeakNoDenylistWarnsOnceAndPasses(t *testing.T) {
+// requireDenylist is a value for doneness.requireDenylist in a test's git
+// config, and whether it makes a denylist required. An unset value is absent.
+type requireDenylist struct {
+	name, value string
+	unset, on   bool
+}
+
+var requireDenylistCases = []requireDenylist{
+	{name: "absent", unset: true},
+	{name: "off", value: "false"},
+	{name: "on", value: "true", on: true},
+	{name: "on, as git also spells it", value: "yes", on: true},
+	{name: "invalid", value: "zz-not-a-bool", on: true},
+}
+
+// set writes the value to the global git config isolateGit made.
+func (r requireDenylist) set(t *testing.T) {
+	t.Helper()
 	isolateGit(t)
+	if !r.unset {
+		gitOut(t, t.TempDir(), "config", "--global", "doneness.requireDenylist", r.value)
+	}
+}
+
+// Without a denylist, or with one that has no patterns, every scanning mode
+// warns once and passes, even over a repository and ledger that hold a leak,
+// unless doneness.requireDenylist is on or unreadable: then each refuses,
+// naming the setting and the denylist's path. (The push guard always
+// refuses: TestRemoteHelperWithoutDenylist.)
+func TestLeakWithoutDenylist(t *testing.T) {
+	for _, r := range requireDenylistCases {
+		t.Run(r.name, func(t *testing.T) { testLeakWithoutDenylist(t, r) })
+	}
+}
+
+func testLeakWithoutDenylist(t *testing.T, r requireDenylist) {
+	r.set(t)
 	repo := t.TempDir()
 	gitOut(t, repo, "init", "-q")
 	if err := os.WriteFile(filepath.Join(repo, "a.md"), []byte("for ACME\n"), 0o644); err != nil {
@@ -260,6 +296,23 @@ func TestLeakNoDenylistWarnsOnceAndPasses(t *testing.T) {
 			var stderr bytes.Buffer
 			args := append([]string{"--denylist", l.path}, m.args...)
 			err := leakMain(args, strings.NewReader(m.stdin), &stderr, ledgerBd)
+			if r.on {
+				if exitOf(err) != 2 {
+					t.Errorf("%s, %s: exit %d, want 2:\n%s", name, m.args[0], exitOf(err), &stderr)
+				}
+				for _, want := range []string{"doneness.requireDenylist", l.path} {
+					if !strings.Contains(stderr.String(), want) {
+						t.Errorf("%s, %s: the refusal does not name %s:\n%s", name, m.args[0], want, &stderr)
+					}
+				}
+				if strings.Contains(stderr.String(), "zz-not-a-bool") {
+					t.Errorf("%s, %s: the refusal quotes the setting's value:\n%s", name, m.args[0], &stderr)
+				}
+				if strings.Contains(stderr.String(), "warning:") {
+					t.Errorf("%s, %s: the refusal also warns that it passes:\n%s", name, m.args[0], &stderr)
+				}
+				continue
+			}
 			if exitOf(err) != 0 {
 				t.Errorf("%s, %s: exit %d, want 0:\n%s", name, m.args[0], exitOf(err), &stderr)
 			}
@@ -267,6 +320,80 @@ func TestLeakNoDenylistWarnsOnceAndPasses(t *testing.T) {
 				t.Errorf("%s, %s: want exactly one warning holding %q, got %d:\n%s", name, m.args[0], l.warning, n, &stderr)
 			}
 		}
+	}
+}
+
+// A directory git can read no config from, one that is gone or a worktree
+// whose repository is, leaves the decision to the machine's own setting; a
+// value only the repository holds still counts, and a git that cannot run at
+// all refuses.
+func TestLeakRequireDenylistWhereGitFails(t *testing.T) {
+	orphan := t.TempDir()
+	if err := os.WriteFile(filepath.Join(orphan, ".git"), []byte("gitdir: "+filepath.Join(orphan, "gone")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hook := func(t *testing.T, dir string) int {
+		t.Helper()
+		p := fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"bd ready"}}`, dir)
+		var stderr bytes.Buffer
+		err := leakMain([]string{"--denylist", filepath.Join(t.TempDir(), "absent"), "hook"}, strings.NewReader(p), &stderr, cleanBd)
+		t.Logf("%s", &stderr)
+		return exitOf(err)
+	}
+	for _, r := range requireDenylistCases {
+		want := 0
+		if r.on {
+			want = 2
+		}
+		for name, dir := range map[string]string{"gone": filepath.Join(orphan, "none"), "orphaned worktree": orphan} {
+			t.Run(r.name+", "+name, func(t *testing.T) {
+				r.set(t)
+				if got := hook(t, dir); got != want {
+					t.Errorf("exit %d, want %d", got, want)
+				}
+			})
+		}
+	}
+	t.Run("invalid in the repository only", func(t *testing.T) {
+		isolateGit(t)
+		repo := t.TempDir()
+		gitOut(t, repo, "init", "-q")
+		gitOut(t, repo, "config", "doneness.requireDenylist", "zz-not-a-bool")
+		if got := hook(t, repo); got != 2 {
+			t.Errorf("exit %d, want 2", got)
+		}
+	})
+	t.Run("no git", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		if got := hook(t, orphan); got != 2 {
+			t.Errorf("exit %d, want 2", got)
+		}
+	})
+}
+
+// A required denylist that is missing blocks only the commands the hook
+// guards, not every command on the machine.
+func TestLeakRequireDenylistLeavesUnguardedCommands(t *testing.T) {
+	requireDenylist{value: "true"}.set(t)
+	p := fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"ls"}}`, t.TempDir())
+	var stderr bytes.Buffer
+	err := leakMain([]string{"--denylist", filepath.Join(t.TempDir(), "absent"), "hook"}, strings.NewReader(p), &stderr, cleanBd)
+	if err != nil || stderr.Len() != 0 {
+		t.Errorf("%v, want a silent pass:\n%s", err, &stderr)
+	}
+}
+
+// A denylist with patterns is all the setting asks for, so its value, even
+// one git cannot read, changes nothing then.
+func TestLeakRequireDenylistWithOne(t *testing.T) {
+	for _, r := range requireDenylistCases {
+		t.Run(r.name, func(t *testing.T) {
+			r.set(t)
+			var stderr bytes.Buffer
+			if err := leakMain([]string{"--denylist", leakList(t), "beads"}, strings.NewReader(""), &stderr, cleanBd); err != nil || stderr.Len() != 0 {
+				t.Errorf("clean ledger: %v, want a silent pass:\n%s", err, &stderr)
+			}
+		})
 	}
 }
 

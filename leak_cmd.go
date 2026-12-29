@@ -52,8 +52,14 @@ modes:
                       sees (bd dolt push, bd sync, a bops write) run only on
                       its own, and only after a clean ledger scan
 
+A missing denylist, or one with no patterns, warns and passes, except in
+remote-helper, which refuses the push. On a machine that must have one, run
+git config --global doneness.requireDenylist true: every scanning mode then
+refuses without it. A value git cannot read as a boolean counts as true.
+
 Exit status: 0 clean (or no denylist or an empty one, with a warning), 1 found,
-2 usage or setup error. The hook mode exits 2 to block, as Claude Code expects.
+2 usage or setup error, or no denylist where one is required. The hook mode
+exits 2 to block, as Claude Code expects.
 
 flags:`
 
@@ -132,7 +138,7 @@ func leakMain(args []string, stdin io.Reader, stderr io.Writer, bd leak.BdRunner
 		command, dir = c.ToolInput.Command, c.Cwd
 	}
 
-	d, err := loadDenylist(*listPath, stderr)
+	d, err := loadDenylist(*listPath, stderr, func() error { return leak.DenylistRequired(ctx, dir) })
 	if err != nil {
 		return err
 	}
@@ -205,9 +211,22 @@ func findingsReport(findings []leak.Finding, where string) string {
 	return report
 }
 
-// loadDenylist loads the denylist from path, or the default location. A
-// missing file warns once and returns nil, nil.
-func loadDenylist(path string, stderr io.Writer) (*leak.Denylist, error) {
+// loadDenylist loads the denylist from path, or the default location. For a
+// missing file, or one with no patterns, it asks required, where given, why
+// this machine must have a denylist: an answer refuses, and nil, or no
+// required, warns once and returns nil, nil.
+func loadDenylist(path string, stderr io.Writer, required func() error) (*leak.Denylist, error) {
+	unusable := func(what string) (*leak.Denylist, error) {
+		if required != nil {
+			if why := required(); why != nil {
+				_, _ = fmt.Fprintf(stderr, "doneness leak: refused: %s, and %v. The user must restore the denylist; "+
+					"an agent must stop and tell them, not write one or change the setting.\n", what, why)
+				return nil, exitCode(gate.ConfigError.ExitCode())
+			}
+		}
+		_, _ = fmt.Fprintf(stderr, "doneness leak: warning: %s; nothing to check\n", what)
+		return nil, nil
+	}
 	if path == "" {
 		p, err := leak.DefaultPath()
 		if err != nil {
@@ -218,8 +237,7 @@ func loadDenylist(path string, stderr io.Writer) (*leak.Denylist, error) {
 	}
 	d, err := leak.Load(path)
 	if errors.Is(err, leak.ErrNoDenylist) {
-		_, _ = fmt.Fprintf(stderr, "doneness leak: warning: %v; nothing to check\n", err)
-		return nil, nil
+		return unusable(err.Error())
 	}
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "doneness leak:", err)
@@ -229,8 +247,7 @@ func loadDenylist(path string, stderr io.Writer) (*leak.Denylist, error) {
 		_, _ = fmt.Fprintln(stderr, "doneness leak: warning:", w)
 	}
 	if d.Len() == 0 {
-		_, _ = fmt.Fprintf(stderr, "doneness leak: warning: the denylist at %s has no patterns; nothing to check\n", path)
-		return nil, nil
+		return unusable(fmt.Sprintf("the denylist at %s has no patterns", path))
 	}
 	return d, nil
 }

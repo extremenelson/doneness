@@ -49,7 +49,10 @@ func intakeMain(args []string, stdin io.Reader, stdout, stderr io.Writer, bd lea
 	if done, err := parse(fl, args, 0); done {
 		return err
 	}
-	d, err := loadDenylist("", stderr)
+	// doneness.requireDenylist covers the leak modes, not intake, which
+	// records a signal without a denylist rather than lose it, and never
+	// pushes the ledger itself.
+	d, err := loadDenylist("", stderr, nil)
 	if err != nil {
 		return err
 	}

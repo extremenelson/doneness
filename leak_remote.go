@@ -153,7 +153,8 @@ func withheld(err error, listPath string) error {
 // loadPushList loads the denylist at listPath (the default where "") and
 // returns it with the bytes it was loaded from. The push guard is the one
 // place doneness promises nothing is published unscanned, so a denylist it
-// cannot use refuses the push, where every other mode warns and passes. A
+// cannot use always refuses the push, where the other modes warn and pass
+// without one unless leak.DenylistRequired says this machine needs it. A
 // denylist that loaded is returned even with the error for one that has no
 // patterns or changed while it was read, so the caller can print its
 // warnings; it must not be used to withhold or scan.
@@ -202,6 +203,13 @@ func scanForPush(ctx context.Context, root, db, listPath string, stderr io.Write
 		}
 	}
 	if err != nil {
+		// The push is refused either way; where this machine requires a
+		// denylist, the refusal says so, as the other modes' does.
+		if d == nil || d.Len() == 0 {
+			if why := leak.DenylistRequired(ctx, root); why != nil {
+				err = fmt.Errorf("%w; %w", err, why)
+			}
+		}
 		return nil, err
 	}
 	return d, scanLoaded(ctx, root, db, d, list, stderr, bd)

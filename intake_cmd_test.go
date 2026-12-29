@@ -283,6 +283,16 @@ func denylist(t *testing.T, pattern string) {
 	t.Setenv("DONENESS_DENYLIST", path)
 }
 
+// A machine that requires a denylist for publishing still records an alarm.
+func TestIntakeIgnoresRequireDenylist(t *testing.T) {
+	isolateGit(t)
+	gitOut(t, t.TempDir(), "config", "--global", "doneness.requireDenylist", "true")
+	out, stderr, err := sendTo(t, &fakeBd{}, alarm)
+	if err != nil || out != "created tt-1\n" || !strings.Contains(stderr, "warning: no denylist") {
+		t.Errorf("%q, %v, want the signal recorded with a warning:\n%s", out, err, stderr)
+	}
+}
+
 // A denylist that is there but cannot be read must not pass text unchecked.
 func TestIntakeStopsOnABrokenDenylist(t *testing.T) {
 	denylist(t, "(")

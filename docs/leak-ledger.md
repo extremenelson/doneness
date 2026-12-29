@@ -102,8 +102,12 @@ bead's text. The text has to be rewritten out of the history (see
 unchanged, since one ledger push is several git pushes.
 
 The guard fails closed. If `git-remote-doneness` is not on `PATH`, git cannot
-push to the ledger's URL at all. Unlike every other mode, it refuses the push
-when the denylist is missing, empty or unreadable; it reads the denylist from
+push to the ledger's URL at all. It always refuses the push when the denylist
+is missing, empty or unreadable. The other scanning modes refuse an
+unreadable one too, but pass with a warning on a missing or empty one unless git's
+`doneness.requireDenylist` is on (see
+[the README](../README.md#doneness-leak)); with it on, the guard's refusal
+names the setting too. The guard reads the denylist from
 the pushing process's environment (`DONENESS_DENYLIST`, `XDG_CONFIG_HOME`,
 `HOME`), and `install --check` reports one it cannot find. It refuses too when
 the scan takes over ten minutes (the ledger stays locked while it runs), and

@@ -41,7 +41,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `check` | pass (or cached pass) | check failed | config error, incl. command not found or an invalid protocol file | the check changed the tree | timed out | interrupted |
 | `status` | proven | not proven | error | | | |
 | `adopt` | plan shown, or READY | NOT READY (files written, but the gate is red or your protocol file lacks lines) | error | | | |
-| `leak` | clean, or no denylist (warns) | found | usage or setup error; in `hook` mode, block | | | |
+| `leak` | clean, or no denylist (warns) | found | usage or setup error, incl. no denylist where [one is required](#doneness-leak); in `hook` mode, block | | | |
 | `land hook` | the command may run | | refused, with the reason on stderr; or a usage error | | | |
 | `intake` | all recorded | some not recorded | bad payload or setup error | | | |
 | `risk` | level printed, whatever it is | | error, incl. an invalid **Risk paths** line | | | |
@@ -283,7 +283,31 @@ pattern that begins with a literal `#`, such as a channel name, is written
 `\#`. A `#` line with no space after its `#`s warns, by line number, that it
 may be such a pattern left unescaped. A UTF-8 byte-order mark at the start of
 a line is ignored. With no
-denylist, or one with no patterns, every mode warns once and passes.
+denylist, or one with no patterns, every mode that scans warns once and
+passes, except the ledger's publish-time guard, which refuses the push.
+
+On a machine that must have a denylist, turn the warning into a refusal, so
+that losing the file does not pass unnoticed:
+
+```sh
+git config --global doneness.requireDenylist true
+```
+
+Without a denylist that has patterns, `files`, `commits`, `pre-push`, `beads`
+and `hook` then exit 2, naming the setting and the path where they expected
+the denylist. They read the setting with
+`git config --type=bool --get doneness.requireDenylist`, and only when there is
+no usable denylist; a value git cannot read as a boolean, or a git that cannot
+be run, refuses too. `doneness intake` does not read the setting: it still
+warns and records the signal.
+
+The setting follows git's own rules, which leaves two gaps. A repository's
+local config overrides the global one, so `false` there turns it off; `hook`
+reads it from the session's working directory, not from a repository the
+command names with `cd` or `-C`. And a
+process with another `HOME` (`sudo`, cron, a container) finds neither the
+denylist nor the global setting; where that matters, set it with
+`git config --system`.
 
 | Mode | Scans |
 |---|---|
