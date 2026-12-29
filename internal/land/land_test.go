@@ -107,6 +107,9 @@ func TestRefusesMerges(t *testing.T) {
 		"gh api --method=put /repos/{owner}/{repo}/pulls/5/merge",
 		`gh api "repos/$R/pulls/$N/merge" -XPUT`,
 		"gh api repos/o/r/pulls/5/merge -f merge_method=squash",
+		`gh api -X PUT "repos/o/r/pulls/$(gh pr view --json number --jq ".number?")/merge"`,
+		`glab api -X PUT "projects/1/merge_requests/$(glab mr list | jq "first(.[]).iid?")/merge?squash=$S"`,
+		"glab api -X PUT \"projects/1/merge_requests/`jq .iid? f`/merge/\"",
 		"gh api repos/o/r/merges -f base=main -f head=feat",
 		"gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'",
 		"gh api graphql -f query='mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }' -f id=x",
@@ -117,6 +120,9 @@ func TestRefusesMerges(t *testing.T) {
 		"glab -R g/p mr merge 5",
 		"glab mr create --fill --auto-merge",
 		"glab mr create --fill --auto-merge=true",
+		`glab mr create --title "$(echo "fix(x): y")" --auto-merge`,
+		`echo "$(echo "a; $(gh pr merge 5)")"`,
+		"echo \"`echo \"a; b\" && gh pr merge 5`\"",
 		"glab mr note 5 -m /merge",
 		"glab mr note 5 -m 'done\n/merge'",
 		`glab mr note 5 -m $'done\n/merge'`,
@@ -156,6 +162,17 @@ func TestRefusesNoVerify(t *testing.T) {
 		"git add -A && git commit -m 'x' --no-verify",
 		"git push --no-verify -u origin feat",
 		"git push origin feat --no-verify",
+		// A quoted substitution with double quotes of its own ends no command.
+		`git commit -m "$(echo "fix(land): x")" --no-verify`,
+		`git commit -m "$(echo "fix(land): x")" -n`,
+		`git commit -m "$(echo "a; b")" --no-verify`,
+		`git commit -m "$(echo "a | b")" -n`,
+		`git commit -m "$(echo "a & b")" --no-verify`,
+		`git commit -m "$(echo "$(echo "a) b; c")")" --no-verify`,
+		`git commit -m "$(echo ')"' \" # it's )` + "\n" + `echo "a; b")" --no-verify`,
+		"git commit -m \"`echo \"fix(land): x\"`\" --no-verify",
+		"git commit -m \"$(echo `echo \"a) b\"` \"c; d\")\" --no-verify",
+		"git commit -m \"$(echo \"`echo \"a) b\"`\")\" --no-verify",
 	} {
 		wantRefused(t, dir, c, noVerify)
 	}
@@ -183,6 +200,9 @@ func TestRefusesPushToTarget(t *testing.T) {
 		"timeout -s KILL 60 git push origin main",
 		"if true; then git push origin main; fi",
 		`"$(command -v git)" push origin main`,
+		`"$(command -v "git")" push origin main`,
+		`"$(command -v git )" push origin main`,
+		"\"$(command -v git\\\n)\" push origin main",
 	} {
 		wantRefused(t, dir, c, pushes)
 	}
@@ -235,6 +255,8 @@ func TestRefusesImpliedPushToTarget(t *testing.T) {
 			"git checkout -b new && (git add -A; git commit -m x) && git push -u origin HEAD",
 			"git checkout -b new && git commit -m \"$(cat <<'EOF'\nfix: don't\n\nmore; text | here\nEOF\n)\" && git push -u origin HEAD",
 			"git checkout -b new && git commit -m \"$(cat msg | head -1)\" && git push -u origin HEAD",
+			`git checkout -b new && git commit -m "$(printf "a; b")" && git push -u origin HEAD`,
+			"git checkout -b new && git commit -m \"`printf \"a; b\"`\" && git push -u origin HEAD",
 			"git checkout -b new && make check 2>&1 | tail -5 && git push -u origin HEAD",
 			"git checkout -b new && D=`date; true` && git push -u origin HEAD",
 			"(git checkout feat) && (make check; git push)",
@@ -572,6 +594,8 @@ func TestAllowsOrdinaryCommands(t *testing.T) {
 		"glab mr note 5 -m 'see /merge docs'",
 		"glab api projects/:id/merge_requests/5",
 		"glab api -X POST projects/:id/merge_requests/5/notes -f body=ok",
+		`glab api -X PUT "projects/1/merge_requests/5?target_branch=release/$V"`,
+		`glab api -X PUT "projects/1/merge_requests/$(cat "n")?title=$(cat "t")"`,
 		"glab ci status",
 		"echo git push origin main",
 		"command -v git gh glab",
@@ -604,6 +628,7 @@ func TestRefusesWhatItCannotRead(t *testing.T) {
 		"gh $A",
 		`gh api -X PUT "$URL"`,
 		`gh api -X PUT "$PR_URL/merge"`,
+		`gh api -X PUT "$(cat tmp/url)"`,
 		`gh api -X POST "$REPO/merges" -f base=main`,
 		`gh api -X PUT "repos/o/r/pulls/5/$ACTION"`,
 		"gh api repos/o/r/pulls/$(cat n)/merge -X PUT",

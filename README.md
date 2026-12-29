@@ -448,6 +448,9 @@ host is what enforces the rule. It does not read:
 - Whether a branch switch in `<(...)`, or in a list of commands given to
   `! eval`, succeeds: it takes it as done.
 - A branch that `xargs -I` puts in place of a word other than `{}` or `%`.
+- What follows a `)` without a `(` in a quoted `"$(...)"`, as in a `case` pattern
+  or `${x%)}`: it takes it as the end of the substitution. There, and in a quoted
+  `"${VAR:-...}"`, it takes the first double quote as the end of the outer one.
 
 It also refuses a few harmless commands. A branch switch can fail, so on the
 target branch `git checkout feat; git push` is refused; join the two with `&&`.

@@ -1,6 +1,10 @@
 package leak
 
-import "testing"
+import (
+	"slices"
+	"strings"
+	"testing"
+)
 
 // TestWrappedShellScripts: a wrapper skips a leading number (timeout 60,
 // nice 5), and a shell name after a wrapper is the command, not a number,
@@ -64,6 +68,44 @@ func TestCommandWrites(t *testing.T) {
 	cmds, _ := ReadCommands("echo > f; echo > $(end)")
 	if len(cmds) != 3 || !cmds[0].Writes || !cmds[1].Writes || cmds[2].Writes {
 		t.Errorf("got %+v", cmds)
+	}
+}
+
+// The commands read from a quoted substitution, and the words around it, are
+// those the shell runs, whatever quotes stand inside it.
+func TestQuotedSubstitution(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want []string // each command's words, joined with a |
+	}{
+		{`end "$(a "b; c" d)" e`, []string{`a|b; c|d`, `end|$(a "b; c" d)|e`}},
+		{`end "x $(a) y $(b "(") z" e`, []string{`a`, `b|(`, `end|x $(a) y $(b "(") z|e`}},
+		{`end "$(a "$(b ")")")" e`, []string{`b|)`, `a|$(b ")")`, `end|$(a "$(b ")")")|e`}},
+		{`end "$(a \" ')' $'\')' $((1 + 2)))" e`, []string{`a|"|)|\')|$(`, `1|+|2`, `end|$(a \" ')' $'\')' $((1 + 2)))|e`}},
+		{"end \"$(a # it's )\nb \"$#\")\" e", []string{`a`, `b|$#`, "end|$(a # it's )\nb \"$#\")|e"}},
+		{"end \"`a \"b; c\" \\`d\\``\" e", []string{`a|b; c|$(`, `d|$(`, "end|`a \"b; c\" `d``|e"}},
+		{"end \"$(a \"`b \"c) d\"`\")\" e", []string{`b|c) d`, "a|`b \"c) d\"`", "end|$(a \"`b \"c) d\"`\")|e"}},
+		{`end "$(a "b \" ) c")" e`, []string{`a|b " ) c`, `end|$(a "b \" ) c")|e`}},
+		{"end \"$(a \\\n# it's )\nb \"c; d\")\" e", []string{`a`, `b|c; d`, "end|$(a \\\n# it's )\nb \"c; d\")|e"}},
+		{`end "\$(a" "b; c)" e`, []string{`end|$(a|b; c)|e`}},
+	} {
+		cmds, ok := ReadCommands(tc.line)
+		var got []string
+		for _, c := range cmds {
+			var words []string
+			for _, w := range c.Words {
+				words = append(words, w.Text)
+			}
+			got = append(got, strings.Join(words, "|"))
+		}
+		if !ok || !slices.Equal(got, tc.want) {
+			t.Errorf("%s:\n got  %q, %v\n want %q", tc.line, got, ok, tc.want)
+		}
+	}
+	for _, line := range []string{`end "$(a "b)"`, `end "$(a`, "end \"`a", `end "$(a 'b)"`, `end "$(a \`} {
+		if cmds, ok := ReadCommands(line); ok {
+			t.Errorf("%s: read as %+v, want it unread", line, cmds)
+		}
 	}
 }
 

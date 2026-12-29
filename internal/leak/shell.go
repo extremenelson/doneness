@@ -236,7 +236,11 @@ func fdVarBrace(s string) bool {
 // closed is false when a quote is never closed, so that what follows it was
 // read as text and not as commands. joins holds the separators before each
 // command, with one more entry for those after the last (see Command.Join).
-func simpleCommands(s string) (cmds [][]word, joins []string, closed bool) {
+//
+// exact keeps the text of a substitution in double quotes whole, its own
+// quotes included, as the shell reads it. Without it, the first " in there
+// ends the outer quote, and the rest is read as words and commands.
+func simpleCommands(s string, exact bool) (cmds [][]word, joins []string, closed bool) {
 	closed = true
 	join := ""
 	var live []int
@@ -341,7 +345,8 @@ func simpleCommands(s string) (cmds [][]word, joins []string, closed bool) {
 			closed = closed && i < len(rs)
 		case c == '"':
 			quote()
-			for i++; i < len(rs) && rs[i] != '"'; i++ {
+			tick := false // inside backticks, read exactly
+			for i++; i < len(rs) && (rs[i] != '"' || tick); i++ {
 				if rs[i] == '\\' && i+1 < len(rs) && strings.ContainsRune("$`\"\\\n", rs[i+1]) {
 					i++
 					if rs[i] == '\n' {
@@ -350,6 +355,14 @@ func simpleCommands(s string) (cmds [][]word, joins []string, closed bool) {
 				} else if rs[i] == '$' || rs[i] == '`' {
 					dyn = true
 					live = append(live, b.Len())
+					if exact && rs[i] == '`' {
+						tick = !tick
+					} else if exact && !tick && i+1 < len(rs) && rs[i+1] == '(' {
+						end := substEnd(rs, i+2)
+						b.WriteString(string(rs[i:min(end+1, len(rs))]))
+						i = end
+						continue
+					}
 				}
 				b.WriteRune(rs[i])
 			}
@@ -555,7 +568,8 @@ func invocations(s string) []invocation {
 
 // reading is one reading of a command line.
 type reading struct {
-	// exact reads only the substitutions a quoted word really runs. Without
+	// exact reads only the substitutions a quoted word really runs, each of
+	// them whole where it holds quotes (see simpleCommands). Without
 	// it, a quoted word that holds one anywhere is read whole as commands,
 	// single-quoted text included, which finds more than the shell would run.
 	exact bool
@@ -580,7 +594,7 @@ func (r *reading) invocations(s string, depth int) []invocation {
 		return nil
 	}
 	var out []invocation
-	cmds, joins, closed := simpleCommands(s)
+	cmds, joins, closed := simpleCommands(s, r.exact)
 	r.unread = r.unread || !closed
 	for k, ws := range cmds {
 		r.join += joins[k]

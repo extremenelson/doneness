@@ -85,7 +85,7 @@ var (
 	toolRE = regexp.MustCompile(`(?i)(?:^|[^\w.-])(?:git|gh|glab)(?:$|[^\w-])`)
 	// builtNameRE is a command name the shell builds from a tool's own name:
 	// "$(command -v git)".
-	builtNameRE = regexp.MustCompile("(git|gh|glab)[)`}]*$")
+	builtNameRE = regexp.MustCompile("(git|gh|glab)[)`}'\"\\\\\\s]*$")
 	// movesRepoRE is a variable that points git at another repository or config.
 	movesRepoRE = regexp.MustCompile(`^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|NAMESPACE|CONFIG\w*)=`)
 	// mergeTextRE is text that merges when it stands in a host command. It is
@@ -505,6 +505,9 @@ var (
 	// maybeMergeRE is an endpoint the shell builds in part that may be one of
 	// those: it ends in the merge, or in a variable where the merge would stand.
 	maybeMergeRE = regexp.MustCompile("/merges?$|/merge_trains/|/(?:pulls|merge_requests)/[^/]+/[$`]")
+	// substitutionRE is a substitution in an endpoint. A ? or / in it is no part
+	// of the URL: pulls/$(gh pr view --jq ".number?")/merge.
+	substitutionRE = regexp.MustCompile("\\$\\((?:[^()]|\\([^()]*\\))*\\)|`[^`]*`")
 	// mergeMutationRE is a GraphQL mutation that merges, queues or arms.
 	mergeMutationRE = regexp.MustCompile(`\b(?:mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest|mergeBranch|mergeRequestAccept)\b`)
 )
@@ -522,7 +525,11 @@ func api(args []leak.Word) string {
 		return ""
 	}
 	endpoint := p.pos[1]
-	url, _, _ := strings.Cut(strings.ToLower(endpoint.Text), "?")
+	url := strings.ToLower(endpoint.Text)
+	if endpoint.Dyn {
+		url = substitutionRE.ReplaceAllLiteralString(url, "$")
+	}
+	url, _, _ = strings.Cut(url, "?")
 	url = "/" + strings.Trim(url, "/")
 	if strings.HasSuffix(url, "/graphql") {
 		if p.has("--input") {
@@ -552,7 +559,7 @@ func api(args []leak.Word) string {
 		return ""
 	case mergePathRE.MatchString(url):
 		return reasonMerge
-	case built(endpoint) && !strings.Contains(endpoint.Text, "/"), endpoint.Dyn && maybeMergeRE.MatchString(url):
+	case built(endpoint) && !strings.Contains(url[1:], "/"), endpoint.Dyn && maybeMergeRE.MatchString(url):
 		return reasonUnread
 	}
 	return ""
