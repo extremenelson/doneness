@@ -11,9 +11,11 @@ package leak
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -24,8 +26,46 @@ import (
 const PathEnv = "DONENESS_DENYLIST"
 
 // ErrNoDenylist reports that the denylist file does not exist. Callers warn
-// once and pass: without a denylist there is nothing to look for.
+// once and pass, since without a denylist there is nothing to look for,
+// unless DenylistRequired says this machine must have one.
 var ErrNoDenylist = errors.New("no denylist")
+
+// RequireSetting names the git setting that makes a denylist required. It
+// lives in git config, not beside the denylist, so losing the denylist's
+// directory does not turn it off.
+const RequireSetting = "doneness.requireDenylist"
+
+// DenylistRequired is nil where RequireSetting is false or unset in the git
+// config as read from dir, and otherwise an error saying why a missing or
+// empty denylist must be refused. Where git can read no config from dir (it
+// is gone, or a worktree whose repository is), the machine's own config
+// decides. A value git cannot read as a boolean, or a git that cannot be
+// asked at all, requires one too: the machine may be a guarded one. The error
+// leaves out what git said, which can quote the value.
+func DenylistRequired(ctx context.Context, dir string) error {
+	read := func(dir string, flags ...string) (out []byte, unset bool, err error) {
+		out, err = git(ctx, dir, append(append([]string{"config"}, flags...), "--get", RequireSetting)...)
+		var exit *exec.ExitError
+		return out, errors.As(err, &exit) && exit.ExitCode() == 1, err
+	}
+	out, unset, err := read(dir, "--type=bool")
+	if err != nil && !unset {
+		// Without --type, a value that is no boolean still reads.
+		if _, _, rawErr := read(dir); rawErr != nil {
+			out, unset, err = read("/", "--type=bool")
+		}
+	}
+	switch {
+	case unset:
+		return nil
+	case err != nil:
+		return fmt.Errorf("git could not read the setting %s as true or false, so a denylist is required "+
+			"(git config --type=bool --get %[1]s says why)", RequireSetting)
+	case strings.TrimSpace(string(out)) == "false":
+		return nil
+	}
+	return fmt.Errorf("the git setting %s requires a denylist with patterns on this machine", RequireSetting)
+}
 
 // Denylist is a compiled list of case-insensitive patterns, one per line of
 // the file it came from.

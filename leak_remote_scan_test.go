@@ -276,9 +276,62 @@ func TestScanForPushWithoutDenylistRefuses(t *testing.T) {
 	}
 }
 
+// The push guard refuses without a usable denylist whatever
+// doneness.requireDenylist says, and names the setting where it is on or
+// unreadable.
+func TestRemoteHelperWithoutDenylist(t *testing.T) {
+	for _, r := range requireDenylistCases {
+		for _, list := range []string{"missing", "empty"} {
+			t.Run(r.name+", "+list, func(t *testing.T) {
+				r.set(t)
+				f := newPushFixture(t)
+				if err := os.Remove(f.list); err != nil {
+					t.Fatal(err)
+				}
+				if list == "empty" {
+					if err := os.WriteFile(f.list, []byte("# nothing yet\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				calls := 0
+				stdout, stderr, err := f.push(t, pushBd("fine", &calls))
+				if code(err) != 2 || calls != 0 || stdout != "connect\n\n" {
+					t.Fatalf("remoteHelper = %v after %d bd calls, stdout %q; want exit 2 before any scan:\n%s", err, calls, stdout, stderr)
+				}
+				if !strings.Contains(stderr, f.list) {
+					t.Errorf("the refusal does not name %s:\n%s", f.list, stderr)
+				}
+				if strings.Contains(stderr, "zz-not-a-bool") {
+					t.Errorf("the refusal quotes the setting's value:\n%s", stderr)
+				}
+				if got := strings.Contains(stderr, "doneness.requireDenylist"); got != r.on {
+					t.Errorf("the refusal names the setting: %v, want %v:\n%s", got, r.on, stderr)
+				}
+			})
+		}
+	}
+}
+
 // remoteHelper on a finding exits 1 and never tells git the connection is up.
 func TestRemoteHelperRefusesFinding(t *testing.T) {
 	f := newPushFixture(t)
+	calls := 0
+	stdout, stderr, err := f.push(t, pushBd("planted zebrafish-42", &calls))
+	if code(err) != 1 {
+		t.Fatalf("remoteHelper = %v, want exit 1:\n%s", err, stderr)
+	}
+	if stdout != "connect\n\n" {
+		t.Errorf("stdout = %q, want only the capabilities reply", stdout)
+	}
+	if !strings.Contains(stderr, "1 finding(s) in the ledger") {
+		t.Errorf("stderr does not report the finding:\n%s", stderr)
+	}
+}
+
+// push runs remoteHelper as git does for a push from the fixture's ledger,
+// and returns what it wrote and its error.
+func (f pushFixture) push(t *testing.T, bd leak.BdRunner) (out, errOut string, err error) {
+	t.Helper()
 	gitDir := filepath.Join(f.root, ".beads/embeddeddolt/tt/.dolt/git-remote-cache/h/repo.git")
 	if err := os.MkdirAll(gitDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -297,17 +350,8 @@ func TestRemoteHelperRefusesFinding(t *testing.T) {
 	defer func() { _ = in.Close() }()
 
 	var stdout, stderr bytes.Buffer
-	calls := 0
-	err = remoteHelper([]string{"origin", "file://" + filepath.Join(t.TempDir(), "remote.git")}, f.list, in, &stdout, &stderr, pushBd("planted zebrafish-42", &calls))
-	if code(err) != 1 {
-		t.Fatalf("remoteHelper = %v, want exit 1:\n%s", err, &stderr)
-	}
-	if stdout.String() != "connect\n\n" {
-		t.Errorf("stdout = %q, want only the capabilities reply", stdout.String())
-	}
-	if !strings.Contains(stderr.String(), "1 finding(s) in the ledger") {
-		t.Errorf("stderr does not report the finding:\n%s", &stderr)
-	}
+	err = remoteHelper([]string{"origin", "file://" + filepath.Join(t.TempDir(), "remote.git")}, f.list, in, &stdout, &stderr, bd)
+	return stdout.String(), stderr.String(), err
 }
 
 // A scan refused part way still reports what it found before it stopped,
