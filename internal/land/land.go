@@ -63,9 +63,13 @@ func Check(ctx context.Context, payload io.Reader) string {
 	if !ok {
 		return reasonUnread
 	}
-	h := &hook{ctx: ctx, dir: call.Cwd, heads: map[string]*heads{}, mergeText: mergeTextRE.MatchString(plain)}
+	h := &hook{ctx: ctx, dir: call.Cwd, heads: map[string]*heads{}, mergeText: mergeTextRE.MatchString(plain), uneven: uneven(cmds)}
 	for i, c := range cmds {
 		h.join(c.Join)
+		h.status(c)
+		if !h.uneven {
+			h.group(c.Words)
+		}
 		h.toplevelNext = i+1 < len(cmds) && slices.EqualFunc(cmds[i+1].Words, strings.Fields(toplevel),
 			func(w leak.Word, want string) bool { return w.Text == want })
 		h.writes = h.writes || c.Wrote
@@ -96,9 +100,13 @@ type hook struct {
 	// heads holds what earlier commands on the line did to the checked-out
 	// branch, by work tree: git itself still reports the old one.
 	heads       map[string]*heads
-	subshells   []subshell // those the next command runs in, innermost last
-	configMoved bool       // an earlier command wrote push settings
-	mergeText   bool       // the line holds mergeTextRE
+	groups      []group // those the next command runs in, innermost last
+	uneven      bool    // some group does not end as it began, so only subshells are counted
+	split       bool    // an unquoted substitution cuts the last command short
+	resumes     bool    // the next command is the rest of one cut short
+	negated     bool    // a ! turns the command's status around
+	configMoved bool    // an earlier command wrote push settings
+	mergeText   bool    // the line holds mergeTextRE
 	// toplevelNext says that the next command prints the work tree's root.
 	toplevelNext bool
 	// What the line does to the tree a commit takes, before it.
@@ -107,11 +115,21 @@ type hook struct {
 	staged  []gate.Stage // what each git add stages
 }
 
-// subshell is an open ( or backtick, and the directory to go back to after it.
-type subshell struct {
-	open string
-	dir  string
+// group is an open subshell, brace group, loop, if or case.
+type group struct {
+	open    string // the (, backtick or word that opened it
+	dir     string // where to go back to after a subshell
+	splits  bool   // it is a substitution, with the rest of a command after it
+	negated bool   // a ! stands before it
 }
+
+// groupWords are the words that open a group, by the one that ends it.
+var groupWords = map[string][]string{
+	"}": {"{"}, "fi": {"if"}, "done": {"for", "while", "until", "select"}, "esac": {"case"},
+}
+
+// leadRE is a word that may stand before a command and passes its status on.
+var leadRE = regexp.MustCompile(`^(?:[{}]|if|while|until|then|do|else|elif|time)$`)
 
 // sepRE is one separator, with the newlines that may follow it and mean nothing.
 var sepRE = regexp.MustCompile("&&\n*|\\|[|&]?\n*|[^&|]|&")
@@ -119,23 +137,133 @@ var sepRE = regexp.MustCompile("&&\n*|\\|[|&]?\n*|[^&|]|&")
 // join takes in the separators before the next command. Each may let what
 // follows run although a branch switch before it failed.
 func (h *hook) join(seps string) {
-	for _, sep := range sepRE.FindAllString(seps, -1) {
-		n := len(h.subshells)
+	h.resumes = false
+	for i, sep := range sepRE.FindAllString(seps, -1) {
+		n, splits := len(h.groups), h.resumes || i == 0 && h.split
+		h.resumes = false
 		switch {
-		case sep == ")" && n > 0, sep == "`" && n > 0 && h.subshells[n-1].open == "`":
-			h.dir = h.subshells[n-1].dir
-			h.subshells = h.subshells[:n-1]
-			for _, at := range h.heads {
-				if at.depth >= n { // the subshell's own status stands for the switch now
-					at.depth, at.chained = n-1, false
+		case sep == ")" && n > 0 && h.groups[n-1].open == "case": // it ends a pattern
+		case sep == ")", sep == "`" && n > 0 && h.groups[n-1].open == "`":
+			for i := n - 1; i >= 0; i-- {
+				if g := h.groups[i]; g.open == "(" || g.open == "`" {
+					h.dir, h.resumes = g.dir, g.splits
+					h.uneven = h.uneven || i != n-1
+					h.leave(i, !h.uneven && !g.splits && !g.negated)
+					break
 				}
 			}
 		case sep == "(", sep == "`":
-			h.subshells = append(h.subshells, subshell{sep, h.dir})
-		case sep != ")":
+			for _, at := range h.pending() { // a="$(git checkout x)" b="$(true)"
+				at.sure = false
+			}
+			h.groups = append(h.groups, group{sep, h.dir, splits, i == 0 && h.negated})
+		default:
 			for _, at := range h.heads {
 				at.separate(strings.TrimRight(sep, "\n"), n)
 			}
+		}
+	}
+}
+
+// pending are the switches in a substitution of the command being read. The
+// reader gives a quoted one before that command, so no separator follows yet.
+// In git checkout -b x $(git merge-base a b) the switch is the command itself.
+func (h *hook) pending() []*heads {
+	var out []*heads
+	for _, at := range h.heads {
+		if at.sure && !at.chained && at.nested && at.depth == len(h.groups) {
+			out = append(out, at)
+		}
+	}
+	return out
+}
+
+// status takes in how c passes on the status of a switch in it. In
+// out="$(git checkout x)" the switch decides it. A ! before it turns it around,
+// and in echo "$(git checkout x)" the status is that of echo.
+func (h *hook) status(c leak.Command) {
+	negated, bare := lead(c.Words)
+	h.negated = negated || h.negated && c.Join == "" // ! eval "git checkout x"
+	if bare && !h.negated {
+		return
+	}
+	for _, at := range h.pending() {
+		at.sure = false
+	}
+}
+
+// lead reads the words before a command's name: whether a ! is one, and
+// whether there is no name, so that the status is that of a substitution.
+func lead(words []leak.Word) (negated, bare bool) {
+	for _, w := range words {
+		if !w.Quoted && w.Text == "!" {
+			negated = true
+		} else if !setsRE.MatchString(w.Text) && (w.Quoted || !leadRE.MatchString(w.Text)) {
+			return negated, false
+		}
+	}
+	return negated, true
+}
+
+// enter opens a group. A switch in { out="$(git checkout x)" is moved into it.
+func (h *hook) enter(word string) {
+	for _, at := range h.pending() {
+		at.depth++
+	}
+	h.groups = append(h.groups, group{open: word})
+}
+
+// leave ends the group at i and any still open in it. passes says that the
+// group's status is that of what ran in it, so a switch in it still counts.
+func (h *hook) leave(i int, passes bool) {
+	h.groups = h.groups[:i]
+	for _, at := range h.heads {
+		if at.depth > i {
+			at.depth, at.nested, at.chained, at.sure = i, true, false, at.sure && passes
+		}
+	}
+}
+
+// uneven reports whether some group in cmds does not end as it began. Then
+// zsh's short forms leave the end out, or a word was taken for one that opens a
+// group, and what follows is not in that group.
+func uneven(cmds []leak.Command) bool {
+	h := &hook{}
+	for _, c := range cmds {
+		h.join(c.Join)
+		h.group(c.Words)
+	}
+	// The ) that ends the line stands before no command.
+	return h.uneven || slices.ContainsFunc(h.groups, func(g group) bool { return g.open != "(" && g.open != "`" })
+}
+
+// group takes in the words at the start of a command that open or end a group.
+func (h *hook) group(words []leak.Word) {
+	h.split = false
+	if n := len(words); n > 0 { // the reader marks no NAME=$(...), here an argument: export a=$(date)
+		_, bare := lead(words)
+		last := words[n-1]
+		h.split = last.Substitution() || !last.Quoted && setsRE.MatchString(last.Text) && (h.resumes || !bare)
+	}
+	if h.resumes { // its words are arguments: echo $(date) for review
+		return
+	}
+	for _, w := range words {
+		ends, last := groupWords[w.Text], len(h.groups)-1
+		switch {
+		case w.Quoted:
+			return
+		case w.Text == "{" || w.Text == "if" || w.Text == "while" || w.Text == "until":
+			h.enter(w.Text)
+		case w.Text == "for" || w.Text == "select" || w.Text == "case":
+			h.enter(w.Text)
+			return // a name or a word follows
+		case ends != nil && last >= 0 && slices.Contains(ends, h.groups[last].open):
+			h.leave(last, false)
+		case ends != nil:
+			h.uneven = true
+		case !slices.Contains([]string{"then", "do", "else", "elif", "!", "time"}, w.Text):
+			return
 		}
 	}
 }
