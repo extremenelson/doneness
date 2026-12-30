@@ -213,7 +213,8 @@ An agent that writes both the code and its tests can get both wrong in the same 
 Acceptance scenarios are tests that someone else, such as a second agent, commits
 before the code is written. `doneness scenarios <sha>` checks that the implementer
 left them alone and that they pass. `<sha>` is the commit the implementer started
-from. To use it, add a line to `docs/agent-protocol.md`:
+from. The [`write-scenarios`](skills/write-scenarios/SKILL.md) skill has a separate
+agent write and commit them. To use both, add a line to `docs/agent-protocol.md`:
 
 ```markdown
 - **Scenarios:** folder: `test/scenarios`; run: `go test -count=1 -tags scenarios ./test/scenarios/...`; environment: `./test/scenarios/start-fake-cloud`
@@ -646,15 +647,20 @@ claude plugin details doneness     # the installed version and what it provides
 | `/doneness:land-mr` | Land a branch through a merge request and stop there. |
 | `/doneness:bead-loop` | Run a repo's ready beads through subagents. |
 | `/doneness:bead-prep` | Get a repo's ready beads into shape for the loop. |
+| `/doneness:write-scenarios` | Have a separate agent write a bead's [acceptance scenarios](#acceptance-scenarios) before its code. |
 | `/doneness:check` | Run `doneness check`, or say how to install the binary. |
 
-**Three skills install but do not run from the plugin yet.** `land-mr`,
-`bead-loop` and `bead-prep` look for themselves under `~/.claude/skills/`, and
-`bead-loop` also requires that copy to be in a git checkout. With only the plugin
-installed, `land-mr` and `bead-loop` stop at their first step; `bead-prep` stops
-while it reads the queue, after it has pulled the ledger. Where those links exist,
-the plugin's copies run the scripts of the linked checkout, not the plugin's own.
-Until that changes, link all three from one clone's `skills/` directory.
+**Four skills install but do not run from the plugin yet.** `land-mr`,
+`bead-loop`, `bead-prep` and `write-scenarios` look for themselves under
+`~/.claude/skills/`, and `bead-loop` also requires that copy to be in a git checkout.
+With only the plugin installed, `land-mr`, `bead-loop` and `write-scenarios` stop at
+their first step; `bead-prep` stops while it reads the queue, after it has pulled the
+ledger. Where those links exist, the plugin's copies use the files of the linked
+checkout, not the plugin's own. Until that changes, link all four from one clone's
+`skills/` directory. `bead-loop` and `write-scenarios` each start an agent whose
+definition is in the skill's `agents/` directory. Link those files into
+`~/.claude/agents/` too; without the link, the skill pastes the same rules into each
+agent's prompt.
 `prove-it` and `check` need no link. `task-brief` writes a brief without one, but
 in a repo with a protocol file or a beads ledger it hands off to `land-mr` or
 `bead-loop`, which do.

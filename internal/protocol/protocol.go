@@ -51,10 +51,10 @@ const (
 	// runs. No skill reads the line itself.
 	RiskPaths = "Risk paths"
 	// ReviewBeforeCommit names the review that `doneness land hook` asks for
-	// before a commit. No skill reads it either.
+	// before a commit. The agent that /write-scenarios starts follows it too.
 	ReviewBeforeCommit = "Review before commit"
 	// Scenarios says where the acceptance scenarios are and how `doneness
-	// scenarios` runs them. No skill reads the line itself.
+	// scenarios` runs them. /write-scenarios reads the line too.
 	Scenarios = "Scenarios"
 )
 
