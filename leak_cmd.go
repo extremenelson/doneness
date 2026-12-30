@@ -37,7 +37,8 @@ modes:
                       git's pre-push hook: reads the refs on stdin and scans
                       the ref names, annotated tags and commits the push
                       would publish, less what git ls-remote says the remote
-                      holds; refuses a ref at a tree or a blob
+                      holds; refuses a ref at a tree or a blob. With no refs
+                      on stdin it scans every local branch and tag, and HEAD
   install [--apply | --check] [--bin <dir>]
                       guard the ledger's git remotes at publish time: route
                       every push to them through git-remote-doneness, which
@@ -253,23 +254,41 @@ func loadDenylist(path string, stderr io.Writer, required func() error) (*leak.D
 }
 
 // prePush scans what a push would publish (ref names, annotated tags and
-// commits), from the ref lines git passes the pre-push hook on stdin. Stdin
-// is empty on a push with nothing to send, and also when another program in a
-// chained hook read it first: warn, since nothing was scanned. args are the
-// hook's <remote> [<url>]: commits the remote already holds at a branch or
-// tag, read from the URL with git ls-remote, are public already and are not
-// scanned again. Without a URL, or where that listing fails (with a
+// commits), from the ref lines git passes the pre-push hook on stdin. args
+// are the hook's <remote> [<url>]: commits the remote already holds at a
+// branch or tag, read from the URL with git ls-remote, are public already and
+// are not scanned again. Without a URL, or where that listing fails (with a
 // warning), every commit the pushed refs reach is scanned less what the
 // remote holds at the refs pushed. A push of no commit is not listed.
+//
+// Stdin is empty on a push with nothing to send (all up to date, or refused
+// as a non-fast-forward), and also when another program in a chained hook
+// read it first. The two look the same, so every local branch and tag, and
+// HEAD, is scanned less what the remote holds; it warns when the remote
+// cannot be listed, for want of a URL too, and then scans all they reach.
 func prePush(ctx context.Context, root string, args []string, stdin io.Reader, stderr io.Writer, d *leak.Denylist) ([]leak.Finding, error) {
 	in, err := io.ReadAll(stdin)
 	if err != nil {
 		return nil, err
 	}
 	if len(bytes.TrimSpace(in)) == 0 {
-		_, _ = fmt.Fprintln(stderr, "doneness leak: warning: no refs on stdin, so nothing was scanned; "+
-			"if this push sends anything, another program in the hook read stdin first (see the README)")
-		return leak.PrePushScan(ctx, root, in, nil, d)
+		// Read before the listing, which can take a while: git has already
+		// chosen what it pushes, and a branch can move meanwhile.
+		refs, err := leak.ReadLocalRefs(ctx, root)
+		if err != nil {
+			return nil, err
+		}
+		url := "" // which RemoteHeads refuses, so the warning covers it
+		if len(args) == 2 {
+			url = args[1]
+		}
+		held, err := leak.RemoteHeads(ctx, root, url)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "doneness leak: warning: no refs on stdin, and could not list what the remote holds (%v); "+
+				"scanning every commit a local branch, a tag or HEAD reaches\n", d.SafeErr(err))
+			held = nil
+		}
+		return leak.LocalScan(ctx, root, refs, held, d)
 	}
 	// Without the URL git pushes to, a remote's name would be listed at its
 	// fetch URL, which can be another server: scan everything.
