@@ -275,15 +275,18 @@ func gitIn(ctx context.Context, dir string, args ...string) (string, error) {
 }
 
 // gitRaw runs git in dir, whatever repository the environment names, and returns
-// its output. An error holds what git, or a hook it ran, printed.
+// its output, on an error too. An error holds what git, or a hook it ran, printed.
 func gitRaw(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	// Git sets GIT_DIR for an alias or a rebase --exec, and a commit would go
-	// there. The caller's configuration, as from git -c, still holds.
+	// there. The caller's configuration, as from git -c, still holds. The
+	// GIT_*_PATHSPECS variables, as from git --literal-pathspecs, would change
+	// what a path in args matches.
 	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
 		name, _, _ := strings.Cut(kv, "=")
-		return slices.Contains(leak.LocalRepoEnv, name) && !strings.HasPrefix(name, "GIT_CONFIG")
+		return slices.Contains(leak.LocalRepoEnv, name) && !strings.HasPrefix(name, "GIT_CONFIG") ||
+			strings.HasPrefix(name, "GIT_") && strings.HasSuffix(name, "_PATHSPECS")
 	})
 	// A killed git leaves its index lock behind; a terminated one removes it.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
@@ -293,7 +296,7 @@ func gitRaw(ctx context.Context, dir string, args ...string) (string, error) {
 	// ErrWaitDelay: git succeeded, but a process that a hook left running still
 	// holds the output open.
 	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
-		return "", fmt.Errorf("git %s: %w\n%s", args[0], err, strings.TrimSpace(stdout.String()+stderr.String()))
+		return stdout.String(), fmt.Errorf("git %s: %w\n%s", args[0], err, strings.TrimSpace(stdout.String()+stderr.String()))
 	}
 	return stdout.String(), nil
 }

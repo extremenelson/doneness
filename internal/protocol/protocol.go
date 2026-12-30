@@ -53,13 +53,16 @@ const (
 	// ReviewBeforeCommit names the review that `doneness land hook` asks for
 	// before a commit. No skill reads it either.
 	ReviewBeforeCommit = "Review before commit"
+	// Scenarios says where the acceptance scenarios are and how `doneness
+	// scenarios` runs them. No skill reads the line itself.
+	Scenarios = "Scenarios"
 )
 
 // keys is every key in the order a file is written.
 var keys = []string{
 	Gate, Isolation, LandingPath, TargetBranch, CommitSubject, OpenMR, MRBody, PrePushAudit,
 	Host, CarveOuts, CarveOutsBlock, BlockingLabels, MaxAgents, LoopAutoMerge, RoutinePaths,
-	CarveOutPaths, RiskPaths, ReviewBeforeCommit, Pools, ClaimTool, AgentPreferences, IssueSync, CloseContract, HarnessVersion,
+	CarveOutPaths, RiskPaths, ReviewBeforeCommit, Scenarios, Pools, ClaimTool, AgentPreferences, IssueSync, CloseContract, HarnessVersion,
 }
 
 // landingKeys are the values labelled inside the Landing path item.

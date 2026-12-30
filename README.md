@@ -31,6 +31,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `doneness intake` | Open a bead from an alarm, failed deploy or error spike, or add a repeat to it ([`docs/signal-intake.md`](docs/signal-intake.md)). The bead loop's sweep also files through it a question about each merge request a person rejected or changed. |
 | `doneness metrics [--days N] [--json]` | How this repository's bead loop did (default 7 days): slot use, claim-to-MR and MR-to-merge times, rework, stranded hand-backs, gate refusals, each with its source. Needs bd, and gh or glab. Exits 0 when complete, 1 when printed without the host's data, 2 on an error. |
 | `doneness risk [--json] <base>..<head>` | The risk level of a change, from the paths it touches ([Rating a change](#rating-a-change)). Reads the local repository only. |
+| `doneness scenarios [--start-timeout <time>] <sha>` | Checks that the acceptance scenarios are unchanged since commit `<sha>`, then runs them ([Acceptance scenarios](#acceptance-scenarios)). |
 | `doneness upgrade [--bead <id>] [<version>]` | Move the doneness version this repository pins, in one commit on a new branch ([Pinning a version](#pinning-a-version)). |
 | `doneness version` | Print this binary's version: the tag, for a released build. |
 
@@ -45,6 +46,7 @@ doneness adopt --apply    # write them, run the gate once: READY / NOT READY
 | `land hook` | the command may run | | refused, with the reason on stderr; or a usage error | | | |
 | `intake` | all recorded | some not recorded | bad payload or setup error | | | |
 | `risk` | level printed, whatever it is | | error, incl. an invalid **Risk paths** line | | | |
+| `scenarios` | passed, or no **Scenarios** line | a scenario changed or failed, the environment did not start, or `<sha>` is not an ancestor of `HEAD` | error, incl. an invalid **Scenarios** line | | | interrupted |
 | `upgrade` | committed, or already pinned | | error; nothing changed | | | |
 
 "Command not found" is detected from the shell's exit 127 on a best-effort
@@ -204,6 +206,81 @@ agents work by.
 and `highest_matched_files`.
 [The format reference](docs/reference-protocol-file.md#each-key-of-v4) has the rules for
 the globs, and `doneness check` fails on a line that breaks them.
+
+## Acceptance scenarios
+
+An agent that writes both the code and its tests can get both wrong in the same way.
+Acceptance scenarios are tests that someone else, such as a second agent, commits
+before the code is written. `doneness scenarios <sha>` checks that the implementer
+left them alone and that they pass. `<sha>` is the commit the implementer started
+from. To use it, add a line to `docs/agent-protocol.md`:
+
+```markdown
+- **Scenarios:** folder: `test/scenarios`; run: `go test -count=1 -tags scenarios ./test/scenarios/...`; environment: `./test/scenarios/start-fake-cloud`
+```
+
+The environment is a command that starts what the scenarios run against, or `none`,
+without backticks. The run command must not reuse an earlier result: `-count=1` is
+there because Go would otherwise report a cached pass even after the code behind the
+fake cloud broke. `doneness scenarios`:
+
+1. Reads the line from the default branch, as last fetched, so a branch cannot change
+   it. With no line there, it says the scenarios are not used and exits 0. In a
+   repository that has remotes, one must be named `origin`, or it exits 2; with no
+   remote, it reads the local default branch.
+2. Fails unless `<sha>` is an ancestor of `HEAD`.
+3. Fails if a file in the folder was added, changed or deleted since `<sha>`, and
+   names each one. Uncommitted changes count, but ignored files do not. Neither do
+   changes that came from merging the default branch, unless they conflicted with the
+   scenarios at `<sha>`.
+4. Starts the environment, runs the run command, and stops the environment, whether
+   the scenarios passed or not.
+
+Only the folder is compared. A script or Makefile target that the commands name comes
+from the branch, so keep the scripts in the folder, as the start script is above.
+
+The result is one line on stdout, with any changed files listed under it. If it says
+there are no files in the folder to compare, either no scenario is committed yet or the
+line names the wrong folder. If the line on the default branch names another folder than
+it did when the branch started from or last merged that branch, the command exits 2 and
+says to merge it first. What the commands print goes to stderr.
+
+**The start command** must exit 0 once the environment is ready, and leave it running
+in the background:
+
+```sh
+#!/bin/sh
+if curl -s localhost:8099 >/dev/null; then echo "port 8099 is taken" >&2; exit 1; fi
+./fake-cloud --port 8099 &
+until curl -fs localhost:8099/health; do
+  kill -0 $! || exit 1   # it ended before it was ready
+  sleep 0.2
+done
+kill -0 $!               # or another server answered
+```
+
+Without these checks, a server that another worktree left on the port could answer in its
+place. They can still miss one that starts at the same moment, so worktrees that run
+scenarios at the same time need a port each.
+
+The start command has two minutes, or `--start-timeout`. Afterwards everything it left in
+its process group gets SIGTERM, then SIGKILL ten seconds later. Something it starts
+elsewhere, such as a detached container, is not stopped: run `docker compose up &`, not
+`docker compose up -d`. Inside a container that has no init process, stopping can take
+the whole ten seconds; `docker run --init` gives it one.
+
+**Keep the folder out of the normal gate**, the command in `.doneness.json`. New
+scenarios fail until the code exists, so a gate that ran them would refuse the commit
+that adds them. In Go, for example, give them a build tag that only the run command
+sets, as above. For a branch with no new scenarios, `<sha>` is the commit it started
+from, so the existing ones are still protected. The run command runs then too, so it
+must pass even before the repository has any scenarios. Both commands above fail while
+the folder is missing, so commit it with the line, holding only the start script and a
+`doc.go` without the build tag.
+
+Like the gate, this catches mistakes and does not stop a determined bypass. It needs
+git 2.38 or later. In a shallow clone that lacks the history it compares, it exits 2 and
+says to run `git fetch --unshallow`.
 
 ## How the gate works
 
@@ -601,8 +678,8 @@ repository standing in for GitHub, and no skill was run.
 
 ## Requirements
 
-macOS or Linux, git 2.42+ for the container layout, and `sh`. Claude Code for
-the hooks.
+macOS or Linux, git 2.42+ for the container layout and 2.38+ for `doneness
+scenarios`, and `sh`. Claude Code for the hooks.
 
 ## Helper scripts
 
