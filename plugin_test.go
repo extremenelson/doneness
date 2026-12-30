@@ -70,7 +70,7 @@ func TestPluginManifests(t *testing.T) {
 // Every skill in skills/ ships in the plugin, and so do the files a skill
 // reaches as ../../docs/ from its own directory.
 func TestPluginShipsEverySkill(t *testing.T) {
-	want := []string{"bead-loop", "bead-prep", "land-mr", "prove-it", "task-brief"}
+	want := []string{"bead-loop", "bead-prep", "land-mr", "prove-it", "task-brief", "write-scenarios"}
 	if got := dirNames(t, "skills"); !slices.Equal(got, want) {
 		t.Errorf("skills/ holds %v, want %v: update the README's list too", got, want)
 	}
@@ -86,6 +86,44 @@ func TestPluginShipsEverySkill(t *testing.T) {
 	for _, doc := range []string{"agent-protocol.md", "reference-agent-dispatch.md", "reference-protocol-file.md"} {
 		if _, err := os.Stat(filepath.Join(pluginRoot, "docs", doc)); err != nil {
 			t.Error(err)
+		}
+	}
+}
+
+// The skill starts the writer by the definition's name, and the writer refuses a
+// brief that names another contract. The skill stops on a report in a form it does
+// not know. So the two files must agree on all of these.
+func TestScenarioWriterDefinition(t *testing.T) {
+	skill := readFile(t, "skills/write-scenarios/SKILL.md")
+	agent := readFile(t, "skills/write-scenarios/agents/scenario-writer.md")
+	parts := strings.SplitN(agent, "---\n", 3)
+	if len(parts) != 3 || parts[0] != "" {
+		t.Fatal("the agent definition has no frontmatter")
+	}
+	for _, want := range []string{"name: scenario-writer\n", "isolation: worktree\n"} {
+		if !strings.Contains(parts[1], want) {
+			t.Errorf("the agent's frontmatter lacks %q", want)
+		}
+	}
+	if !strings.Contains(skill, "`subagent_type: \"scenario-writer\"`") {
+		t.Error("SKILL.md does not start the agent by its name")
+	}
+	_, rest, _ := strings.Cut(parts[2], "Contract of these rules: ")
+	contract, _, _ := strings.Cut(rest, "\n")
+	if contract == "" || !strings.Contains(skill, "\nContract: "+contract+"\n") {
+		t.Errorf("the rules carry contract %q, and the brief in SKILL.md names another", contract)
+	}
+	if !strings.Contains(agent, "\n# Scenario writer rules\n") || !strings.Contains(skill, `headed "Scenario writer rules"`) {
+		t.Error("the brief and the rules disagree on the rules' heading")
+	}
+	for _, form := range []string{
+		"```text\nscenario commit: <full SHA>\n- covers: <criterion, in the bead's words>: <file>, <scenario name>\n- not covered: <criterion>: <why>\n```",
+		"```text\nno scenarios: <reason>\n```",
+		"```text\nstopped: <reason>\n```",
+		"`stopped: dispute declined, for the owner to decide:",
+	} {
+		if !strings.Contains(skill, form) || !strings.Contains(agent, form) {
+			t.Errorf("SKILL.md and the agent's rules do not both hold the report form %q", form)
 		}
 	}
 }
