@@ -147,9 +147,9 @@ func check(path string, b []byte, partial, overlay bool) error {
 // reads reports whether w needs no report: its key's value is read, so w is that
 // label or prose. A Risk paths label is never prose, since a map that is not
 // read could hold the higher level, nor is a Review before commit label, which
-// could ask for the review.
+// could ask for the review, nor a Scenarios label, which could name the folder.
 func (d *document) reads(w writtenLabel) bool {
-	if w.key == RiskPaths || w.key == ReviewBeforeCommit {
+	if w.key == RiskPaths || w.key == ReviewBeforeCommit || w.key == Scenarios {
 		return slices.Contains(d.at[w.key], w.line)
 	}
 	return len(d.at[w.key]) > 0
@@ -321,6 +321,9 @@ func valueProblem(key, v string, all Values, host string) string {
 		return p
 	case ReviewBeforeCommit:
 		return oneOf(v, "gstack", "none")
+	case Scenarios:
+		_, p := parseScenarios(asWritten)
+		return p
 	case Pools:
 		return poolsProblem(v)
 	case HarnessVersion:

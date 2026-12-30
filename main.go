@@ -7,7 +7,9 @@
 // land hook` refuses a command that would merge without a human, `doneness new`
 // scaffolds a Go project with the gate wired in, `doneness metrics` reports how
 // a repository's bead loop is doing, `doneness risk` rates a change by the paths
-// it touches, and `doneness upgrade` moves the doneness version a repository pins.
+// it touches, `doneness scenarios` checks that a branch left the acceptance
+// scenarios alone and that they pass, and `doneness upgrade` moves the doneness
+// version a repository pins.
 package main
 
 import (
@@ -56,6 +58,7 @@ commands:
   new <name>     scaffold a new Go project with the gate wired in
   metrics        report how this repository's bead loop is doing
   risk <range>   print the risk level of a change, from the paths it touches
+  scenarios      are the acceptance scenarios unchanged since a commit, and do they pass?
   upgrade        move the doneness version this repository pins, on a new branch
   version        print this binary's version
 
@@ -91,6 +94,8 @@ func run(args []string) error {
 		return runMetrics(args[1:])
 	case "risk":
 		return runRisk(args[1:])
+	case "scenarios":
+		return runScenarios(args[1:])
 	case "upgrade":
 		return runUpgrade(args[1:])
 	case "version", "--version":

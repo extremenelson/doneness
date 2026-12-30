@@ -78,19 +78,13 @@ func assessRange(ctx context.Context, root, revs string) (protocol.Risk, error) 
 	}
 	base, head := sides[0], sides[1]
 
-	var riskMap protocol.RiskMap
-	if entry, err := gitIn(ctx, root, "ls-tree", base, "--", protocol.File); err != nil {
+	text, err := protocolAt(ctx, root, base)
+	if err != nil {
 		return none, err
-	} else if strings.HasPrefix(entry, "120000 ") {
-		return none, fmt.Errorf("at %s, %s is a symbolic link, which is not followed", shortTree(base), protocol.File)
-	} else if entry != "" {
-		text, err := gitRaw(ctx, root, "show", base+":"+protocol.File)
-		if err != nil {
-			return none, err
-		}
-		if riskMap, err = protocol.ReadRiskMap([]byte(text)); err != nil {
-			return none, fmt.Errorf("at %s, %w", shortTree(base), err)
-		}
+	}
+	riskMap, err := protocol.ReadRiskMap(text)
+	if err != nil {
+		return none, fmt.Errorf("at %s, %w", shortTree(base), err)
 	}
 
 	// Merges in both directions can leave several places where the sides parted,
@@ -115,16 +109,51 @@ func assessRange(ctx context.Context, root, revs string) (protocol.Risk, error) 
 	return riskMap.Assess(slices.Compact(paths)), nil
 }
 
-func riskText(r protocol.Risk) string {
-	var b strings.Builder
-	list := func(paths []string) {
-		for _, p := range paths {
-			if q := strconv.QuoteToASCII(p); q != `"`+p+`"` { // it could hold a line break or a terminal escape
-				p = q
-			}
-			b.WriteString("  " + p + "\n")
+// protocolAt is the protocol file at commit, empty when it has none.
+func protocolAt(ctx context.Context, root, commit string) ([]byte, error) {
+	mode, err := modeAt(ctx, root, commit, protocol.File)
+	if err != nil || mode == "" {
+		return nil, err
+	}
+	text, err := gitRaw(ctx, root, "show", commit+":"+protocol.File)
+	return []byte(text), err
+}
+
+// modeAt is git's mode for path at commit, empty when nothing is there. A
+// symbolic link or submodule at path or above it is an error, since git shows
+// nothing of what is behind one.
+func modeAt(ctx context.Context, root, commit, path string) (mode string, err error) {
+	for i, c := range path + "/" {
+		if c != '/' {
+			continue
+		}
+		entry, err := gitIn(ctx, root, "ls-tree", "--full-tree", commit, "--", path[:i])
+		if err != nil || entry == "" {
+			return "", err
+		}
+		mode, _, _ = strings.Cut(entry, " ")
+		if kind := map[string]string{"120000": "symbolic link", "160000": "submodule"}[mode]; kind != "" {
+			return "", fmt.Errorf("at %s, %s is a %s, which is not followed", shortTree(commit), path[:i], kind)
 		}
 	}
+	return mode, nil
+}
+
+// pathList is paths, each on an indented line of its own.
+func pathList(paths []string) string {
+	var b strings.Builder
+	for _, p := range paths {
+		if q := strconv.QuoteToASCII(p); q != `"`+p+`"` { // it could hold a line break or a terminal escape
+			p = q
+		}
+		b.WriteString("  " + p + "\n")
+	}
+	return b.String()
+}
+
+func riskText(r protocol.Risk) string {
+	var b strings.Builder
+	list := func(paths []string) { b.WriteString(pathList(paths)) }
 	b.WriteString("risk: " + r.Level + "\n\n")
 	if r.Level != protocol.Unclassified {
 		b.WriteString("decided by:\n")
