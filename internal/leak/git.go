@@ -532,6 +532,15 @@ func PrePushScan(ctx context.Context, root string, stdin []byte, held []string, 
 	if revs == nil {
 		return findings, nil
 	}
+	fs, err := scanRevs(ctx, root, revs, d)
+	if err != nil {
+		return nil, err
+	}
+	return append(findings, fs...), nil
+}
+
+// scanRevs scans the commits revs selects, each a sha or "^<sha>".
+func scanRevs(ctx context.Context, root string, revs []string, d *Denylist) ([]Finding, error) {
 	// A remote can hold many refs, so the revisions go on stdin, not the
 	// command line. In a partial clone a missing sha must not be fetched,
 	// one round trip at a time: it is skipped, as --ignore-missing says.
@@ -540,15 +549,94 @@ func PrePushScan(ctx context.Context, root string, stdin []byte, held []string, 
 	if err != nil {
 		return nil, err
 	}
-	fs, err := scanCommits(ctx, root, strings.Fields(string(out)), d)
+	return scanCommits(ctx, root, strings.Fields(string(out)), d)
+}
+
+// LocalRefs is every local branch and tag, and HEAD, at one moment.
+type LocalRefs struct {
+	refs []localRef // in the order of git for-each-ref refs/heads refs/tags
+	head string     // "" before the first commit
+}
+
+type localRef struct{ sha, typ, name string }
+
+// ReadLocalRefs reads the refs LocalScan scans.
+func ReadLocalRefs(ctx context.Context, root string) (*LocalRefs, error) {
+	out, err := git(ctx, root, "for-each-ref", "--format=%(objectname) %(objecttype) %(refname)", "refs/heads", "refs/tags")
+	if err != nil {
+		return nil, err
+	}
+	l := &LocalRefs{}
+	for line := range strings.Lines(string(out)) {
+		// Not strings.Fields: a ref name can hold a Unicode space.
+		f := strings.SplitN(strings.TrimSuffix(line, "\n"), " ", 3)
+		if len(f) != 3 {
+			return nil, errors.New("unexpected git for-each-ref line")
+		}
+		l.refs = append(l.refs, localRef{sha: f[0], typ: f[1], name: f[2]})
+	}
+	head, err := git(ctx, root, "rev-parse", "--verify", "--quiet", "HEAD")
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		l.head = strings.TrimSpace(string(head))
+	case !errors.As(err, &exit) || exit.ExitCode() != 1: // 1: no commit yet
+		return nil, err
+	}
+	return l, nil
+}
+
+// LocalScan stands in for PrePushScan when a pre-push hook was given no refs.
+// It scans the name of every ref in l, the text of every annotated tag, and
+// every commit a branch, a tag or HEAD reaches. held is what the remote
+// already holds, from RemoteHeads, or nil: tags and commits there are public
+// and are not scanned, but names always are. A ref that matches or cannot be
+// read is named by its entry number in git for-each-ref, never by its name.
+// As in PrePushScan, a tag that points at a tree or a blob is an error,
+// unless the remote holds it.
+func LocalScan(ctx context.Context, root string, l *LocalRefs, held []string, d *Denylist) ([]Finding, error) {
+	seen := map[string]bool{} // objects the remote holds or an earlier ref named
+	for _, sha := range held {
+		seen[sha] = true
+	}
+	var findings []Finding
+	var revs []string
+	for i, r := range l.refs {
+		where := fmt.Sprintf("(ref name withheld: git for-each-ref refs/heads refs/tags entry %d)", i+1)
+		if p, ok := d.match(r.name); ok {
+			findings = append(findings, Finding{Where: where, Pattern: p})
+		}
+		if seen[r.sha] {
+			continue
+		}
+		seen[r.sha] = true
+		if r.typ != "commit" {
+			fs, err := tags(ctx, root, r.sha, d)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", where, err)
+			}
+			findings = append(findings, fs...)
+		}
+		revs = append(revs, r.sha)
+	}
+	if l.head != "" {
+		revs = append(revs, l.head)
+	}
+	if len(revs) == 0 {
+		return findings, nil
+	}
+	for _, h := range held {
+		revs = append(revs, "^"+h)
+	}
+	fs, err := scanRevs(ctx, root, revs, d)
 	if err != nil {
 		return nil, err
 	}
 	return append(findings, fs...), nil
 }
 
-// maxTagDepth is how many objects tags reads from a pushed ref, the commit at
-// the end included, before it refuses the ref.
+// maxTagDepth is how many objects tags reads from a ref, the commit at the
+// end included, before it refuses the ref.
 const maxTagDepth = 10
 
 // tags scans each annotated tag from sha down to the commit it names.
@@ -575,10 +663,10 @@ func tags(ctx context.Context, root, sha string, d *Denylist) ([]Finding, error)
 			first, _, _ := strings.Cut(string(body), "\n")
 			sha = strings.TrimPrefix(first, "object ")
 		default:
-			return nil, fmt.Errorf("a pushed ref points at a %s, which the lint does not read", typ)
+			return nil, fmt.Errorf("a ref points at a %s, which the lint does not read", typ)
 		}
 	}
-	return nil, errors.New("a pushed tag nests too deeply to read")
+	return nil, errors.New("a tag nests too deeply to read")
 }
 
 // sigBegin and sigEnd are the armor lines of a PGP, SSH or x509 signature,

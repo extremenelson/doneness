@@ -493,6 +493,23 @@ func TestLeakPrePushEndToEnd(t *testing.T) {
 	if out, err := exec.Command("git", "-C", repo, "push", "-q", "origin", "feature").CombinedOutput(); err != nil {
 		t.Fatalf("new branch over already-published history refused: %v\n%s", err, out)
 	}
+
+	// Another program in a chained hook that reads git's stdin first does not
+	// open the push: a no-op push still passes, and an unpushed leak blocks.
+	hook = fmt.Sprintf("#!/bin/sh\ncat >/dev/null\nexec %q leak --denylist %q pre-push \"$@\"\n", bin, list)
+	if err := os.WriteFile(filepath.Join(repo, ".git", "hooks", "pre-push"), []byte(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := push(); err != nil || out != "" {
+		t.Fatalf("no-op push: %v, want it to pass in silence\n%s", err, out)
+	}
+	gitOut(t, repo, "checkout", "-q", "main")
+	write("late.md", "for ACME\n")
+	gitOut(t, repo, "add", "-A")
+	gitOut(t, repo, "commit", "-q", "-m", "late")
+	if out, err := push(); err == nil || !strings.Contains(out, "late.md:1: matches denylist line 2") {
+		t.Fatalf("push of a leak past a swallowed stdin: %v, want it refused\n%s", err, out)
+	}
 }
 
 // TestLeakHookChainedWriteIsBlocked: a write chained before the push would
@@ -738,19 +755,139 @@ func TestLeakHookScansABopsWrite(t *testing.T) {
 
 // An empty ref list means either a push with nothing to send or another
 // program in a chained hook that read git's stdin first. pre-push cannot tell
-// them apart, so it warns rather than passing in silence.
-func TestLeakPrePushWarnsOnEmptyStdin(t *testing.T) {
+// them apart, so it scans everything local that the remote lacks.
+func TestLeakPrePushEmptyStdinScansWhatTheRemoteLacks(t *testing.T) {
 	isolateGit(t)
+	list := leakList(t)
+	const unlisted = "could not list what the remote holds"
+	commit := func(t *testing.T, repo, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, "a.md"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, repo, "add", "-A")
+		gitOut(t, repo, "commit", "-q", "-m", "work")
+	}
+	// Each case starts on main, whose history holds a leak the remote
+	// already has: only a scan that ignores the remote finds it.
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, repo, remote string)
+		noURL bool
+		gone  bool // the remote cannot be read
+		exit  int
+		want  []string // in stderr; none means stderr must be empty
+	}{
+		{name: "no-op push", setup: func(*testing.T, string, string) {}},
+		{name: "leak in an unpushed commit", setup: func(t *testing.T, repo, _ string) {
+			commit(t, repo, "one\nAcme again\n")
+		}, exit: 1, want: []string{"a.md:2: matches denylist line 2"}},
+		{name: "leak on a branch not checked out", setup: func(t *testing.T, repo, _ string) {
+			gitOut(t, repo, "checkout", "-q", "-b", "side")
+			commit(t, repo, "one\nAcme again\n")
+			gitOut(t, repo, "checkout", "-q", "main")
+		}, exit: 1, want: []string{"a.md:2: matches denylist line 2"}},
+		{name: "leak only a lightweight tag reaches", setup: func(t *testing.T, repo, _ string) {
+			gitOut(t, repo, "checkout", "-q", "--detach")
+			commit(t, repo, "one\nAcme again\n")
+			gitOut(t, repo, "tag", "v1")
+			gitOut(t, repo, "checkout", "-q", "main")
+		}, exit: 1, want: []string{"a.md:2: matches denylist line 2"}},
+		{name: "leak only an annotated tag reaches", setup: func(t *testing.T, repo, _ string) {
+			gitOut(t, repo, "checkout", "-q", "--detach")
+			commit(t, repo, "one\nAcme again\n")
+			gitOut(t, repo, "tag", "-a", "v1", "-m", "release")
+			gitOut(t, repo, "checkout", "-q", "main")
+		}, exit: 1, want: []string{"a.md:2: matches denylist line 2"}},
+		{name: "ref name holding a Unicode space", setup: func(t *testing.T, repo, _ string) {
+			gitOut(t, repo, "branch", "a\u3000b")
+		}},
+		{name: "leak only a detached HEAD reaches", setup: func(t *testing.T, repo, _ string) {
+			gitOut(t, repo, "checkout", "-q", "--detach")
+			commit(t, repo, "one\nAcme again\n")
+		}, exit: 1, want: []string{"a.md:2: matches denylist line 2"}},
+		{name: "clean detached HEAD", setup: func(t *testing.T, repo, _ string) {
+			gitOut(t, repo, "checkout", "-q", "--detach")
+			commit(t, repo, "clean\n")
+		}},
+		{name: "unborn HEAD", setup: func(t *testing.T, repo, _ string) {
+			gitOut(t, repo, "checkout", "-q", "--orphan", "fresh")
+		}},
+		{name: "branch name", setup: func(t *testing.T, repo, _ string) {
+			gitOut(t, repo, "branch", "acme-fix")
+		}, exit: 1, want: []string{"git for-each-ref refs/heads refs/tags entry 1)"}},
+		{name: "tag name", setup: func(t *testing.T, repo, _ string) {
+			gitOut(t, repo, "tag", "acme-v1")
+		}, exit: 1, want: []string{"git for-each-ref refs/heads refs/tags entry 2)"}},
+		{name: "annotated tag text", setup: func(t *testing.T, repo, _ string) {
+			gitOut(t, repo, "tag", "-a", "v1", "-m", "release for acme")
+		}, exit: 1, want: []string{"tag "}},
+		{name: "annotated tag the remote holds", setup: func(t *testing.T, repo, remote string) {
+			gitOut(t, repo, "tag", "-a", "v1", "-m", "release for acme")
+			gitOut(t, repo, "push", "-q", remote, "v1")
+		}},
+		{name: "tag at a tree", setup: func(t *testing.T, repo, _ string) {
+			gitOut(t, repo, "tag", "tree", "HEAD^{tree}")
+		}, exit: 2, want: []string{"entry 2)", "a ref points at a tree, which the lint does not read"}},
+		{name: "tag at a tree the remote holds", setup: func(t *testing.T, repo, remote string) {
+			gitOut(t, repo, "tag", "tree", "HEAD^{tree}")
+			gitOut(t, repo, "push", "-q", remote, "refs/tags/tree")
+		}},
+		{name: "unreachable remote", setup: func(*testing.T, string, string) {}, gone: true,
+			exit: 1, want: []string{unlisted, "a.md:1: matches denylist line 2"}},
+		{name: "no URL", setup: func(*testing.T, string, string) {}, noURL: true,
+			exit: 1, want: []string{unlisted, "a.md:1: matches denylist line 2"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			remote := filepath.Join(t.TempDir(), "remote.git")
+			gitOut(t, t.TempDir(), "init", "-q", "--bare", remote)
+			repo := t.TempDir()
+			gitOut(t, repo, "init", "-q", "-b", "main")
+			commit(t, repo, "for ACME\n")
+			commit(t, repo, "one\n")
+			gitOut(t, repo, "push", "-q", remote, "main")
+			tt.setup(t, repo, remote)
+			t.Chdir(repo)
+
+			args := []string{"--denylist", list, "pre-push", "origin"}
+			switch {
+			case tt.gone:
+				args = append(args, filepath.Join(t.TempDir(), "absent.git"))
+			case !tt.noURL:
+				args = append(args, remote)
+			}
+			var stderr bytes.Buffer
+			if got := exitOf(leakMain(args, strings.NewReader(""), &stderr, ledgerBd)); got != tt.exit {
+				t.Fatalf("exit %d, want %d:\n%s", got, tt.exit, &stderr)
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(stderr.String(), want) {
+					t.Errorf("no %q in:\n%s", want, &stderr)
+				}
+			}
+			if len(tt.want) == 0 && stderr.Len() != 0 {
+				t.Errorf("a clean scan was not silent:\n%s", &stderr)
+			}
+			if strings.Contains(strings.ToLower(stderr.String()), "acme") {
+				t.Errorf("the report prints the matched text:\n%s", &stderr)
+			}
+		})
+	}
+}
+
+// A repository with no commit and no ref has nothing to scan.
+func TestLeakPrePushEmptyStdinEmptyRepository(t *testing.T) {
+	isolateGit(t)
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	gitOut(t, t.TempDir(), "init", "-q", "--bare", remote)
 	repo := t.TempDir()
 	gitOut(t, repo, "init", "-q")
 	t.Chdir(repo)
 	var stderr bytes.Buffer
-	err := leakMain([]string{"--denylist", leakList(t), "pre-push", "origin"}, strings.NewReader(""), &stderr, ledgerBd)
-	if got := exitOf(err); got != 0 {
-		t.Fatalf("exit %d, want 0", got)
-	}
-	if !strings.Contains(stderr.String(), "warning: no refs on stdin") {
-		t.Fatalf("no warning for empty stdin:\n%s", &stderr)
+	err := leakMain([]string{"--denylist", leakList(t), "pre-push", "origin", remote}, strings.NewReader(""), &stderr, ledgerBd)
+	if got := exitOf(err); got != 0 || stderr.Len() != 0 {
+		t.Fatalf("exit %d, want 0 and no output:\n%s", got, &stderr)
 	}
 }
 

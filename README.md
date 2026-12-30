@@ -390,7 +390,7 @@ denylist nor the global setting; where that matters, set it with
 |---|---|
 | `files` | the path and text of every tracked file in the working tree (binary files' text and symlinks skipped) |
 | `commits <revs>...` | the raw commit object (every header, `mergetag` and other extra headers included, and the whole message, past any NUL), paths and added lines of the commits `git rev-list` selects, e.g. `origin/main..HEAD`; every file's bytes are read as text, without textconv. A pattern sees each header line with its keyword (`author Name <email>`, `tree `), but not the object names or timestamps, so a short hex or numeric pattern does not match them at random. A commit with an `encoding` header is scanned again as `git log` re-encodes its people and message to UTF-8 |
-| `pre-push <remote> [<url>]` | git's pre-push hook: what the push would publish: the pushed ref names, annotated tags' text and the commits the remote does not hold yet (read from the URL with `git ls-remote`; without a URL, or where that fails, every commit the pushed refs reach that the remote does not hold at a ref pushed, the failure with a warning); a ref at a tree or blob is refused |
+| `pre-push <remote> [<url>]` | git's pre-push hook: what the push would publish: the pushed ref names, annotated tags' text and the commits the remote does not hold yet (read from the URL with `git ls-remote`; without a URL, or where that fails, every commit the pushed refs reach that the remote does not hold at a ref pushed, the failure with a warning); a ref at a tree or blob is refused. With no refs on stdin it scans every local branch and tag, and `HEAD`, instead (below) |
 
 Three further modes — `beads`, `install` and `hook` — guard a beads ledger
 published from the same workspace. They need bd, Dolt and bops on `PATH`, and
@@ -466,9 +466,22 @@ printf '%s\n' "$in" | git lfs pre-push "$@"
 
 `git lfs install --force` and `git lfs update --force` each rewrite this hook
 and drop the doneness line without a warning, so check the hook after running
-either. `doneness leak pre-push` warns when its
-stdin is empty: expected on a push with nothing to send, and otherwise the sign
-that something else read it first.
+either.
+
+Git also sends an empty list on a push with nothing to send (all up to date,
+or refused as a non-fast-forward), and `doneness leak pre-push` cannot tell
+that from a list something else read first. So on an empty stdin it scans the
+clone's own refs instead: the names of all local branches and tags, and the
+annotated tags' text and the commits reachable from a branch, a tag or `HEAD`
+that the remote does not hold. Where the remote cannot be listed, or the hook
+passes no URL, it warns and scans everything those refs reach.
+
+This costs one listing of the remote, and a private local branch or tag that
+holds a listed term blocks even a push with nothing to send. So does a listed
+term in the name of any local branch or tag, one the remote already holds
+included, and a local tag at a tree or blob that the remote does not hold. A
+clean scan says nothing, so it is no sign that the hook is chained right; the
+limits below say what it misses.
 
 **Limits.** A leak removed in a later commit is still caught, because the
 commits it lives in would be published; the only fix is to rewrite that
@@ -478,11 +491,11 @@ already public. What these modes do not see:
 - `files` reads the working tree, not what is staged, so it skips a path that
   sparse checkout or skip-worktree leaves out of it; `commits` and `pre-push`
   cover what is committed, those paths included. A tag's name and text are
-  scanned only when `pre-push` sees it pushed. The base64 lines of a
-  signature (the block that ends a signed tag's text or the tag a `mergetag`
-  header embeds, or a `gpgsig` header) are not scanned, to spare false
-  positives; other text there, and an armor block anywhere else, still is.
-  Notes are not scanned. Text in an encoding other than ASCII-compatible bytes (UTF-16) or in
+  scanned only when `pre-push` sees it pushed, or gets an empty stdin. The
+  base64 lines of a signature (the block that ends a signed tag's text or the
+  tag a `mergetag` header embeds, or a `gpgsig` header) are not scanned, to
+  spare false positives; other text there, and an armor block anywhere else,
+  still is. Notes are not scanned. Text in an encoding other than ASCII-compatible bytes (UTF-16) or in
   a compressed file (docx, pdf, gz) is not matched, and Git LFS content is
   not scanned.
 - `pre-push` skips the commits the remote already holds at a branch or tag,
@@ -499,7 +512,14 @@ already public. What these modes do not see:
   send it to another server than the push, or when run with no URL. There,
   or where it fails or takes over 30 seconds (offline, or credentials only a
   prompt would give), a new branch's whole history is scanned, and one leak
-  already public blocks it.
+  already public blocks it. A branch or tag the remote holds at a commit this
+  clone has not fetched excludes nothing either, so commits only it covers
+  are scanned again: run `git fetch` if a leak already public blocks a push.
+- `pre-push` with an empty stdin (another program in the hook read the ref
+  list) does not see what the push names. A push of a bare commit that no
+  branch, tag or `HEAD` reaches is then not scanned, nor is one only another
+  kind of ref reaches, such as `refs/notes`, nor a new name the push gives a
+  ref on the remote.
 
 ## `doneness land hook`
 
