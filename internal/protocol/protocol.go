@@ -54,7 +54,7 @@ const (
 	// before a commit. The agent that /write-scenarios starts follows it too.
 	ReviewBeforeCommit = "Review before commit"
 	// Scenarios says where the acceptance scenarios are and how `doneness
-	// scenarios` runs them. /write-scenarios reads the line too.
+	// scenarios` runs them. /write-scenarios and /land-mr read the line too.
 	Scenarios = "Scenarios"
 )
 

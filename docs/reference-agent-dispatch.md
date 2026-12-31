@@ -2047,6 +2047,15 @@ stops it rather than being guessed. Decided 2026-10-01:
   7's note where push options opened the MR. A criterion marked `NOT VERIFIED` does not stop
   the landing. Decided 2026-12-27 by the owner: a written run record is enough proof for a UI
   change, and screenshots are optional, because the host adapter cannot attach images.
+- **It runs a bead's acceptance scenarios where the protocol file has a Scenarios line**
+  (decided 2026-12-29 by the owner), and does nothing about them where it has none. The
+  scenario commit comes from `--scenarios <sha>`, else from `/write-scenarios`' comment on the
+  bead. The branch then holds that commit and one reviewed commit on top. `doneness scenarios`
+  runs after the gate and after each later fix, and a failure or a changed scenario stops the
+  landing after one fix attempt, which never edits a scenario. An implementer who thinks a
+  scenario is wrong stops before the commit, with a `Scenario dispute:` part and the status
+  `scenario dispute`. The Evidence section gives the result, or says that there are no
+  scenarios or no record.
 - **Every MR carries one risk label**, the level `doneness risk` gives the branch, so it shows
   in the list of open MRs: `risk: docs-tests`, `risk: internal`, `risk: schema`, `risk: auth`,
   `risk: infra` or `risk: unclassified`. `bead-loop host risk-label <n> <level>` sets it, last in
@@ -2062,7 +2071,8 @@ stops it rather than being guessed. Decided 2026-10-01:
   is `--protocol default`, which `/bead-loop` passes in a repo with no protocol file: the
   values are then
   [the default protocol](reference-protocol-file.md#the-default-protocol-for-a-repo-with-none),
-  and a change that adds `docs/agent-protocol.md` stops it.
+  and a change that adds `docs/agent-protocol.md` stops it. The scenario commit, above, is not
+  a protocol value: it comes from `--scenarios` or a bead's comment, and changes none of them.
 - **It carries copies** of the report line, the spawned prefix, the auto-merge rule, the
   body-file form, the
   [template](reference-protocol-file.md#template-for-a-repos-protocol-file)'s Landing path
