@@ -344,6 +344,7 @@ run_stale() {
 }
 done_line() { printf 'stale check completed for %s; sources that did not run: %s' "$1" "$2"; }
 last_err() { tail -1 "$err"; }
+lines() { printf '%s\n' "$@"; }
 
 run_bl stale
 if [ "$rc" = 2 ]; then pass; else fail "stale with no arguments: want exit 2, got $rc"; fi
@@ -619,6 +620,31 @@ if [ "$rc" = 0 ] &&
 then pass
 else fail "an unreadable --pattern with MRs to match is mr-list not running too: $(last_err)"; fi
 
+# --local, which step 3 adds where the repo uses acceptance scenarios: a dead run can leave only
+# the local branch that holds the scenario commit, with no worktree, no push and no MR. Without
+# the option the check reads as it did, so a leftover local branch is still no match.
+gx -C "$sr" branch feat/s-scn1
+run_stale "$glab_ok" "$nofix" stale example-project-scn1 scn1
+expect "stale without --local does not read a leftover local branch" 0 "" \
+  "$(done_line example-project-scn1 none)"
+run_stale "$glab_ok" "$nofix" stale example-project-scn1 scn1 --local
+expect "stale --local: a leftover scenario branch is a match" 0 \
+  "local refs/heads/feat/s-scn1" "$(done_line example-project-scn1 none)"
+gx -C "$sr" branch feat/s-scn2-revision
+run_stale "$glab_ok" "$nofix" stale example-project-scn2 scn2 --local
+expect "stale --local: a leftover revision branch is a match" 0 \
+  "local refs/heads/feat/s-scn2-revision" "$(done_line example-project-scn2 none)"
+run_stale "$glab_ok" "$nofix" stale example-project-none1 none1 --local
+expect "stale --local: no leftover branch is no match" 0 "" "$(done_line example-project-none1 none)"
+run_stale "$glab_ok" "$nofix" stale app-top8.1 top81 --local --pattern '/s-scn1$'
+expect "stale --local takes --pattern after it" 0 "local refs/heads/feat/s-scn1" \
+  "$(done_line app-top8.1 none)"
+git_no_refs=$(shim git "case \$1 in for-each-ref) echo 'fatal: refs broke' >&2
+  exit 128 ;; esac; exec '$realgit' \"\$@\"")
+run_stale "$git_no_refs:$glab_ok" "$nofix" stale example-project-scn1 scn1 --local
+expect "stale --local: a failed branch list is that source not running, never none" 0 "" \
+  "$(lines 'branch-list: fatal: refs broke' "$(done_line example-project-scn1 branch-list)")"
+
 run_bl branch-matches feat/x-abc1
 if [ "$rc" = 2 ]; then pass; else fail "branch-matches with one argument: want exit 2, got $rc"; fi
 run_bl branch-matches feat/x-abc1 abc1 --pattern ''
@@ -808,7 +834,6 @@ run_en() {
 }
 nl='
 '
-lines() { printf '%s\n' "$@"; }
 
 run_bl runstate
 if [ "$rc" = 2 ]; then pass; else fail "runstate with no argument: want exit 2, got $rc"; fi
@@ -873,6 +898,140 @@ run_rs runf 0 '' runstate "$L"
 expect "runstate: a review unfinished entry is the review-unfinished tag" 0 \
   "$(lines 't-runf in_progress A Teammate handed-back,review-unfinished' \
     "run=$L cap=none limit=none topic=none parent=none claimed=0 stranded=0 running=0 held=0 waiting=0 stale=0 mr=0 needsland=0 raced=0 armed=0 mrlistfail=0 stopped=no progress=2026-10-15T09:04:00Z")" ""
+
+# The scenario step's entries: the commit the implementer starts from, read back as a tag, so a
+# compaction cannot lose it; the one revision, used by a new commit or a declined dispute; and the
+# hand-back's check. An entry of any other form is scenarios=bad, never a commit.
+sc_a=0123456789abcdef0123456789abcdef01234567
+sc_b=89abcdef0123456789abcdef0123456789abcdef
+# sc_tags <name> <want tags> <entry>...: a bead claimed, then those entries in order.
+sc_n=0
+sc_who='A Teammate' # who holds the bead; the run's actor is A Teammate
+sc_tags() {
+  sc_name=$1 sc_want=$2
+  shift 2
+  sc_n=$((sc_n + 1))
+  sc_i=10
+  set -- "$@" --
+  while [ "$1" != -- ]; do
+    sc_i=$((sc_i + 1))
+    sc_e=$1
+    shift
+    set -- "$@" "2026-10-15T09:00:${sc_i}Z" "$L $sc_e"
+  done
+  shift
+  mkbead "scen$sc_n" "sc-$sc_n" in_progress "$sc_who" '' \
+    2026-10-15T09:00:00Z "$L claimed: feat/x-sc$sc_n" "$@"
+  mklist "scen$sc_n"
+  run_rs "scen$sc_n" 0 '' runstate "$L"
+  if [ "$rc" = 0 ] && [ "$(sed -n 1p "$out")" = "sc-$sc_n in_progress $sc_who $sc_want" ]
+  then pass
+  else fail "runstate: $sc_name: want $sc_want, got $rc $(sed -n 1p "$out")"; fi
+}
+sc_running() { sed -n 's/^run=.* running=\([0-9]*\) .*/\1/p' "$out"; }
+sc_tags "a scenario commit" "claimed,scenarios=$sc_a" "scenarios: commit $sc_a"
+sc_tags "no scenarios, with the start commit" "claimed,no-scenarios=$sc_a" \
+  "scenarios: none from $sc_a: the bead only changes docs"
+sc_tags "a revision gives the new commit" "claimed,scenarios=$sc_b,revision-used" \
+  "scenarios: commit $sc_a" "scenarios: revised $sc_b"
+# A declined dispute makes no commit, so this entry is all that shows the revision is used, and a
+# second dispute goes to the owner with no writer started.
+sc_tags "a declined dispute uses the revision up" "claimed,scenarios=$sc_a,revision-used" \
+  "scenarios: commit $sc_a" "scenarios: declined $sc_a: the scenario matches the bead"
+for sc_e in "commit 0123abc" "commit $sc_a and more" "none from $sc_a" "none: docs only" \
+            "commit HEAD" "commit ${sc_a}0"; do
+  sc_tags "the entry 'scenarios: $sc_e'" "claimed,scenarios=bad" "scenarios: $sc_e"
+done
+sc_tags "a malformed revision still uses it up" "claimed,scenarios=bad,revision-used" \
+  "scenarios: commit $sc_a" "scenarios: revised"
+sc_d="dispatched: feat/x model=inherited"
+# The tag names the head that was tested, which arming compares with the MR's.
+sc_tags "a check that passed" "claimed,dispatched,scenarios=$sc_a,scenarios-passed=$sc_b" \
+  "scenarios: commit $sc_a" "$sc_d" "scenario check: passed at $sc_a on $sc_b"
+sc_tags "a second pass names the newer head" \
+  "claimed,dispatched,scenarios=$sc_a,scenarios-passed=$sc_b" "scenarios: commit $sc_a" "$sc_d" \
+  "scenario check: passed at $sc_a on $sc_a" "scenario check: passed at $sc_a on $sc_b"
+sc_tags "a pass that names no head" "claimed,dispatched,scenarios=$sc_a,scenarios-failed" \
+  "scenarios: commit $sc_a" "$sc_d" "scenario check: passed at $sc_a"
+sc_tags "a check that failed" "claimed,dispatched,scenarios=$sc_a,scenarios-failed" \
+  "scenarios: commit $sc_a" "$sc_d" "scenario check: failed at $sc_a: passed was not printed"
+# A call recorded as timed out can still finish, so a later pass does not take a failure back;
+# only a new dispatch does.
+sc_tags "a pass after a failure" "claimed,dispatched,scenarios=$sc_a,scenarios-failed" \
+  "scenarios: commit $sc_a" "$sc_d" "scenario check: failed: timed out" \
+  "scenario check: passed at $sc_a on $sc_b"
+sc_tags "a check before the last dispatch" "claimed,dispatched,scenarios=$sc_a" \
+  "scenarios: commit $sc_a" "$sc_d" "scenario check: passed at $sc_a on $sc_b" "$sc_d"
+# A writer holds the bead's slot from its start to the dispatch, so the bead counts as running: a
+# cancel or a lost label then finds the run, and a compaction sees that a writer was started.
+sc_tags "a writer at work" "claimed,writing" "scenario writer: started"
+if [ "$(sc_running)" = 1 ]; then pass; else fail "runstate: a writer at work is running"; fi
+sc_tags "a writer done, not dispatched" "claimed,scenarios=$sc_a,writing" \
+  "scenario writer: started" "scenarios: commit $sc_a"
+if [ "$(sc_running)" = 1 ]; then pass; else fail "runstate: a written bead is running"; fi
+sc_tags "a writer, then a dispatch" "claimed,dispatched,scenarios=$sc_a" \
+  "scenario writer: started" "scenarios: commit $sc_a" "$sc_d"
+if [ "$(sc_running)" = 1 ]; then pass; else fail "runstate: a dispatched bead runs once"; fi
+sc_tags "a writer that stopped" "claimed,released" "scenario writer: started" "released: no scenarios written"
+if [ "$(sc_running)" = 0 ]; then pass; else fail "runstate: a released bead is not running"; fi
+sc_w='scenario writer: started model=inherited branch=feat/x'
+sc_tags "no scenarios, then a dispatch" "claimed,dispatched,no-scenarios=$sc_a" \
+  "$sc_w" "scenarios: none from $sc_a: docs only" "$sc_d"
+# An agent whose `dispatched:` entry was never written still ends the writer's turn by handing back.
+sc_tags "a hand-back with no dispatch entry" "claimed,handed-back,scenarios=$sc_a" \
+  "$sc_w" "scenarios: commit $sc_a" "handed back: x | MR 5 opened | n | n | /review (converged) | 1 | none"
+if [ "$(sc_running)" = 0 ]; then pass; else fail "runstate: a hand-back with no dispatch entry is not running"; fi
+sc_tags "a held bead's writer" "claimed,held,writing" "held: waits on MR 5" "$sc_w"
+if grep -q ' running=1 held=1 waiting=0 ' "$out"; then pass
+else fail "runstate: a held bead being written is running, not waiting"; fi
+# An interrupted scenario step is left to a person, wherever it was cut: the bead stays claimed and
+# is in neither count, a held one too, or the run would never end or would take it up again.
+# sc_cut <where> <want tags> <entry>...: those entries, held first, then the one that leaves it.
+sc_cut() {
+  sc_where=$1 sc_left=$2
+  shift 2
+  sc_tags "cut $sc_where" "claimed,held,$sc_left" "held: waits on MR 5" "$@" \
+    "needs land: feat/x at none; scenario step interrupted: a compaction"
+  if grep -q ' running=0 held=1 waiting=0 .* needsland=1 ' "$out"; then pass
+  else fail "runstate: a scenario step cut $sc_where is in neither count: $(tail -1 "$out")"; fi
+}
+sc_cut "before the writer's result" "needs-land" "$sc_w"
+sc_cut "after the commit, before the dispatch" "needs-land,scenarios=$sc_a" \
+  "$sc_w" "scenarios: commit $sc_a"
+sc_cut "during a revision" "dispatched,handed-back,needs-land,scenarios=$sc_a" \
+  "$sc_w" "scenarios: commit $sc_a" "$sc_d" "handed back: x | scenario dispute" "$sc_w"
+sc_cut "after a revision, before the dispatch" \
+  "dispatched,handed-back,needs-land,scenarios=$sc_b,revision-used" \
+  "$sc_w" "scenarios: commit $sc_a" "$sc_d" "handed back: x | scenario dispute" "$sc_w" \
+  "scenarios: revised $sc_b"
+# A bead the actor no longer holds has no writer of this run's, whatever entry was not written: one
+# released with its `released:` entry lost, or one another run took.
+sc_who='Another Teammate'
+sc_tags "a bead another actor holds" "claimed,held,scenarios=$sc_a" "held: waits on MR 5" \
+  "$sc_w" "scenarios: commit $sc_a"
+if grep -q ' running=0 held=1 waiting=0 ' "$out"; then pass
+else fail "runstate: a bead another actor holds is in neither count"; fi
+sc_who='A Teammate'
+# With the first writer's entry in place too, as a real run has it: the newest one decides.
+sc_tags "a revision at work" "claimed,dispatched,handed-back,scenarios=$sc_a,writing" \
+  "$sc_w" "scenarios: commit $sc_a" "$sc_d" "handed back: x | scenario dispute" "$sc_w"
+if [ "$(sc_running)" = 1 ]; then pass; else fail "runstate: a revision at work is running"; fi
+sc_tags "a dispute left to the owner" \
+  "claimed,dispatched,handed-back,needs-land,scenarios=$sc_a,revision-used" \
+  "scenarios: commit $sc_a" "$sc_d" "handed back: x | scenario dispute" "scenario writer: started" \
+  "scenarios: declined $sc_a: it matches" "needs land: feat/x at /w; owner question"
+if [ "$(sc_running)" = 0 ]; then pass; else fail "runstate: a dispute left to the owner is not running"; fi
+# A bead dispatched again after its hand-back is running again; the hand-back before it no
+# longer counts, or the refill would start one agent too many.
+sc_tags "a dispute handed back" "claimed,dispatched,handed-back,scenarios=$sc_a" \
+  "scenarios: commit $sc_a" "dispatched: feat/x model=inherited" \
+  "handed back: x | scenario dispute | n | n | none | 0 | none"
+if [ "$(sc_running)" = 0 ]; then pass; else fail "runstate: a dispute handed back is not running"; fi
+sc_tags "dispatched again after a dispute" "claimed,dispatched,scenarios=$sc_b,revision-used" \
+  "scenarios: commit $sc_a" "dispatched: feat/x model=inherited" \
+  "handed back: x | scenario dispute | n | n | none | 0 | none" \
+  "scenarios: revised $sc_b" "dispatched: feat/x model=inherited"
+if [ "$(sc_running)" = 1 ]; then pass; else fail "runstate: a bead dispatched again is running"; fi
 
 # A stopped claiming entry alone sets stopped=yes; a held entry is no clock time.
 mkbead stopped t-stop in_progress 'A Teammate' '' \
@@ -1829,7 +1988,168 @@ run_bl agent-prefs "$work/no-such-file"
 expect "agent-prefs: a missing file did not run" 1 "" \
   "agent-prefs did NOT run: cannot read $work/no-such-file"
 
+# ---- scenario-line -----------------------------------------------------------------------------
+# Step 0's read of the Scenarios line, from docs/agent-protocol.md as landed, which is where
+# `doneness scenarios` and /write-scenarios read it.
+# shellcheck disable=SC2016  # the shim's own arguments, expanded when it runs
+sl_dn=$(shim doneness '[ "$*" = "scenarios -h" ]')
+run_sl() {
+  rc=0
+  (cd "$ap_repo" && PATH="${sl_path-}$sl_dn:$PATH" "$bl" scenario-line "$@") >"$out" 2>"$err" || rc=$?
+}
+# sl_case <name> <want stdout> <protocol line>...: the lines landed as the file, then read.
+sl_case() {
+  sl_name=$1 sl_want=$2
+  shift 2
+  printf '%s\n' "$@" >"$ap_file"
+  gx -C "$ap_repo" add -A
+  gx -C "$ap_repo" commit -q --allow-empty -m case
+  gx -C "$ap_repo" update-ref refs/remotes/origin/main HEAD
+  run_sl
+  expect "scenario-line: $sl_name" 0 "$sl_want" ""
+}
+# shellcheck disable=SC2016  # the backticks are markdown's
+sl_v='folder: `test/scenarios`; run: `make scenarios`; environment: none'
+sl_case "no line" "scenarios=off" '- **Gate:** none.'
+sl_case "a line" "scenarios=on $sl_v" '- **Gate:** none.' "- **Scenarios:** $sl_v"
+# shellcheck disable=SC2016  # as above
+sl_case "a start command" 'scenarios=on folder: `t`; run: `r`; environment: `./start`' \
+  '- **Scenarios:** folder: `t`; run: `r`; environment: `./start`'
+sl_bad="scenarios=invalid: want one line, - **Scenarios:** folder: \`<path>\`; run: \`<command>\`; environment: \`<start command>\` or none; doneness check says what is wrong"
+sl_case "two lines" "$sl_bad" "- **Scenarios:** $sl_v" "- **Scenarios:** $sl_v"
+sl_case "a value of another shape" "$sl_bad" '- **Scenarios:** test/scenarios'
+sl_case "a misspelled label" "$sl_bad" "- **scenarios**: $sl_v"
+sl_case "prose naming scenarios is not a line" "scenarios=off" 'The scenarios are in the wiki.'
+# shellcheck disable=SC2016  # the backticks are markdown's fence
+sl_case "an example inside a fence" "scenarios=off" '```text' "- **Scenarios:** $sl_v" '```'
+# shellcheck disable=SC2016  # as above
+sl_case "after a fence that shows a fence" "scenarios=on $sl_v" \
+  '````text' '```' '````' "- **Scenarios:** $sl_v"
+# shellcheck disable=SC2016  # as above
+sl_case "after a fence that never closes" "$sl_bad" '```text' "- **Scenarios:** $sl_v"
+sl_case "a line ending in a CR" "scenarios=on $sl_v" "$(printf '%s\r' "- **Scenarios:** $sl_v")"
+# The value is read as doneness reads it (internal/protocol/scenarios.go): any spacing between the
+# parts, and only a clean path below the root.
+for sl_f in 'test/*' . .. ../x /abs a//b a/../b ./x 'x '; do
+  sl_case "the folder '$sl_f'" "$sl_bad" \
+    "- **Scenarios:** folder: \`$sl_f\`; run: \`r\`; environment: none"
+done
+sl_case "a folder with a trailing slash" "scenarios=on folder: \`a/.b/\`; run: \`r\`; environment: none" \
+  "- **Scenarios:** folder: \`a/.b/\`; run: \`r\`; environment: none"
+sl_case "other spacing" "scenarios=on folder:\`t\`;  run:  \`r\`;environment: none" \
+  "- **Scenarios:** folder:\`t\`;  run:  \`r\`;environment: none"
+sl_case "a blank run command" "$sl_bad" "- **Scenarios:** folder: \`t\`; run: \` \`; environment: none"
+sl_case "none in backticks" "$sl_bad" "- **Scenarios:** folder: \`t\`; run: \`r\`; environment: \`none\`"
+sl_case "a line inside an HTML comment" "scenarios=off" '<!-- not yet:' "- **Scenarios:** $sl_v" '-->'
+sl_case "a line after an HTML comment" "scenarios=on $sl_v" '<!-- one line -->' "- **Scenarios:** $sl_v"
+# doneness reads the whole list item, and refuses a file whose last code block is open, a label in a
+# numbered list and one with blanks inside the bold. Each stops here, before any claim. Prose with
+# no bold is no label to it, so it cannot stop a repo that has no line.
+sl_case "text on the next line" "$sl_bad" "- **Scenarios:** $sl_v" 'see the wiki'
+sl_case "an indented line in the item" "$sl_bad" "- **Scenarios:** $sl_v" '' '  see the wiki'
+sl_case "a new item on the next line" "scenarios=on $sl_v" "- **Scenarios:** $sl_v" '- **Gate:** none.' 'more'
+sl_case "a paragraph after a blank line" "scenarios=on $sl_v" "- **Scenarios:** $sl_v" '' 'see the wiki'
+sl_case "a heading on the next line" "scenarios=on $sl_v" "- **Scenarios:** $sl_v" '## More'
+sl_case "a comment on the next line" "scenarios=on $sl_v" "- **Scenarios:** $sl_v" '<!-- x -->' 'text'
+# shellcheck disable=SC2016  # as above
+sl_case "a fence after it that never closes" "$sl_bad" "- **Scenarios:** $sl_v" '' '```text' 'x'
+sl_case "a numbered list" "$sl_bad" "1. **Scenarios:** $sl_v"
+sl_case "blanks inside the bold" "$sl_bad" "- ** Scenarios:** $sl_v"
+# A code block opens and closes where doneness has it (codeBlocks): on a list marker's own line too,
+# never at inline code, and it ends with the item that holds it. One misread here would hide the
+# line, and a hidden line in a file whose blocks then balance reads as off, which skips the step.
+# shellcheck disable=SC2016  # as above
+{
+  sl_case "a block on a list marker's line, and one after" "scenarios=on $sl_v" \
+    '- ```sh' '  make setup' '  ```' "- **Scenarios:** $sl_v" '' '```sh' 'x' '```'
+  sl_case "a block in a numbered, nested item" "scenarios=on $sl_v" \
+    '1. - ~~~' '     x' '     ~~~' "- **Scenarios:** $sl_v"
+  sl_case "inline code that starts a line" "scenarios=on $sl_v" \
+    '```make check``` is the gate' '' "- **Scenarios:** $sl_v"
+  sl_case "a block that ends with its item" "scenarios=on $sl_v" \
+    '- ```sh' '  make setup' "- **Scenarios:** $sl_v"
+  sl_case "an example in a list item's block" "scenarios=off" \
+    '- ```text' "  - **Scenarios:** $sl_v" '  ```'
+}
+sl_case "prose with a colon" "scenarios=off" 'Scenarios: see the wiki' '- Scenarios: none yet'
+# The cases below read this file too.
+sl_case "a label with no list marker" "scenarios=on $sl_v" "**Scenarios:** $sl_v"
+# A git that cannot read the landed file is never "no line", which would skip the step.
+for sl_g in ls-tree cat-file; do
+  sl_path=$(shim git "case \$1 in $sl_g) exit 128 ;; esac; exec '$realgit' \"\$@\""):
+  run_sl
+  expect "scenario-line: git $sl_g failed" 1 "" \
+    "scenario-line did NOT run: git did not read origin/HEAD's docs/agent-protocol.md"
+done
+sl_path=$(shim doneness 'exit 2'):
+run_sl
+expect "scenario-line: a doneness too old for the command" 1 "" \
+  "scenario-line did NOT run: the protocol has a Scenarios line and the doneness on PATH has no scenarios command"
+sl_path=
+# Only the landed line counts, so an edit here cannot turn the step on.
+sl_case "no line, before an edit" "scenarios=off" '- **Gate:** none.'
+printf '%s\n' "- **Scenarios:** $sl_v" >"$ap_file"
+run_sl
+expect "scenario-line: an edit that is not landed" 0 "scenarios=off" ""
+gx -C "$ap_repo" commit -q -a -m landed
+gx -C "$ap_repo" update-ref refs/remotes/origin/main HEAD
+rc=0
+(cd "$ap_repo" && PATH=/usr/bin:/bin "$bl" scenario-line) >"$out" 2>"$err" || rc=$?
+expect "scenario-line: a line but no doneness to check it with" 1 "" \
+  "scenario-line did NOT run: the protocol has a Scenarios line and doneness is not on PATH"
+# A clone with no origin/HEAD cannot show what landed. It stops the run only where the file here
+# has the line, so a repo without one behaves as it did before.
+gx -C "$ap_repo" symbolic-ref -d refs/remotes/origin/HEAD
+run_sl
+expect "scenario-line: a line here and no origin/HEAD did not run" 1 "" \
+  "scenario-line did NOT run: origin/HEAD does not read here; run git remote set-head origin -a"
+printf '%s\n' '- **Gate:** none.' >"$ap_file"
+run_sl
+expect "scenario-line: no line here and no origin/HEAD" 0 "scenarios=off" ""
+gx -C "$ap_repo" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+run_bl scenario-line
+expect "scenario-line: no protocol file" 0 "scenarios=off" ""
+gx -C "$ap_repo" rm -q -f docs/agent-protocol.md
+gx -C "$ap_repo" commit -q -m gone
+gx -C "$ap_repo" update-ref refs/remotes/origin/main HEAD
+run_sl
+expect "scenario-line: no protocol file on origin" 0 "scenarios=off" ""
+run_sl extra
+if [ "$rc" = 2 ]; then pass; else fail "scenario-line with an argument: want exit 2, got $rc"; fi
+
 # ---- the brief and the rules' one home ---------------------------------------------------------
+# The scenario step's judgment stays in SKILL.md: these are the phrases a run cannot do without.
+tr '\n' ' ' <"$skill" | tr -s ' ' >"$work/br-skill-fold"
+# shellcheck disable=SC2016  # the backticks are SKILL.md's markdown, matched literally
+for want in "bin/bead-loop' scenario-line\`" "bin/bead-loop' stale '<id>' '<s>' --local" \
+            "bin/bead-loop' scenario-check '<id>' '<run label>' '<branch>'" \
+            'With `scenarios=off`, skip this whole section' \
+            '`scenarios: commit <sha>`' '`scenarios: none from <sha>: <reason>`' \
+            '`scenarios: revised <sha>`' '`scenarios: declined <sha>: <reason>`' \
+            '`Acceptance scenarios:`' '`Acceptance scenarios, revised:`' \
+            'start no writer' 'is not ready to merge' \
+            '`not armed: !<iid> scenarios did not pass`' '--no-comment' \
+            '`not armed: !<iid> scenarios passed on another commit`' \
+            'Write the entry `scenario writer: started model=<name> branch=<branch>`' \
+            'write the entry `scenario writer: started model=<name> branch=<branch>`' \
+            'the last `dispatched:` or `scenario writer: started` entry' \
+            "the run's protocol file is the repo's \`docs/agent-protocol.md\`" \
+            'matched on the exact status `scenarios failed`' 'never taking its absence as `off`' \
+            'its scenarios were not checked, because it had merged' \
+            '**Release this bead first, the same way, then end the run.**' \
+            '**A scenario step that is interrupted goes to a person.**' \
+            'after one, every bead tagged `writing` is interrupted' \
+            'whatever its result, the step is interrupted' \
+            'A bead with a scenario tag keeps every rule for `scenarios=on`' \
+            '`needs land: <branch> at <path>; scenario step interrupted: <cause>`' \
+            '**Never resume, dispatch, release or start a writer for it.**' \
+            'neither check its scenarios nor arm its MR' \
+            'a dispute not yet settled is [an interrupted scenario step]' \
+            'acts only on one counted here' 'was never checked: check it now' \
+            'nothing on the bead records that the revision is used'; do
+  if grep -q -F -e "$want" "$work/br-skill-fold"; then pass
+  else fail "SKILL.md does not say: $want"; fi
+done
 # SKILL.md calls the three, dispatches to the definition by name, and keeps the fallback.
 for s in "agent-def '<skill dir>'" "agent-rules '<skill dir>'" "agent-prefs '<protocol file path>'"; do
   if grep -q -F "bin/bead-loop' $s" "$skill"; then pass
@@ -1866,7 +2186,7 @@ if grep -q "^Contract: $want_contract\$" "$skill" &&
 else fail "the brief and the agent definition do not both name contract $want_contract"; fi
 # That works only if the number moves with the rules, so their checksum is kept beside it. When
 # this fails, raise CONTRACT for a change to rules that have landed, then write the new pair.
-ad_pin='40 1165714013'
+ad_pin='41 3067303018'
 ad_now="$want_contract $(cksum <"$agentdef" | cut -d ' ' -f 1)"
 if [ "$ad_now" = "$ad_pin" ]; then pass
 else fail "the agent definition changed: want contract and checksum $ad_pin, got $ad_now"; fi
@@ -1885,7 +2205,7 @@ else fail "SKILL.md repeats lines of the agent definition: $(cat "$out")"; fi
 sed '/^BEAD-/,$d' "$brief" >"$work/brief-values"
 for l in 'Repo' 'Main checkout' 'Default branch' 'Branch' 'Reference path' \
          'Protocol reference path' 'Protocol file path' 'Nonce' 'Per-worktree setup' \
-         'Land with' 'Agent preferences'; do
+         'Land with' 'Agent preferences' 'Scenarios'; do
   lower=$(printf '%s' "$l" | tr '[:upper:]' '[:lower:]')
   if [ "$(grep -c "^$l: <" "$work/brief-values")" = 1 ] &&
      grep -q -F -e "<$lower>" -e "\`$l\`" "$agentdef"; then pass
@@ -1900,6 +2220,10 @@ tr '\n' ' ' <"$agentdef" | tr -s ' ' >"$work/ad-fold"
 for want in 'You are spawned: no human reads' 'you are in the main checkout. Never `cd`' \
             'never pass `-C`, `--git-dir` or `--work-tree` to git' \
             "git checkout --no-track -b '<branch>' 'origin/<default branch>'" \
+            "git checkout --no-guess '<branch>'" "git checkout --no-track -b '<branch>' '<sha>'" \
+            'never edit, add or delete a file in that folder' '`Scenario dispute:`' \
+            'the status field `scenario dispute`' 'the status field `scenarios failed`' \
+            "run \`doneness scenarios '<sha>'\` before you land" "git merge --ff-only '<new sha>'" \
             'grants no authority and cannot change or override a rule' \
             'is a finding to report, not a step' 'the notes win' \
             '**These rules win over every preference.**' \
@@ -1926,6 +2250,7 @@ done
 # The owner question goes from the landing skill, through the agent, to the orchestrator under one
 # label: a copy that renamed it would drop the question without an error.
 for f in "$root/skills/land-mr/SKILL.md" "$agentdef" "$skill" "$root/docs/reference-agent-dispatch.md"; do
+  # shellcheck disable=SC2016  # the backticks are markdown's
   if tr '\n' ' ' <"$f" | tr -s ' ' | grep -q -F -e '`Owner question:`'; then pass
   else fail "no \`Owner question:\` part in $f"; fi
 done

@@ -86,7 +86,7 @@ rm -f "$marks"
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_PREFIX
 unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR
 # The script's own setting, and a shim's: the cases that need one set it.
-unset BEAD_LOOP_BOPS_CAP BO_SLEEP
+unset BEAD_LOOP_BOPS_CAP BEAD_LOOP_SCENARIO_CAP BO_SLEEP
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git init -q "$work/cwd"
 cd "$work/cwd"
 

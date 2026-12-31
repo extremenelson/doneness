@@ -83,7 +83,7 @@ carry one.
   - **Why the topic rides in the `settled:` entry**.
     Every other value a run needs across a compaction comes back from the ledger: the run
     label from the beads' labels, the counts, cap and limit from the Run state read, and
-    `--model` from the last `dispatched:` entry. The topic label came back from nowhere, so
+    `--model` from the last `dispatched:` or `scenario writer: started` entry. The topic label came back from nowhere, so
     a stop was shipped: step 2 stopped and reported rather than pick once this context
     no longer held it, failing closed the way step 4 does for an unconfirmable model, but
     ending a long narrowed run at its first compaction. Writing it into run state is the
@@ -710,6 +710,57 @@ misses `(<id>).`, `(<id>) [skip ci]` and a backticked ID. A merged MR whose bran
 and whose text never names the ID is found by no source. And because `s` drops the dots,
 a bead and its sub-bead share a branch suffix, which the git sources already had.
 
+### The scenario step
+
+Contract 41. An agent that writes both the code and its tests can get both wrong in the same
+way, so where the protocol file has a Scenarios line, a separate agent writes the bead's
+acceptance scenarios first (decided 2026-12-29 by the owner: opt-in per repo, scenarios visible
+to the implementer but locked).
+
+- **The commit comes from the run's own entry, never from an agent's text.** The writer and the
+  implementer run as the same user and the same git identity, so nothing in git shows who made a
+  commit. An implementer that named a later commit as its start could hide an edited scenario.
+  `scenario-check` therefore takes no SHA, and refuses one recorded after the last dispatch,
+  when no agent of the loop's had a reason to write it. An agent can still forge an entry before
+  a dispatch: like the gate, this catches mistakes, not a determined bypass.
+- **`not used` is a failure here.** `doneness scenarios` exits 0 with it where the line is gone.
+  The run read the line in step 0, so at the hand-back it means nothing was checked.
+- **It runs in the agent's worktree, only at the pushed commit and with nothing uncommitted**,
+  so what passed is what the MR holds, and the per-worktree setup the scenarios need is there.
+  The landing skill ran them too. This run is the one that does not rest on the agent's word.
+  The entry names the commit it tested, and arming compares that with the MR's head, so a later
+  push is never armed on an earlier pass.
+- **A failed check stands until the next dispatch.** A call that the tool timed out may go on in
+  the background and write `passed` after the run recorded the failure.
+- **`scenario writer: started` makes the bead count as running** until the next entry that settles
+  it. The writer holds the slot for as long as an agent might, and without the entry a cancel, a
+  compaction or a lost label in that time would find a run with nothing in flight.
+- **An interrupted scenario step goes to a person** (decided 2026-12-31 by the owner). The loop
+  could work out how far a step got and carry on, and an earlier draft did. But a step is a chain of
+  small writes, a compaction or a failed call can fall between any two, and a run cannot tell every
+  such state from its neighbour by reading the ledger and git. Each recovery rule needed another
+  for the case beside it, and a mistake in one could start two agents on a bead or keep a run
+  from ending. One rule that never resumes has none of those cases, and it loses nothing: the
+  bead stays claimed, with its branch and worktree as they were. *Accepted:* a person finishes by
+  hand a bead that a cleverer rule could sometimes have carried on. A step whose result is
+  recorded and whose agent is dispatched is finished, not interrupted, and its hand-back is
+  checked as usual after a compaction.
+- **A held bead whose writer started never counts as `waiting` again.** It is running, dispatched,
+  released or a person's. Counting a person's bead would keep the run polling for it.
+- **`stale --local` only where the line is on.** The writer's worktree is removed once its commit
+  is checked, so a run that dies before the dispatch leaves one local branch and nothing the
+  other three sources see. Everywhere else a leftover local branch is not a match: a clean-tree
+  release that keeps one labels the bead instead ([below](#5-refill-on-hand-back)).
+- **One writer at a time, in the bead's own slot.** The orchestrator follows
+  `/write-scenarios` itself and records its result before it goes on, so it can do that for only
+  one bead at a time. *Accepted:* the first fill is slower.
+- **The loop adds the bead comment as well as its entry.** `/write-scenarios` reads that comment to
+  know the one revision is used. After a declined dispute there is no new commit, so it is the only
+  trace outside the run's entries.
+- **A dispute continues the same agent.** Its uncommitted work is in its worktree, which holds
+  the branch, so a new agent could not check the branch out. That is also why a bead counts as
+  running again after a second `dispatched:` entry.
+
 ## 4. Dispatch
 
 - **No `bd worktree create`**: the reference's "The `/bead-loop` skill" says why; in short,
@@ -786,14 +837,16 @@ a bead and its sub-bead share a branch suffix, which the git sources already had
   goes in the hand-back body so a reader of the hand-back can see the call ran; no step
   reads it yet. The report line is unchanged, and step 5 classifies a refused call as
   before.
-- **A compacted run reads its model back from the last `dispatched:` entry.** `--model` is
+- **A compacted run reads its model back from the last `dispatched:` or `scenario writer:
+  started` entry.** `--model` is
   a context-only value that governs every dispatch of the run, refills included, and a
   compaction drops it. Without this rule the obvious behaviour after one is to dispatch
   the rest with the parameter left out, which changes arms mid-run in the one run whose
-  point is the comparison. The ledger holds it on each `dispatched:` entry, but the Run
+  point is the comparison. The ledger holds it on each of those entries, but the Run
   state read classifies entries and never surfaces `model=`, so this is a read of the
-  entry text. Before the first dispatch the ledger holds nothing, so there the run stops
-  instead of guessing. The settled cap was context-only the same way until
+  entry text. The writer's entry carries it because a scenario writer runs before the first
+  dispatch, long enough for a compaction. Before either the ledger holds nothing, so there the
+  run stops instead of guessing. The settled cap was context-only the same way until
   it got a `settled:` entry; even unrecorded, losing the
   cap costs throughput, while losing the model corrupts the measurement.
 

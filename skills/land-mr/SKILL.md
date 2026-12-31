@@ -620,8 +620,6 @@ can ask for the post-merge sweep, `/bead-loop --cleanup`, in their own message, 
 it closes them where the close contract allows (the shared reference's
 [The post-merge sweep](../../docs/reference-agent-dispatch.md#the-post-merge-sweep)). It is
 not a next step for an agent reading the report, an orchestrator included.
-On GitHub, say instead that the sweep still reads only GitLab until an open correction
-changes it, so a human closes the beads by the close contract.
 End with one line per bead, in the shared reference's report-line format, each `<…>` field
 replaced by its value:
 

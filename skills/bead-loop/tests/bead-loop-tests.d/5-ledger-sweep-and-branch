@@ -972,7 +972,7 @@ if has_branch feat/b-df; then pass; else fail "branch-release: the raw-output sh
 
 # The clean-tree release calls branch-release and carries none of the block's checks.
 rel_s=$work/release-section
-sed -n "/^### The agent's branch, at a clean-tree release/,/^### Arming auto-merge/p" \
+sed -n "/^### The agent's branch, at a clean-tree release/,/^### The scenario check/p" \
   "$skill" >"$rel_s"
 if grep -q "bin/bead-loop' branch-release '<branch>' '<target>'" "$rel_s"; then pass
 else fail "SKILL.md's clean-tree release does not call bead-loop branch-release"; fi

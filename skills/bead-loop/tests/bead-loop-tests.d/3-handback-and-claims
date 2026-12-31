@@ -12,8 +12,8 @@
 # cannot see those assignments, and naming them here keeps SC2154 on for every other lower-case
 # name, so a mistyped one is still caught; shellcheck never reports an upper-case name such as L.
 # A no-op at run time. Add a name here when a new case reads one set elsewhere.
-: "${agentdef-}" "${bl-}" "${bsv-}" "${ctlq-}" "${ctlv-}" "${err-}" "${nl-}" "${out-}" \
-  "${root-}" "${skill-}" "${url-}" "${work-}"
+: "${agentdef-}" "${bd_fix-}" "${bd_log-}" "${bl-}" "${bsv-}" "${ctlq-}" "${ctlv-}" "${err-}" \
+  "${nl-}" "${out-}" "${root-}" "${rsfix-}" "${skill-}" "${url-}" "${work-}"
 
 # ---- report-line and handback-mrs --------------------------------------------------------------
 # Step 5's two hand-back checks. report-line reads text only, so it needs no shim. A report
@@ -2412,6 +2412,204 @@ expect "handback: a branch starting with - does not run" 1 "" \
 if [ -z "$(bo_calls)" ]; then pass; else fail "handback: a - branch wrote, got $(bo_calls)"; fi
 if grep -q "bin/bead-loop' handback '<id>' '<run label>' '<branch>' --file '<that path>'" "$skill"
 then pass; else fail "SKILL.md step 5 does not call handback"; fi
+
+# ---- scenario-check ----------------------------------------------------------------------------
+# The hand-back's run of the acceptance scenarios, in the agent's own worktree, with the commit
+# from this run's entries. doneness is a shim that logs its directory and arguments.
+sk=$work/scen-repo
+sk_wt=$work/scen-wt
+gx init -q --bare "$work/scen-remote.git"
+gx init -q -b main "$sk"
+printf 'x\n' >"$sk/README.md"
+gx -C "$sk" add README.md
+gx -C "$sk" commit -q -m init
+gx -C "$sk" remote add origin "$work/scen-remote.git"
+gx -C "$sk" push -q origin main
+sk_sha=$(gx -C "$sk" rev-parse HEAD)
+sk_old=89abcdef0123456789abcdef0123456789abcdef
+gx -C "$sk" worktree add -q -b feat/x-ska "$sk_wt"
+gx -C "$sk_wt" commit -q --allow-empty -m work
+gx -C "$sk_wt" push -q origin feat/x-ska
+# shellcheck disable=SC2016  # the shim body is a script of its own, expanded when it runs
+sk_dn=$(shim doneness 'printf "%s|%s\n" "$(pwd -P)" "$*" >>"$SK_LOG"
+[ -z "${SK_ERR:-}" ] || printf "%b\n" "$SK_ERR" >&2
+[ -z "$SK_OUT" ] || printf "%s\n" "$SK_OUT"
+exit "$SK_RC"')
+sk_log=$work/scen-calls
+sk_wtp=$(cd "$sk_wt" && pwd -P)
+# Listed first, on a branch whose name differs only by a zero-width space (U+200B), which macOS
+# awk in a UTF-8 locale took for the same name. run_sk sets that locale.
+gx -C "$sk" worktree add -q -b "$(printf 'feat/x\342\200\213-ska')" "$work/scen-wa" main
+# sk_bead <case> <entry>...: bead t-a, claimed, then those entries in order.
+sk_bead() {
+  sk_c=$1
+  shift
+  sk_i=10
+  set -- "$@" --
+  while [ "$1" != -- ]; do
+    sk_i=$((sk_i + 1))
+    sk_e=$1
+    shift
+    set -- "$@" "2026-10-15T09:00:${sk_i}Z" "$L $sk_e"
+  done
+  shift
+  mkbead "$sk_c" t-a in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L claimed: feat/x-ska" "$@"
+}
+# run_sk <case> <arguments...>
+run_sk() {
+  sk_f=$rsfix/$1
+  shift
+  rm -f "$bd_log" "$sk_log"
+  rc=0
+  (cd "$sk" && LC_ALL=en_US.UTF-8 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+    PATH="$sk_dn:$bd_fix:$PATH" FIX=$sk_f BD_LOG=$bd_log BD_ADD_RC=${SK_ADD_RC:-0} BD_WANT_LIST=none \
+    SK_LOG=$sk_log SK_OUT=$SK_OUT SK_RC=$SK_RC SK_ERR=${SK_ERR:-} \
+    "$bl" scenario-check "$@") >"$out" 2>"$err" || rc=$?
+}
+sk_wrote() { [ "$(cat "$bd_log" 2>/dev/null)" = "<comments><add><t-a><$L scenario check: $1>" ]; }
+# sk_fails <name> <sha or -> <why>: the last run failed so, with the entry that says it.
+sk_fails() {
+  expect "scenario-check: $1" 0 "$(lines "scenarios=failed $2: $3" entry=0)" "${4:-}"
+  if [ "$2" = - ]; then sk_e="failed: $3"; else sk_e="failed at $2: $3"; fi
+  if sk_wrote "$sk_e"; then pass
+  else fail "scenario-check: $1: the entry is $(cat "$bd_log" 2>/dev/null)"; fi
+}
+sk_d='dispatched: feat/x-ska model=inherited'
+sk_bead sk-ok "scenarios: commit $sk_old" "$sk_d" "handed back: x" "scenarios: revised $sk_sha" "$sk_d"
+SK_OUT='scenarios: passed: no scenario changed' SK_RC=0
+run_sk sk-ok t-a "$L" feat/x-ska
+sk_head=$(gx -C "$sk_wt" rev-parse HEAD)
+expect "scenario-check: passed, naming the head it tested" 0 \
+  "$(lines "scenarios=passed $sk_sha head=$sk_head" entry=0)" ""
+if sk_wrote "passed at $sk_sha on $sk_head"; then pass
+else fail "scenario-check: a pass writes $(cat "$bd_log" 2>/dev/null)"; fi
+# The commit is the newest one the run recorded, and the scenarios run where the agent worked.
+if [ "$(cat "$sk_log" 2>/dev/null)" = "$sk_wtp|scenarios $sk_sha" ]; then pass
+else fail "scenario-check ran doneness as $(cat "$sk_log" 2>/dev/null)"; fi
+sk_bead sk-none "scenarios: none from $sk_sha: docs only" "$sk_d"
+run_sk sk-none t-a "$L" feat/x-ska
+expect "scenario-check: with no scenarios of its own, the start commit is checked" 0 \
+  "$(lines "scenarios=passed $sk_sha head=$sk_head" entry=0)" ""
+# The commit is this run's own: another run's entry, however new, is not read.
+mkbead sk-other t-a in_progress 'A Teammate' '' 2026-10-15T09:00:00Z "$L claimed: feat/x-ska" \
+  2026-10-15T09:00:01Z "$L scenarios: commit $sk_sha" 2026-10-15T09:00:02Z "$L $sk_d" \
+  2026-10-15T09:00:03Z "loop-run:20261015T080000Z-7 scenarios: commit $sk_old" \
+  2026-10-15T09:00:04Z "loop-run:20261015T080000Z-7 $sk_d"
+run_sk sk-other t-a "$L" feat/x-ska
+expect "scenario-check: another run's commit is not read" 0 \
+  "$(lines "scenarios=passed $sk_sha head=$sk_head" entry=0)" ""
+sk_bead sk-again "scenarios: commit $sk_sha" "$sk_d" "released: x" "claimed: feat/x-ska" "$sk_d"
+run_sk sk-again t-a "$L" feat/x-ska
+sk_fails "a commit from before the last claim" - "this run recorded no scenario commit"
+SK_OUT='scenarios: failed: the run command exited 1' SK_RC=1 SK_ERR='one\033[2Kcase'
+run_sk sk-ok t-a "$L" feat/x-ska
+sk_fails "a failure" "$sk_sha" "the run command exited 1" "doneness: one?[2Kcase"
+SK_ERR='' SK_OUT="scenarios: failed: 1 scenario changed${nl}test/a.sh" SK_RC=1
+run_sk sk-ok t-a "$L" feat/x-ska
+sk_fails "a changed scenario is named" "$sk_sha" "1 scenario changed" "doneness: test/a.sh"
+SK_OUT='scenarios: not used: no line; nothing was checked' SK_RC=0
+run_sk sk-ok t-a "$L" feat/x-ska
+sk_fails "not used is not a pass" "$sk_sha" "not used: no line; nothing was checked"
+SK_OUT='' SK_RC=2
+run_sk sk-ok t-a "$L" feat/x-ska
+sk_fails "an error" "$sk_sha" "doneness scenarios exited 2 with no result"
+SK_OUT='scenarios: passed: x' SK_RC=1
+run_sk sk-ok t-a "$L" feat/x-ska
+sk_fails "a passed line with a failing exit" "$sk_sha" "doneness scenarios exited 1: passed: x"
+# A run that never ends is stopped, or it would keep its environment and port from the next one.
+# shellcheck disable=SC2016  # as above
+sk_cap=$(shim timeout 'printf "%s\n" "$1" >"$SK_LOG.cap"
+exit 124')
+sk_plain=$sk_dn
+sk_dn=$sk_cap:$sk_dn SK_OUT=
+run_sk sk-ok t-a "$L" feat/x-ska
+sk_fails "a run that did not end" "$sk_sha" "the scenarios were stopped: no result within 540s"
+if [ "$(cat "$sk_log.cap" 2>/dev/null)" = 540 ]; then pass
+else fail "scenario-check: the cap is $(cat "$sk_log.cap" 2>/dev/null)"; fi
+export BEAD_LOOP_SCENARIO_CAP=30
+run_sk sk-ok t-a "$L" feat/x-ska
+sk_fails "a cap that is set" "$sk_sha" "the scenarios were stopped: no result within 30s"
+for BEAD_LOOP_SCENARIO_CAP in '' 0 09 x 100000; do
+  run_sk sk-ok t-a "$L" feat/x-ska
+  sk_fails "the cap '$BEAD_LOOP_SCENARIO_CAP'" "$sk_sha" \
+    "the scenarios were stopped: no result within 540s"
+done
+unset BEAD_LOOP_SCENARIO_CAP
+sk_dn=$sk_plain SK_OUT='scenarios: passed: x'
+# From here doneness would pass, so a pass would show that a check before it was lost.
+SK_RC=0
+sk_not_run() {
+  if [ ! -e "$sk_log" ]; then pass; else fail "scenario-check: $1 still ran doneness"; fi
+}
+sk_bead sk-noentry "$sk_d"
+run_sk sk-noentry t-a "$L" feat/x-ska
+sk_fails "no recorded commit" - "this run recorded no scenario commit"
+sk_not_run "no recorded commit"
+sk_bead sk-bad "scenarios: commit HEAD" "$sk_d"
+run_sk sk-bad t-a "$L" feat/x-ska
+sk_fails "a malformed entry" - "this run recorded no scenario commit"
+sk_not_run "a malformed entry"
+sk_bead sk-late "scenarios: commit $sk_old" "$sk_d" "scenarios: revised $sk_sha"
+run_sk sk-late t-a "$L" feat/x-ska
+sk_fails "a commit recorded after the last dispatch" "$sk_sha" \
+  "the commit was recorded after the last dispatch"
+sk_not_run "a late entry"
+run_sk sk-ok t-a "$L" feat/x-gone
+sk_fails "no worktree on the branch" "$sk_sha" "no worktree is on the branch"
+printf 'y\n' >"$sk_wt/README.md"
+run_sk sk-ok t-a "$L" feat/x-ska
+sk_fails "a modified worktree" "$sk_sha" "the worktree has changes that are not committed"
+sk_not_run "a modified worktree"
+gx -C "$sk_wt" checkout -q -- README.md
+printf 'y\n' >"$sk_wt/left-out"
+run_sk sk-ok t-a "$L" feat/x-ska
+sk_fails "a file the commit left out" "$sk_sha" "the worktree has changes that are not committed"
+sk_not_run "a file the commit left out"
+gx -C "$sk" config status.showUntrackedFiles no
+run_sk sk-ok t-a "$L" feat/x-ska
+sk_fails "a file git is set not to show" "$sk_sha" "the worktree has changes that are not committed"
+gx -C "$sk" config --unset status.showUntrackedFiles
+rm "$sk_wt/left-out"
+gx -C "$sk_wt" commit -q --allow-empty -m unpushed
+run_sk sk-ok t-a "$L" feat/x-ska
+sk_fails "a worktree that is not what was pushed" "$sk_sha" \
+  "the worktree is not at the pushed branch"
+sk_not_run "an unpushed commit"
+gx -C "$sk_wt" push -q origin feat/x-ska
+sk_head=$(gx -C "$sk_wt" rev-parse HEAD)
+# The branch moved on origin and this clone has not seen it, so only the fetch can tell.
+gx -C "$work/scen-remote.git" update-ref refs/heads/feat/x-ska "$sk_sha"
+run_sk sk-ok t-a "$L" feat/x-ska
+sk_fails "a branch that moved on origin" "$sk_sha" "the worktree is not at the pushed branch"
+sk_not_run "a moved branch"
+gx -C "$work/scen-remote.git" update-ref -d refs/heads/feat/x-ska
+run_sk sk-ok t-a "$L" feat/x-ska
+if [ "$rc" = 0 ] &&
+   [ "$(cat "$out")" = "$(lines "scenarios=failed $sk_sha: the pushed branch did not fetch" entry=0)" ]
+then pass; else fail "scenario-check: a branch origin does not hold, got $rc $(cat "$out" "$err")"; fi
+sk_not_run "a branch origin does not hold"
+gx -C "$sk_wt" push -q origin feat/x-ska
+run_sk sk-missing t-a "$L" feat/x-ska
+if [ "$rc" = 1 ] && [ ! -s "$out" ] && [ ! -e "$bd_log" ] &&
+   [ "$(tail -1 "$err")" = "scenario-check did NOT run for t-a: the bead did not read" ]; then pass
+else fail "scenario-check: an unread bead, got $rc $(cat "$out" "$err")"; fi
+SK_ADD_RC=1
+run_sk sk-ok t-a "$L" feat/x-ska
+expect "scenario-check: an entry that was not written shows it" 0 \
+  "$(lines "scenarios=passed $sk_sha head=$sk_head" entry=1)" ""
+SK_ADD_RC=0
+run_sk sk-ok t-a loop-run:bad feat/x-ska
+expect "scenario-check: a malformed run label does not run" 1 "" \
+  "scenario-check did NOT run: run label is empty or malformed"
+run_sk sk-ok -t-a "$L" feat/x-ska
+expect "scenario-check: a malformed id does not run" 1 "" \
+  "scenario-check did NOT run for -t-a: id is not a bead ID's shape"
+run_sk sk-ok t-a "$L" -x
+expect "scenario-check: a malformed branch does not run" 1 "" \
+  "scenario-check did NOT run for t-a: the branch is not a branch name"
+# The commit is never an argument, so none copied from the agent's text can be checked.
+run_sk sk-ok t-a "$L" feat/x-ska "$sk_sha"
+if [ "$rc" = 2 ]; then pass; else fail "scenario-check with a commit: want exit 2, got $rc"; fi
 
 # SKILL.md: the bops path is keyed on the Claim tool line, and the raw-bd claim stays.
 if grep -q "bin/bead-loop' bops-doctor" "$skill" &&
