@@ -641,8 +641,159 @@ func TestLeakInstallRelativeTargetThroughSymlinkedBin(t *testing.T) {
 	if err := os.Symlink(filepath.Join("..", "bin", "doneness"), link); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := runInstall(t, bd, "--check", "--bin", alias); strings.Contains(out, "OK        "+link) {
-		t.Errorf("check over a link the kernel resolves to the versioned binary = %v:\n%s", err, out)
+	if out, err := runInstall(t, bd, "--check", "--bin", alias); code(err) != 1 || !strings.Contains(out, "TO LINK   "+link) {
+		t.Errorf("check over a link the kernel resolves to the versioned binary = %v, want exit 1 and TO LINK:\n%s", err, out)
+	}
+}
+
+// passesThrough follows links as the kernel does, and takes a link for the
+// helper link only by its own directory entry.
+func TestPassesThrough(t *testing.T) {
+	root := t.TempDir()
+	realBin := filepath.Join(root, "opt", "bin")
+	if err := os.MkdirAll(realBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Through via, "../bin" names opt/bin, not a sibling of via.
+	via := filepath.Join(root, "via")
+	binary := filepath.Join(root, "binary")
+	link := filepath.Join(via, helperName)
+	path := filepath.Join(via, "doneness")
+	if err := os.WriteFile(binary, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range [][2]string{
+		{realBin, via},
+		{binary, link},
+		{filepath.Join("..", "bin", helperName), path},
+	} {
+		if err := os.Symlink(l[0], l[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !passesThrough(path, link) {
+		t.Error("missed the helper link behind a symlinked directory")
+	}
+	if passesThrough(binary, link) {
+		t.Error("took the binary itself for a path through the link")
+	}
+
+	t.Run("other letter case", func(t *testing.T) {
+		upper := strings.ToUpper(helperName)
+		if _, err := os.Lstat(filepath.Join(via, upper)); err != nil {
+			t.Skip("case-sensitive filesystem")
+		}
+		other := filepath.Join(via, "other")
+		if err := os.Symlink(upper, other); err != nil {
+			t.Fatal(err)
+		}
+		if !passesThrough(other, link) {
+			t.Error("missed the helper link spelled in another letter case")
+		}
+	})
+
+	t.Run("hard link to the helper link", func(t *testing.T) {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(link, path); err != nil {
+			t.Skipf("no hard link: %v", err)
+		}
+		if fi, err := os.Lstat(path); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Skip("this system's hard links follow the symlink")
+		}
+		if passesThrough(path, link) {
+			t.Error("took another name of the link's inode for the link")
+		}
+	})
+}
+
+// A helper link to a directory named doneness is not an old doneness binary:
+// replacing it could loop through a PATH doneness that lies inside it.
+func TestLeakInstallHelperLinkToDirectory(t *testing.T) {
+	installEnv(t)
+	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
+	onPath, versioned := symlinkedInstall(t)
+	withExecutable(t, versioned)
+	dir := filepath.Join(t.TempDir(), "doneness")
+	link := filepath.Join(filepath.Dir(onPath), helperName)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(onPath); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range [][2]string{
+		{versioned, filepath.Join(dir, "doneness")},
+		{dir, link},
+		{filepath.Join(helperName, "doneness"), onPath},
+	} {
+		if err := os.Symlink(l[0], l[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := runInstall(t, bd, "--apply")
+	if code(err) != 1 || !strings.Contains(out, "CONFLICT  "+link) {
+		t.Errorf("apply = %v, want exit 1 and CONFLICT:\n%s", err, out)
+	}
+	if !linksTo(onPath, versioned) {
+		t.Errorf("the PATH doneness no longer resolves to the binary:\n%s", out)
+	}
+}
+
+// A PATH doneness that reaches the binary through the helper link is never
+// the link's target: the two would point at each other. The path the binary
+// ran by is linked instead, or, where that loops too, install refuses.
+func TestLeakInstallPathDonenessThroughHelperLink(t *testing.T) {
+	installEnv(t)
+	bd := remotesBd(`[{"name":"origin","url":"git+ssh://git@example.com/o/r.git"}]`)
+	for _, tc := range []struct {
+		name, target string
+		asPath       bool
+	}{
+		{"run as the binary", helperName, false},
+		{"run as the binary, dot-dot target", filepath.Join("..", "bin", helperName), false},
+		{"run as the PATH symlink", helperName, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			onPath, versioned := symlinkedInstall(t)
+			link := filepath.Join(filepath.Dir(onPath), helperName)
+			if err := os.Remove(onPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(tc.target, onPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(versioned, link); err != nil {
+				t.Fatal(err)
+			}
+			run := versioned
+			if tc.asPath {
+				run = onPath
+			}
+			withExecutable(t, run)
+
+			out, err := runInstall(t, bd, "--apply")
+			if !linksTo(link, versioned) {
+				t.Fatalf("after apply = %v, the link no longer resolves to the binary:\n%s", err, out)
+			}
+			check, checkErr := runInstall(t, bd, "--check")
+			if tc.asPath {
+				if code(err) != 1 || !strings.Contains(out, "CONFLICT  "+onPath+" reaches doneness through "+link) {
+					t.Errorf("apply = %v, want exit 1 and the reason:\n%s", err, out)
+				}
+				if code(checkErr) != 1 || !strings.Contains(check, "CONFLICT  "+onPath) {
+					t.Errorf("check = %v, want exit 1 and the reason:\n%s", checkErr, check)
+				}
+				return
+			}
+			if err != nil {
+				t.Errorf("apply = %v:\n%s", err, out)
+			}
+			if checkErr != nil || !strings.Contains(check, "OK        "+link) {
+				t.Errorf("check = %v, want OK:\n%s", checkErr, check)
+			}
+		})
 	}
 }
 

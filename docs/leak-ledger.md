@@ -81,7 +81,11 @@ with symlinks left unresolved. Where the package manager puts a symlink on
 directory the next upgrade deletes; a link an earlier install left there is
 replaced. A shim or wrapper on `PATH` is not the same binary, so there the
 link may still name a versioned path, and install must run again after an
-upgrade. From then on git hands every
+upgrade. A `doneness` on `PATH` that is itself a symlink to
+`git-remote-doneness` is never linked, since the two would point at each
+other: the link stays in that `doneness`'s directory but names the path
+doneness was run as, or, where that goes through the link too, install
+reports a `CONFLICT`. From then on git hands every
 push to that URL, from any program and any clone on the machine, to
 `git-remote-doneness`, a git remote helper. The helper finds the ledger that
 owns the push from the cache repository's path, scans a copy of it as
