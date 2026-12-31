@@ -82,18 +82,21 @@ var (
 
 // skipInSnapshot reports whether the entry at rel (relative to .beads) stays
 // out of the copy and the key: lock files anywhere (LOCK, *.lock; the
-// pushing process holds them), *.pid and *.sock files, bd's runtime files
-// above and *.gate.lock* files outside the Dolt data, other special files
-// (pipes, devices), Dolt's git-remote-cache directories (large, and not
-// ledger data) and its temptf directories, where Dolt writes a table file
-// before it moves it into noms, which is all a scan of the database reads.
+// pushing process holds them), *.pid and *.sock files, sql-server.info (it
+// names a dolt sql-server running on the ledger, which the dolt CLI queries
+// instead of the copy when another process has the copy locked), bd's
+// runtime files above and *.gate.lock* files outside the Dolt data, other
+// special files (pipes, devices), Dolt's git-remote-cache directories
+// (large, and not ledger data) and its temptf directories, where Dolt writes
+// a table file before it moves it into noms, which is all a scan of the
+// database reads.
 func skipInSnapshot(rel string, d fs.DirEntry) bool {
 	name := d.Name()
 	if d.IsDir() {
 		return name == "git-remote-cache" || name == "temptf" && filepath.Base(filepath.Dir(rel)) == ".dolt"
 	}
 	if name == "LOCK" || strings.HasSuffix(name, ".lock") || strings.HasSuffix(name, ".pid") ||
-		strings.HasSuffix(name, ".sock") {
+		strings.HasSuffix(name, ".sock") || name == "sql-server.info" {
 		return true
 	}
 	if !inDoltData(rel) {
