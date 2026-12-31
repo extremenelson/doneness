@@ -244,7 +244,10 @@ The result is one line on stdout, with any changed files listed under it. If it 
 there are no files in the folder to compare, either no scenario is committed yet or the
 line names the wrong folder. If the line on the default branch names another folder than
 it did when the branch started from or last merged that branch, the command exits 2 and
-says to merge it first. What the commands print goes to stderr.
+says to merge it first. It also exits 2, on every platform, if a committed or staged
+file's folder differs from the scenarios folder only in letter case, such as
+`Test/scenarios/a`: macOS would put that file among the scenarios, where it is not
+compared. What the commands print goes to stderr.
 
 **The start command** must exit 0 once the environment is ready, and leave it running
 in the background:

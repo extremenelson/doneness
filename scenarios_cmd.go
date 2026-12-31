@@ -133,8 +133,12 @@ func checkScenarios(ctx context.Context, root, sha string, startTimeout time.Dur
 				"if the branch has no commit of its own, as after a fast-forward, run `doneness scenarios %s`", branch, shortTree(head))
 		}
 	}
+	// First, since it is what finds that the branch has an older line.
 	changed, err := changedScenarios(ctx, root, setup.Folder, start, head, branch, def)
 	if err != nil {
+		return false, "", err
+	}
+	if err := oneLetterCase(ctx, root, head, setup.Folder); err != nil {
 		return false, "", err
 	}
 	if n := len(changed); n > 0 {
@@ -232,6 +236,29 @@ func exitStatus(err error) int {
 		return ee.ExitCode()
 	}
 	return 0
+}
+
+// oneLetterCase is an error when commit or the index holds a path that is in
+// folder only where letter case is ignored. Such a disk puts it among the
+// scenarios, and git does not compare it with them. It is an error on every disk,
+// so that CI and a Mac agree.
+func oneLetterCase(ctx context.Context, root, commit, folder string) error {
+	committed, err := gitRaw(ctx, root, "ls-tree", "-r", "-z", "--name-only", "--full-tree", commit)
+	if err != nil {
+		return err
+	}
+	staged, err := gitRaw(ctx, root, "ls-files", "-z")
+	if err != nil {
+		return err
+	}
+	depth := strings.Count(folder, "/") + 1
+	for _, file := range nulFields(committed + staged) {
+		parts := strings.Split(file, "/")
+		if top := strings.Join(parts[:min(depth, len(parts))], "/"); top != folder && strings.EqualFold(top, folder) {
+			return fmt.Errorf("git tracks %q, which a disk that ignores letter case puts in `%s`; rename or remove it", file, folder)
+		}
+	}
+	return nil
 }
 
 // changedScenarios lists the files in folder that are not what start holds with
