@@ -356,7 +356,9 @@ The costs were accepted with the decision:
   the check did not run, release it with an entry naming the failure, so it is not left
   assigned and hidden from later picks, and claim again; the check failing to run again on
   the next bead ends the run.
-  - **Each of the three sources counts on its own** (decided 2026-10-10). A match from any source that ran is a stale bead, whether or not
+  - **Each source counts on its own** (decided 2026-10-10): the remote's branches, this clone's
+    worktrees, the MRs and, in a repo that uses acceptance scenarios, this clone's local
+    branches, since a dead run can leave only a scenario branch. A match from any source that ran is a stale bead, whether or not
     another source failed: the check already holds its proof, so leave the bead claimed and
     name the failed source in the note and the report. Only where nothing matched **and** a
     source failed is the result unclear, and that is the release above. That release counts
@@ -462,7 +464,10 @@ How a bead is claimed, worked, released and closed, in any repo, is in the bead
 standard (`reference-bead-standard.md`, "Claim, work, release, close").
 
 - **A worktree per bead, cut from fresh `origin`.** `git fetch` first; never stack a bead on
-  the previous bead's branch. Run git only in your own worktree.
+  the previous bead's branch. Run git only in your own worktree. Where the brief
+  names a scenario commit, the bead's branch exists already and holds it: check it out, never
+  create it. Where it says there are none, create the branch from the commit it names. Never
+  change a scenario either way. A wrong one is a `scenario dispute`.
 - **Never `git stash`.** One agent once popped another's stash into the wrong worktrees and
   left conflict markers.
 - **Never name the arm script in a shell command from your worktree.** In a repo whose
@@ -846,8 +851,10 @@ each as malformed, which ends the run. The other copies
 of this template, in the `/bead-loop` agent definition, `/land-mr` and `/land-work`, follow
 this one.
 
-Three status values are fixed, because the orchestrator matches on them. Step 5 matches on
-`review not converged`, and on `stopped: learnings-log refused`, which needs that refusal
+Five status values are fixed, because the orchestrator matches on them. Step 5 matches on
+`review not converged`; on `scenario dispute`, with a `Scenario dispute:` part in the body; on
+`scenarios failed`, from an agent whose acceptance scenarios still fail after its fix; and
+on `stopped: learnings-log refused`, which needs that refusal
 reported all three ways, the refused `gstack-learnings-log` command quoted in the body.
 Step 4 matches on `stopped: rules mismatch`, from an agent whose rules and brief name
 different contracts: it did no work, and the run ends as for a machine-level failure.
@@ -998,7 +1005,8 @@ Decided 2026-10-01:
     `unpublished` and `sweep-plan`. One more, `closed-mrs`, is a read no block made: for
     each bead the run marked `mr` that has since closed, it prints a row in the merge read's
     format, looked up from the bead's `mr:` entries alone. `correction` is not a block's
-    either: it files the sweep's correction beads.
+    either: it files the sweep's correction beads. Nor are `scenario-line` and
+    `scenario-check`, which serve the scenario step below.
   - `skills/bead-loop/tests/bead-loop-tests` is its suite. The land gates run it when `bin/` or `tests/` changes; CI also runs it when
     `SKILL.md` does.
   - **Other repos reach the script only as `<skill dir>/bin/bead-loop`.** `<skill dir>` is
@@ -1025,6 +1033,15 @@ Decided 2026-10-01:
   not loaded in the session, or differs from the skill's own file, the run falls back to a
   `general-purpose` agent with the same file's rules pasted ahead of the brief. The plugin
   ships the file inside the skill's directory and does not register it as an agent.
+- **Where the protocol file has a Scenarios line, a separate agent writes each bead's acceptance
+  scenarios before the implementer starts** (decided 2026-12-29 by the owner). After the stale
+  check the loop calls `/write-scenarios`, records the commit, or the reason there are none, as a
+  run entry, and dispatches the implementer from that commit. At hand-back `bead-loop
+  scenario-check` runs `doneness scenarios` with the commit from that entry, never one an agent
+  names; a failure is reported first and never arms auto-merge. An implementer that thinks a
+  scenario is wrong hands back a dispute: the scenarios are revised once, and a second dispute
+  goes to the owner. A scenario step that is interrupted, by a compaction, a failed call or a stop,
+  is left claimed and labelled `needs-land` for a person, and the loop never resumes it. With no such line, none of this applies.
 - **Agents get their worktree from the Agent tool's `isolation: "worktree"`**, not from
   `bd worktree create`. Read 2026-10-01 in Agent-tool subagents here: a `cd` in one shell
   call did not carry to the next, which started again in the parent's directory. A worktree
@@ -1322,7 +1339,8 @@ Decided 2026-10-01:
     entry is `dispatched: <branch> model=<name>`, `inherited` where no `--model` was
     given, so a pinned agent is attributable to its arm from the ledger instead of from
     the orchestrator's context, and a compacted orchestrator reads the run's model back
-    from the last such entry rather than dispatching the remainder unpinned. **An
+    from the last such entry, or the last `scenario writer: started` one where the
+    protocol has scenarios (a writer runs before the first dispatch), rather than dispatching the remainder unpinned. **An
     `inherited` entry names no model**: it records that the run pinned none, so the
     control arm's model has to be read off the orchestrating session and noted with the
     results. It is spelled `model=` so the entry keeps one colon, the one naming its kind,

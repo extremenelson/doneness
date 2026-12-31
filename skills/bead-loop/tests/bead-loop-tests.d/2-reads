@@ -890,6 +890,32 @@ run_fix "$oh" "$or_list_args" other-runs "$R0"
 expect "other-runs: a hand-back with no mr: entry is dropped, with no other-run line" 0 \
   'other runs read: 0 labels listed' ""
 
+# Dispatched again after its hand-back, as after a scenario dispute, the bead is running again.
+# One with this run's label and a scenarios entry only is not a claim that stopped.
+os=$work/other-redispatch
+mkdir "$os"
+printf '%s\n' "[{\"id\":\"dc-o11\",\"status\":\"in_progress\",\"labels\":[\"$R1\"],\"comments\":[
+ {\"text\":\"$R1 claimed: feat/x-o11\",\"created_at\":\"2026-10-14T10:00:00Z\"},
+ {\"text\":\"$R1 dispatched: feat/x-o11 model=inherited\",\"created_at\":\"2026-10-14T10:01:00Z\"},
+ {\"text\":\"$R1 handed back: dc-o11 | scenario dispute\",\"created_at\":\"2026-10-14T10:30:00Z\"},
+ {\"text\":\"$R1 dispatched: feat/x-o11 model=inherited\",\"created_at\":\"2026-10-14T10:40:00Z\"}]},
+ {\"id\":\"dc-o12\",\"status\":\"in_progress\",\"labels\":[\"$R1\"],\"comments\":[
+ {\"text\":\"$R1 scenarios: commit 0123\",\"created_at\":\"2026-10-14T10:00:00Z\"}]},
+ {\"id\":\"dc-o13\",\"status\":\"in_progress\",\"labels\":[\"$R1\"],\"comments\":[
+ {\"text\":\"$R1 claimed: feat/x-o13\",\"created_at\":\"2026-10-14T10:00:00Z\"},
+ {\"text\":\"$R1 scenario writer: started\",\"created_at\":\"2026-10-14T10:01:00Z\"}]},
+ {\"id\":\"dc-o14\",\"status\":\"in_progress\",\"labels\":[\"$R1\"],\"comments\":[
+ {\"text\":\"$R1 claimed: feat/x-o14\",\"created_at\":\"2026-10-14T10:00:00Z\"},
+ {\"text\":\"$R1 scenario writer: started\",\"created_at\":\"2026-10-14T10:01:00Z\"},
+ {\"text\":\"$R1 needs land: feat/x-o14 at none; scenario step interrupted: a cancel\",\"created_at\":\"2026-10-14T10:02:00Z\"}]}]" >"$os/beads.json"
+list_of "$os" dc-o11 dc-o12 dc-o13 dc-o14
+run_fix "$os" "$or_list_args" other-runs "$R0"
+# dc-o14 waits for a person, so no other run may wait for it.
+expect "other-runs: running after a second dispatch and while scenarios are written, not once interrupted" 0 \
+  "$(printf '%s\n' "$R1 dc-o11 running" "$R1 dc-o13 running" \
+     "other-run $R1 running=2 claimed=0 mr=0 stranded=0" \
+     'other runs read: 1 labels listed')" ""
+
 # The bead id is ledger-held, and SKILL.md reads these lines, so it prints through clean. An
 # escape and U+2028 in it, as merge-read's case uses, fail bd_fetch's shape check first, so the read fails closed
 # and the clean is defence in depth no case reaches. No beads.json, as in merge-read's cases.

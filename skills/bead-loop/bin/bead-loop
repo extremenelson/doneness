@@ -27,6 +27,9 @@
 #     `source` asks git about the checkout the directory it is given is in, read-only;
 #     `agent-def` reads HOME and CLAUDE_CONFIG_DIR, to find the user's agent definitions, and
 #     `agent-prefs` asks git for origin's default branch's copy of the file it is given;
+#     `scenario-line` asks git the same of docs/agent-protocol.md, and `scenario-check` asks bd
+#     and git, fetches the agent's branch from origin and has doneness run the scenarios, capped
+#     the same way at BEAD_LOOP_SCENARIO_CAP seconds, 540 unless set;
 #     `lint` asks bd, or reads the file it is given, and with --bops asks bops too;
 #     the `bops-*` subcommands and that call ask bops, capped by `timeout` or `gtimeout` at
 #     BEAD_LOOP_BOPS_CAP seconds; `host` reads the protocol file it is given and asks git
@@ -60,11 +63,14 @@ usage: bead-loop <subcommand> [arguments]
                        the loop agent's rules, as step 4's fallback prompt pastes them
   agent-prefs <file>   the protocol file's Agent preferences, as landed on origin's default
                        branch: prefs=none, prefs=set: <text> or prefs=invalid: <why>
+  scenario-line        step 0's read of the protocol's Scenarios line, as landed: scenarios=off,
+                       scenarios=on <value> or scenarios=invalid: <why>
   new-label            print a fresh run label: run=loop-run:<UTC stamp>-<pid>
   label-check <label>  print label=ok, or fail with "run label is empty or malformed"
   scratch <label>      make the run's scratch directory and print scratch=<path>
-  stale <id> <s> [--pattern <ERE>]
-                       step 3's stale check: matches on stdout, the verdict line last on stderr
+  stale <id> <s> [--local] [--pattern <ERE>]
+                       step 3's stale check: matches on stdout, the verdict line last on stderr;
+                       --local reads this clone's local branches too
   branch-matches <branch> <s> [--pattern <ERE>]
                        step 4's check that a stale check would find <branch>
   entry <id> <label> <text>
@@ -99,6 +105,10 @@ usage: bead-loop <subcommand> [arguments]
                        the MR's sha read from the file's `MR: <url> (<sha>)`;
                        each step's lines, entry=<n> after each entry, then handback=ok or
                        handback=stopped at <step>
+  scenario-check <id> <label> <branch>
+                       step 5's run of the acceptance scenarios in the agent's worktree, with the
+                       commit from this run's entries: scenarios=passed <sha> head=<head> or
+                       scenarios=failed <sha or ->: <why>, then entry=<n>
   lint [--bops] [--shown <file>] <id>...
                        step 2's readiness lint: a fail or warn line per rule, then per bead
                        lint <id>=pass, fail <rules> or unknown <why>; --bops adds bops lint's
@@ -194,7 +204,9 @@ EOF
 # output changed, only the agent's rules, for the owner question; 37: handback's
 # review= line and review entry stop, runstate's review-unfinished tag, and the agent's rule for
 # the review field; 38: host's text op, which the sweep reads; 39: host's risk-label op, which
-# /land-mr calls, and the agent's rule for a refused one; 40: correction).
+# /land-mr calls, and the agent's rule for a refused one; 40: correction; 41: scenario-line and
+# scenario-check, stale's --local, runstate's scenario tags, a bead dispatched again after a
+# hand-back running in runstate and other-runs, and the agent's rules for scenarios).
 # Not raised for
 # runstate printing `-` for an assignee bd answers as an empty string: that column
 # printed blank before, and `-` is the form SKILL.md already reads. Nor for branch-matches
@@ -207,7 +219,7 @@ EOF
 # assignee that is only white space, for the empty string's reason. Nor for host's GitLab calls
 # naming origin's project with -R and auth naming gitlab.com: every line is as before,
 # and an origin path that is not <group>/<project> is a did-NOT-run line, never a verdict.
-CONTRACT=40
+CONTRACT=41
 
 # The labels that keep a bead from dispatch before any protocol adds its own: step 2's
 # candidate list excludes them and the read-back reports `label` for them. One list, so the two
@@ -253,6 +265,46 @@ JQ_SPAN='def entry_lines: ((.notes // "") | split("\n"))
       | (.text // "") | split("\n")[] ];
 def span: (map(. // "" | split(":")[0]) | rindex("claimed")) as $k
   | if $k == null then . else .[$k:] end;'
+
+# The scenario step's entries, as runstate and scenario-check read them, defined once so the
+# commit a run reports and the one it checks cannot differ:
+#   scenarios: commit <sha>              the writer's commit, which the agent starts from
+#   scenarios: none from <sha>: <why>    no scenarios, and the commit the branch starts from
+#   scenarios: revised <sha>             the one revision's commit
+#   scenarios: declined <sha>: <why>     the revision used up with no new commit, <sha> unchanged
+#   scenario check: passed at <sha> on <head>, or failed ...    scenario-check's result
+#   scenario writer: started model=<m> branch=<b>   a writer is about to start, first or revision
+# A sha is 40 or 64 lowercase hex digits. scen_entries is the run's span with its text kept;
+# scen_last the newest `scenarios:` entry as {i, kind, sha}, kind `bad` for any other form, or
+# null; scen_writing whether a writer started that no dispatch, hand-back, release or `needs
+# land:` has followed (a revision's writer starts after the hand-back that asked for it); scen_tags
+# the other tags. Only the checks since the last dispatch count, and one that is not
+# a whole pass outlasts any pass: a call recorded as timed out can still finish and write one.
+# Prepended after JQ_SPAN, whose entry_lines and span it uses.
+# shellcheck disable=SC2016  # jq's $r, not the shell's
+JQ_SCEN='def scen_entries($r): entry_lines
+  | map(select(startswith($r + " ")) | ltrimstr($r + " ")) | span;
+def scen_last: (map(startswith("scenarios:")) | rindex(true)) as $i
+  | if $i == null then null else .[$i]
+    | "(?<sha>[0-9a-f]{40}|[0-9a-f]{64})" as $s
+    | ((capture("\\Ascenarios: (?<kind>commit|revised) " + $s + "\\z")
+        // capture("\\Ascenarios: (?<kind>none) from " + $s + ": .")
+        // capture("\\Ascenarios: (?<kind>declined) " + $s + ": .")) // {kind: "bad", sha: "-"})
+    + {i: $i} end;
+def scen_writing: (map(startswith("scenario writer")) | rindex(true)) as $w
+  | $w != null and (.[$w:] | any(startswith("dispatched") or startswith("handed back")
+                                 or startswith("released") or startswith("needs land")) | not);
+def scen_tags($r): scen_entries($r) | scen_last as $l
+  | .[(map(startswith("dispatched")) | rindex(true) // 0):] as $since
+  | ($since | map(select(startswith("scenario check:"))
+      | (capture("\\Ascenario check: passed at [0-9a-f]+ on (?<h>[0-9a-f]{40}|[0-9a-f]{64})\\z")
+         | .h) // "")) as $c
+  | [ if $l == null then empty elif $l.kind == "bad" then "scenarios=bad"
+      elif $l.kind == "none" then "no-scenarios=" + $l.sha else "scenarios=" + $l.sha end,
+      if any(startswith("scenarios: revised") or startswith("scenarios: declined"))
+        then "revision-used" else empty end,
+      if ($c | length) == 0 then empty elif any($c[]; . == "") then "scenarios-failed"
+        else "scenarios-passed=" + ($c | last) end ];'
 
 # Does a bead say what done is? lint's no-done rule and readback's `unready` verdict, defined once
 # so a bead cannot pass one and fail the other. done_field is the acceptance-criteria field with
@@ -796,6 +848,272 @@ cmd_agent_prefs() {
   fi
 }
 
+# Step 0's read of the protocol's Scenarios line, which turns the scenario step on. It takes no
+# path: `doneness scenarios` and /write-scenarios read docs/agent-protocol.md on origin's default
+# branch, whatever protocol file the run was given, so this reads the same. Prints
+# `scenarios=off`, `scenarios=on <value>` or `scenarios=invalid: ...`; the format is doneness's
+# (internal/protocol/scenarios.go), and `doneness check` says what is wrong with a bad line. A
+# line in a fenced block is an example, not the line. The caller fetches first.
+cmd_scenario_line() {
+  [ "$#" -eq 0 ] || usage_error "scenario-line takes no arguments"
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || top=.
+  if git rev-parse --verify --quiet 'refs/remotes/origin/HEAD^{commit}' >/dev/null 2>&1; then
+    # A file that is not there is no line. One that is there and does not read is not.
+    if ! now=$(git ls-tree --full-tree refs/remotes/origin/HEAD docs/agent-protocol.md 2>/dev/null) ||
+       { [ -n "$now" ] &&
+         ! git cat-file -e refs/remotes/origin/HEAD:docs/agent-protocol.md 2>/dev/null; }; then
+      echo "scenario-line did NOT run: git did not read origin/HEAD's docs/agent-protocol.md" >&2
+      exit 1
+    fi
+    now=$(git show refs/remotes/origin/HEAD:docs/agent-protocol.md 2>/dev/null | scenarios_of)
+  else
+    # Nothing shows what landed, so only a line in the file here is a reason to stop.
+    now=$(cat "$top/docs/agent-protocol.md" 2>/dev/null | scenarios_of)
+    case $now in
+      scenarios=on*|scenarios=invalid*)
+        echo "scenario-line did NOT run: origin/HEAD does not read here; run git remote set-head origin -a" >&2
+        exit 1 ;;
+    esac
+  fi
+  case $now in
+    scenarios=on*)
+      if ! command -v doneness >/dev/null 2>&1; then
+        echo "scenario-line did NOT run: the protocol has a Scenarios line and doneness is not on PATH" >&2
+        exit 1
+      fi
+      # One too old for the command would fail every hand-back's check.
+      if ! doneness scenarios -h </dev/null >/dev/null 2>&1; then
+        echo "scenario-line did NOT run: the protocol has a Scenarios line and the doneness on PATH has no scenarios command" >&2
+        exit 1
+      fi ;;
+    scenarios=*) ;;
+    *) echo "scenario-line did NOT run: awk or tr failed" >&2; exit 1 ;;
+  esac
+  printf '%s\n' "$now"
+}
+# scenarios_of: the protocol text on stdin as the scenarios= line. It is a copy of what doneness does
+# in internal/protocol: codeBlocks, parse, anyLabel and parseScenarios, rule for rule, so change
+# them together. TestScenariosOfAgrees there runs this function and ReadScenarios on the same files.
+# The one difference meant: doneness refuses any file that holds a NUL or whose last code block
+# never closes, and here that is `off` where the file has no such label at all, since a repo that
+# does not use scenarios must see no change. A UTF-16 file cannot show whether it has one: invalid.
+scenarios_of() {
+  # A NUL becomes the byte 377, which UTF-8 never holds, since awk may stop at a NUL.
+  LC_ALL=C tr '\000' '\377' | LC_ALL=C awk '
+    # column: where text that starts at column c ends; a tab goes to the next multiple of four.
+    function column(text, c,  i) {
+      for (i = 1; i <= length(text); i++) c += substr(text, i, 1) == "\t" ? 4 - c % 4 : 1
+      return c
+    }
+    # trim: text without the white space at its ends, as strings.TrimSpace has it.
+    function trim(text) {
+      sub("^(" space ")+", "", text)
+      sub("(" space ")+$", "", text)
+      return text
+    }
+    BEGIN {
+      depth = 1; from[1] = 0 # the column where the text of each list item around starts
+      # Unicode white space, as the bytes of its UTF-8.
+      space = "[ \t\013\014\015]|\302\205|\302\240|\341\232\200|\342\201\237|\343\200\200" \
+        "|\342\200(\200|\201|\202|\203|\204|\205|\206|\207|\210|\211|\212|\250|\251|\257)"
+    }
+    NR == 1 {
+      if (index($0, "\357\273\277") == 1) $0 = substr($0, 4)
+      if (index($0, "\377\376") == 1 || index($0, "\376\377") == 1) bad = 1 # UTF-16
+    }
+    index($0, "\377") { nul = 1 }
+    { sub(/[ \t\015]+$/, "") }
+    $0 == "" { para = 0; next }
+    {
+      match($0, /^[ \t]*/)
+      pad = RLENGTH
+      s = substr($0, pad + 1)
+      sub(/^[ \t\015]+/, "", s)
+      at = column(substr($0, 1, pad), 0)
+      inside = item && pad > itempad
+      islabel = tolower($0) ~ /^[ \t]*(([-*+]|[0-9]+[.)])[ \t]+)?\*\*[ \t]*scenarios[ \t]*(:[ \t]*\*\*|\*\*[ \t]*:)/
+      if (islabel) seen = 1
+      fenced = infence && at >= from[depth]
+    }
+    # codeBlocks: which lines are in a block.
+    fenced {
+      match(s, mark == "~" ? "^~*" : "^`*")
+      if (RLENGTH >= infence && RLENGTH == length(s)) infence = 0
+    }
+    !fenced { infence = 0 }
+    !fenced && (note || s ~ /^<!--/) {
+      if (!note) noteinside = inside
+      end = index($0, "-->")
+      note = !end
+      para = 0
+      if (!noteinside) item = 0
+      else if (scen && end && substr($0, end + 3) ~ /[^ \t]/) bad = 1
+      next
+    }
+    !fenced {
+      while (at < from[depth]) depth--
+      while (match(s, /^([-*+]|[0-9]+[.)])[ \t]+/)) {
+        at = column(substr(s, 1, RLENGTH), at)
+        from[++depth] = at
+        s = substr(s, RLENGTH + 1)
+      }
+      if (s ~ /^(```|~~~)/) {
+        match(s, /^(~+|`+)/)
+        # A backtick after the opening ones makes it inline code.
+        if (s ~ /^~/ || !index(substr(s, RLENGTH + 1), "`")) {
+          infence = RLENGTH
+          mark = substr(s, 1, 1)
+        }
+      }
+    }
+    # parse: which item a line belongs to. Any text added to the value of this one breaks its form.
+    {
+      label = $0 ~ /^[ \t]*([-*+][ \t]+)?\*\*[^*]+(:\*\*|\*\*[ \t]*:)/
+      if (inside || (para && !label &&
+          $0 !~ /^[ \t]*([-*+][ \t]|[0-9]+[.)][ \t]|##?#?#?#?#?([ \t]|$)|>|\||```|~~~|---+$|\*\*\*+$|___+$)/)) {
+        if (scen || (islabel && !fenced)) bad = 1
+        para = !fenced
+        next
+      }
+      item = para = scen = 0
+    }
+    fenced { next }
+    label { item = para = 1; itempad = pad }
+    islabel {
+      n++
+      scen = 1
+      v = $0
+      if (!sub(/^[ \t]*([-*+][ \t]+)?\*\*Scenarios:\*\*[ \t]*/, "", v)) bad = 1
+      v = trim(v)
+      if (v !~ /^folder:[ \t]*`[^`\015]+`;[ \t]*run:[ \t]*`[^`\015]+`;[ \t]*environment:[ \t]*(none|`[^`\015]+`)\.?$/) bad = 1
+      split(v, part, "`")
+      dir = part[2]
+      sub(/\/$/, "", dir)
+      if (dir ~ /[][*?<>\\]/ || dir ~ /(^|\/)(\.\.?)?(\/|$)/ || trim(dir) != dir) bad = 1
+      if (trim(part[4]) == "" || part[6] == "none" || (part[6] != "" && trim(part[6]) == "")) bad = 1
+    }
+    END {
+      if (bad || n > 1 || (seen && (infence || nul)))
+        print "scenarios=invalid: want one line, - **Scenarios:** folder: `<path>`; run: `<command>`; environment: `<start command>` or none; doneness check says what is wrong"
+      else if (n) print "scenarios=on " v
+      else print "scenarios=off"
+    }' | LC_ALL=C tr '\001-\010\013-\037\177' '?'
+}
+
+# The hand-back's run of the acceptance scenarios, before any arming, where the scenario step is
+# on: scenario-check <id> <run label> <branch>. It runs `doneness scenarios <sha>` in the agent's
+# worktree, the one `git worktree list` shows on <branch>. The sha is the newest one this run
+# recorded for the bead (JQ_SCEN) and is not an argument, so one the agent names is never used:
+# both agents write as the same user, and the run's own entry is the only record of where the
+# implementer started. Prints `scenarios=passed <sha> head=<the commit tested>`, which arming
+# compares with the MR's head, or `scenarios=failed <sha or ->: <why>`, then writes
+# `scenario check: ...` on the bead and prints its entry=<n>. Only exit 0 with a
+# `scenarios: passed:` line is a pass: `not used` exits 0 too, and here it would mean that nothing
+# was checked. Every reason it could not check is a failure as well, since the MR is not shown to
+# be ready: no recorded commit, one recorded after the last dispatch (no agent has worked from
+# it), no worktree on the branch, changes there that are not committed, or a HEAD that is not
+# what origin/<branch> holds, which it fetches first. A bead that did not read, or a malformed
+# argument, is a did-NOT-run line, exit 1, with nothing written.
+cmd_scenario_check() {
+  [ "$#" -eq 3 ] || usage_error "scenario-check takes the bead ID, the run label and the branch"
+  hb_id=$1
+  hb_run=$2
+  sk_br=$3
+  if ! label_ok "$hb_run"; then
+    echo "scenario-check did NOT run: run label is empty or malformed" >&2
+    exit 1
+  fi
+  if ! id_shape_ok "$hb_id"; then
+    printf '%s\n' "scenario-check did NOT run for $(arg_clean "$hb_id"): id is not a bead ID's shape" >&2
+    exit 1
+  fi
+  refname_ok "$sk_br" || {
+    echo "scenario-check did NOT run for $hb_id: the branch is not a branch name" >&2
+    exit 1
+  }
+  hb_d=$(mktemp -d "${TMPDIR:-/tmp}/scenario-check.XXXXXX") || {
+    echo "scenario-check did NOT run for $hb_id: no capture directory" >&2
+    exit 1
+  }
+  trap 'rm -rf "$hb_d"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  # `<sha or -> <yes|no>`, the second whether a dispatch follows the entry.
+  sk_read=$(relay_run '' 'bd show' "$hb_d/show.err" bd show --include-comments --json "$hb_id" |
+    jq -r --arg r "$hb_run" --arg id "$hb_id" "$JQ_SPAN$JQ_SCEN"'
+      if type == "array" and length == 1 and .[0].id == $id then .[0] else error("not the bead") end
+      | scen_entries($r) | scen_last as $l
+      | "\($l.sha // "-") \(if $l != null and any(.[$l.i:][]; startswith("dispatched:"))
+                            then "yes" else "no" end)"' 2>/dev/null) || sk_read=
+  case $sk_read in
+    *' yes'|*' no') ;;
+    *) echo "scenario-check did NOT run for $hb_id: the bead did not read" >&2; exit 1 ;;
+  esac
+  sk_sha=${sk_read% *}
+  sk_why=$(sk_run "$sk_sha" "${sk_read##* }") || sk_why="the check stopped"
+  if [ -z "$sk_why" ]; then
+    sk_head=$(cat "$hb_d/head")
+    echo "scenarios=passed $sk_sha head=$sk_head"
+    hb_entry "scenario check: passed at $sk_sha on $sk_head" || true
+  else
+    printf '%s\n' "scenarios=failed $sk_sha: $sk_why"
+    if [ "$sk_sha" = - ]; then hb_entry "scenario check: failed: $sk_why" || true
+    else hb_entry "scenario check: failed at $sk_sha: $sk_why" || true; fi
+  fi
+}
+# sk_run <sha or -> <dispatched since>: prints nothing when the scenarios passed, else why not,
+# as one cleaned line.
+sk_run() {
+  if [ "$1" = - ]; then echo "this run recorded no scenario commit"; return; fi
+  if [ "$2" != yes ]; then echo "the commit was recorded after the last dispatch"; return; fi
+  # LC_ALL=C as in sweep-plan, or macOS awk could take another branch's worktree for this one.
+  sk_wt=$(git worktree list --porcelain 2>/dev/null |
+    SK_B="branch refs/heads/$sk_br" LC_ALL=C awk '/^worktree / { w = substr($0, 10) } $0 == ENVIRON["SK_B"] { print w; exit }')
+  if [ -z "$sk_wt" ] || [ ! -d "$sk_wt" ]; then echo "no worktree is on the branch"; return; fi
+  # An untracked file counts: the scenarios could pass on one the MR does not hold.
+  if ! sk_dirty=$(git -C "$sk_wt" status --porcelain --untracked-files=normal 2>/dev/null) ||
+     [ -n "$sk_dirty" ]; then
+    echo "the worktree has changes that are not committed"
+    return
+  fi
+  relay_run '' 'git fetch' "$hb_d/fetch.err" git fetch -q origin \
+    "+refs/heads/$sk_br:refs/remotes/origin/$sk_br" >/dev/null || {
+    echo "the pushed branch did not fetch"
+    return
+  }
+  sk_at=$(git -C "$sk_wt" rev-parse HEAD 2>/dev/null) || sk_at=
+  if [ "$sk_at" != \
+       "$(git rev-parse --verify "refs/remotes/origin/$sk_br^{commit}" 2>/dev/null || echo none)" ]; then
+    echo "the worktree is not at the pushed branch"
+    return
+  fi
+  printf '%s\n' "$sk_at" >"$hb_d/head" || { echo "the check stopped"; return; }
+  # doneness puts no limit on the run command. The cap is under the caller's 600 seconds, since a
+  # call the harness gives up on goes on in the background, holding the environment and its port;
+  # doneness stops both when timeout signals it. With neither timeout tool there is no cap.
+  sk_cap=${BEAD_LOOP_SCENARIO_CAP:-540}
+  case $sk_cap in ''|0*|*[!0123456789]*|??????*) sk_cap=540 ;; esac
+  if command -v timeout >/dev/null 2>&1; then sk_t='timeout'
+  elif command -v gtimeout >/dev/null 2>&1; then sk_t='gtimeout'
+  else sk_t=; fi
+  sk_rc=0
+  (cd "$sk_wt" && ${sk_t:+"$sk_t" "$sk_cap"} doneness scenarios "$1") \
+    </dev/null >"$hb_d/dn" 2>"$hb_d/dn.err" || sk_rc=$?
+  # Its last lines, where a test run's failures are, and any changed scenarios it lists.
+  { tail -n 20 "$hb_d/dn.err"; sed 1d "$hb_d/dn" | tail -n 20; } >"$hb_d/dn.tail"
+  relay_all 'doneness: ' "$hb_d/dn.tail" 'doneness scenarios'
+  sk_line=$(prefix_clean '' "$hb_d/dn" 1 300) || sk_line=
+  case $sk_rc:$sk_line in
+    '0:scenarios: passed: '*) ;;
+    124:*|143:*) echo "the scenarios were stopped: no result within ${sk_cap}s" ;;
+    *:'') echo "doneness scenarios exited $sk_rc with no result" ;;
+    '1:scenarios: failed: '*) printf '%s\n' "${sk_line#scenarios: failed: }" ;;
+    0:*) printf '%s\n' "${sk_line#scenarios: }" ;;
+    *) printf '%s\n' "doneness scenarios exited $sk_rc: ${sk_line#scenarios: }" ;;
+  esac
+}
+
 # Step 0's scratch block, unchanged in what it prints: a malformed label prints the label
 # line and then the did-NOT-make line for the path an empty label gives, as the block did. One
 # change: the directory is made with umask 077, so in a shared /tmp no other user reads a run's
@@ -828,7 +1146,8 @@ cmd_scratch() {
 # The default is step 3's `-<s>$`, so <s> must be letters, digits, `_` or `-` and nothing a
 # regular expression reads. A protocol whose branch keeps the ID elsewhere passes --pattern
 # instead (such as `/proj-<suffix>(-|$)`). Sets `pat` and `s`, or prints the usage error. The
-# remaining arguments are left in `rest_*`.
+# remaining arguments are left in `rest_*`. stale also takes --local, ahead of any --pattern,
+# which sets `pm_local`.
 parse_match_args() {
   _pm_what=$1
   shift
@@ -837,6 +1156,11 @@ parse_match_args() {
   s=$2
   shift 2
   pat=
+  pm_local=no
+  if [ "$_pm_what" = stale ] && [ "${1:-}" = --local ]; then
+    pm_local=yes
+    shift
+  fi
   if [ "$#" -gt 0 ]; then
     [ "$#" -eq 2 ] && [ "$1" = --pattern ] ||
       usage_error "$_pm_what takes only --pattern <ERE> after its two arguments"
@@ -901,6 +1225,12 @@ MR_PAGE=100
 # Matches go to stdout, one per line, labelled by source:
 #   remote refs/heads/<b>       worktree refs/heads/<b>
 #   !<n> <state> branch <b>     !<n> <state> subject      mentioned by !<n> <state>
+# With --local, which step 3 passes where the repo uses acceptance scenarios, a fourth source,
+# `branch-list`, reads this clone's local branches: a run that died between the scenario writer
+# and the agent leaves only one of those, with no worktree, push or MR. It prints
+#   local refs/heads/<b>
+# for a branch the default match finds, or the one /write-scenarios' revision makes beside it,
+# `<b>-revision`.
 # The last stderr line is `stale check completed for <id>; sources that did not run: <names or
 # none>`, or the guard's `stale check did NOT run for <id>: ...`. Ahead of it, each source that
 # did not run prints up to three lines of its own stderr, prefixed with its name (relay_err).
@@ -969,6 +1299,23 @@ cmd_stale() {
       failed="$failed worktree-list"; else failed="$failed worktree-list"; fi
   else
     failed="$failed worktree-list"
+  fi
+
+  if [ "$pm_local" = yes ]; then
+    # Each name is matched with a trailing -revision cut off, and printed whole.
+    if git for-each-ref --format='%(refname)' refs/heads >"$d/local.refs" 2>"$d/branch-list.err" &&
+       : >"$d/local.hits"; then
+      rc=1
+      while IFS= read -r br; do
+        rc=0; printf '%s\n' "${br%-revision}" | grep -qE -- "$pat" 2>>"$d/branch-list.err" || rc=$?
+        [ "$rc" -le 1 ] || break
+        [ "$rc" = 1 ] || printf '%s\n' "$br" >>"$d/local.hits" || { rc=2; break; }
+      done <"$d/local.refs"
+      if [ "$rc" -le 1 ]; then prefix_clean 'local ' "$d/local.hits" ||
+        failed="$failed branch-list"; else failed="$failed branch-list"; fi
+    else
+      failed="$failed branch-list"
+    fi
   fi
 
   # A full page is checked after the loop below, so a match on it still prints. loop_mr's
@@ -1193,7 +1540,13 @@ repo_fetch() {
 # handback writes when the MR's diff touches a Carve-out path the agent's report said n to, is
 # the tag `carve-disagree`, after the others, so step 6 can list the bead; no count moves with
 # it either. A `review unfinished:` entry, which handback writes when the report line does not say
-# the review converged, is `review-unfinished`, last of all, on the same terms.
+# the review converged, is `review-unfinished`, on the same terms. After them come the scenario
+# step's tags (JQ_SCEN): `scenarios=<sha>`, `no-scenarios=<sha>` or `scenarios=bad`, then
+# `revision-used`, then `scenarios-passed=<head>` or `scenarios-failed`, then `writing`. A bead
+# dispatched again after a hand-back has no `handed-back` tag and counts in running= until it hands
+# back once more. One tagged `writing`, which the actor must still hold, counts there too: its
+# writer has the slot. A held bead whose writer started is never in waiting= again. So a scenario
+# step left to a human, by a `needs land:` entry, is in neither count, and the run can end.
 cmd_runstate() {
   [ "$#" -eq 1 ] || usage_error "runstate takes one argument, the run label"
   run=$1
@@ -1207,10 +1560,13 @@ cmd_runstate() {
   }
   ok=no
   if [ -n "$run" ] && [ -n "$me" ] && bd_fetch "$d" --label "$run" --all &&
-     jq -r --arg r "$run" --arg me "$me" "$JQ_CLEAN$JQ_SPAN"'
+     jq -r --arg r "$run" --arg me "$me" "$JQ_CLEAN$JQ_SPAN$JQ_SCEN"'
     def entries: entry_lines
       | map(select(startswith($r + " ")) | ltrimstr($r + " ")) | span | map(split(":")[0]);
     def noted($e): entries | index($e) != null;
+    # handed back, and not dispatched again since, as a bead is after a scenario dispute
+    def back: entries | rindex("handed back") as $h | rindex("dispatched") as $p
+      | $h != null and ($p == null or $h > $p);
     def ptimes: entry_lines
       | map(select(startswith($r + " progress: "))
             | ltrimstr($r + " progress: ") | split(" ")[0]
@@ -1261,7 +1617,9 @@ cmd_runstate() {
              land: ((.labels // []) | any(. == "bops:landing")),
              mine: (.assignee == $me),
              claimed: noted("claimed"), held: noted("held"), stale: noted("stale"),
-             disp: noted("dispatched"), back: noted("handed back"), mr: noted("mr"),
+             disp: noted("dispatched"), back: back, mr: noted("mr"),
+             scen: scen_tags($r), began: noted("scenario writer"),
+             writing: (.assignee == $me and (scen_entries($r) | scen_writing)),
              nl: noted("needs land"), raced: noted("raced"), rel: noted("released"),
              armed: noted("armed"), unarmed: noted("not armed"),
              cdis: noted("carve-out disagreement"), runf: noted("review unfinished"),
@@ -1277,7 +1635,8 @@ cmd_runstate() {
                  if .unarmed then "not-armed" else empty end,
                  if .rel then "released" else empty end,
                  if .cdis then "carve-disagree" else empty end,
-                 if .runf then "review-unfinished" else empty end ] | join(","))}
+                 if .runf then "review-unfinished" else empty end ] + .scen
+                 + [ if .writing then "writing" else empty end ] | join(","))}
             # stranded: held by this actor, with the label and no entry that makes a tag, a
             # settled entry aside, so a claim that stopped anywhere between its compare-and-set
             # and its claimed entry, open before the --claim call and in_progress after it.
@@ -1291,9 +1650,10 @@ cmd_runstate() {
            + (if .land then ",landing" else "" end)),
       "run=\($r) \($settled) claimed=\(map(select(.claimed)) | length)"
       + " stranded=\(map(select(.strand)) | length)"
-      + " running=\(map(select(.disp and (.back | not))) | length)"
+      + " running=\(map(select((.disp and (.back | not)) or .writing)) | length)"
       + " held=\(map(select(.held)) | length)"
-      + " waiting=\(map(select(.held and (.disp | not) and (.rel | not))) | length)"
+      + " waiting=\(map(select(.held and (.disp | not) and (.rel | not) and (.began | not)))
+                     | length)"
       + " stale=\(map(select(.stale)) | length) mr=\(map(select(.mr)) | length)"
       + " needsland=\(map(select(.nl)) | length)"
       + " raced=\(map(select(.raced)) | length)"
@@ -1994,7 +2354,7 @@ cmd_other_runs() {
   }
   ran=yes
   if [ -n "$run" ] && bd_fetch "$d" --label-pattern 'loop-run:*' --status in_progress; then
-    jq -r --arg r "$run" "$JQ_CLEAN$JQ_SPAN"'
+    jq -r --arg r "$run" "$JQ_CLEAN$JQ_SPAN$JQ_SCEN"'
       [ .[] | . as $b
         | [ entry_lines[]
             | select(test("^loop-run:[0-9]{8}T[0-9]{6}Z-[0-9]+ "))
@@ -2011,9 +2371,15 @@ cmd_other_runs() {
             | { id, run: $l,
                 what: (if ($e | index("released")) != null then empty
                        elif $land then (if ($e | index("mr")) != null then "mr" else empty end)
-                       elif $disp and ($e | index("handed back") | not) then "running"
+                       # not handed back, or dispatched again since, as after a dispute
+                       elif $disp and (($e | rindex("handed back") // -1)
+                                       < ($e | rindex("dispatched"))) then "running"
+                       # its scenario writer has the slot
+                       elif ($b | scen_entries($l) | scen_writing) then "running"
                        elif ($e | index("mr")) != null then "mr"
-                       elif ($disp | not) and ($e | index("stale") | not) then "claimed"
+                       # an interrupted scenario step waits for a person, so no run waits for it
+                       elif ($disp | not) and ($e | index("stale") | not)
+                            and ($e | index("needs land") | not) then "claimed"
                        else empty end) }
           # stranded: no run whose claimed entry is last holds its label, and the bead
           # carries exactly one run label, not this run, with no entry of that run that makes
@@ -2023,7 +2389,8 @@ cmd_other_runs() {
                and ([ $n[] | select(.l == $ls[0]) | .e ]
                     | any(IN("claimed", "held", "stale", "dispatched", "handed back", "mr",
                              "needs land", "raced", "released", "armed", "not armed",
-                             "carve-out disagreement", "review unfinished"))
+                             "carve-out disagreement", "review unfinished", "scenarios",
+                             "scenario check", "scenario writer"))
                     | not)
             then { id, run: $ls[0], what: "stranded" }
           else empty end ]
@@ -5804,6 +6171,8 @@ case $sub in
   agent-def) cmd_agent_def "$@" ;;
   agent-rules) cmd_agent_rules "$@" ;;
   agent-prefs) cmd_agent_prefs "$@" ;;
+  scenario-line) cmd_scenario_line "$@" ;;
+  scenario-check) cmd_scenario_check "$@" ;;
   new-label) cmd_new_label "$@" ;;
   label-check) cmd_label_check "$@" ;;
   scratch) cmd_scratch "$@" ;;

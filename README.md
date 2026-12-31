@@ -288,6 +288,10 @@ is passed to it or recorded on the bead. For any other branch, run the command y
 the commit the branch started from. If the protocol file has a **Risk paths** line, give the
 folder a level there, or every pull request that adds scenarios is `unclassified`.
 
+In a repository with the line, the [`bead-loop`](skills/bead-loop/SKILL.md) skill does all of
+this for each bead: it has the scenarios written before it starts the implementer, and runs
+them itself when the implementer hands back.
+
 Like the gate, this catches mistakes and does not stop a determined bypass. It needs
 git 2.38 or later. In a shallow clone that lacks the history it compares, it exits 2 and
 says to run `git fetch --unshallow`.
