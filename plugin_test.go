@@ -128,6 +128,32 @@ func TestScenarioWriterDefinition(t *testing.T) {
 	}
 }
 
+// land-mr finds the recorded commit in the comment write-scenarios adds to the bead,
+// and gives back a dispute in the parts that its revision mode needs. In a form that
+// only one of them knows, a record would read as none.
+func TestLandMRReadsScenarioRecord(t *testing.T) {
+	land := readFile(t, "skills/land-mr/SKILL.md")
+	write := readFile(t, "skills/write-scenarios/SKILL.md")
+	for _, form := range []string{
+		"`Acceptance scenarios:`",
+		"`Acceptance scenarios, revised:`",
+		"scenario commit: <full SHA>",
+		"no scenarios: <reason>",
+		"stopped: <reason>",
+		"names the scenario, the criterion it tests, and why the scenario is wrong",
+	} {
+		for name, text := range map[string]string{"land-mr": land, "write-scenarios": write} {
+			if !strings.Contains(strings.Join(strings.Fields(text), " "), form) {
+				t.Errorf("%s does not hold the form %q", name, form)
+			}
+		}
+	}
+	// What `doneness scenarios` prints for a pass (scenarios_cmd.go).
+	if !strings.Contains(land, "`scenarios: passed:`") {
+		t.Error("land-mr does not name the result line that is a pass")
+	}
+}
+
 // A repository that ran `doneness adopt` already wires the Stop hook in its own
 // settings, so a hook here would run the gate twice. A bin/ would put the
 // author's helper scripts on the PATH of every session.

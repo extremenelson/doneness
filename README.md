@@ -279,6 +279,12 @@ must pass even before the repository has any scenarios. Both commands above fail
 the folder is missing, so commit it with the line, holding only the start script and a
 `doc.go` without the build tag.
 
+The [`land-mr`](skills/land-mr/SKILL.md) skill runs this check before it opens a pull
+request, and puts the result in the Evidence section. It does so only when a scenario commit
+is passed to it or recorded on the bead. For any other branch, run the command yourself with
+the commit the branch started from. If the protocol file has a **Risk paths** line, give the
+folder a level there, or every pull request that adds scenarios is `unclassified`.
+
 Like the gate, this catches mistakes and does not stop a determined bypass. It needs
 git 2.38 or later. In a shallow clone that lacks the history it compares, it exits 2 and
 says to run `git fetch --unshallow`.
