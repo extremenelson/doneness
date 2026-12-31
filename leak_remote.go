@@ -487,7 +487,9 @@ which must be on PATH: a push that cannot find the helper fails. The link
 points at the doneness on PATH when that is this binary, else at this binary
 as it was run, with symlinks left unresolved, so a package manager's PATH
 symlink is linked and not the versioned directory an upgrade deletes; --bin
-defaults to that path's directory.
+defaults to that path's directory. A path that itself goes through the link
+is never linked, as that would make a loop: where the doneness on PATH does,
+the link stays in its directory but points at this binary as it was run.
 
 Without --apply it prints what it would do. --check prints the same report.
 Both exit 1 unless the guard is fully in place: every Dolt remote is a git
@@ -501,24 +503,61 @@ flags:`
 var selfExecutable = os.Executable
 
 // helperTarget is the absolute path the helper link points at: the doneness
-// on PATH when it is this binary, else this binary as it was run. Neither is
-// resolved, because a package manager's PATH entry is a symlink into a
-// versioned directory that the next upgrade deletes; os.Executable already
-// gives the resolved path on Linux, so the PATH lookup comes first.
-func helperTarget() (string, error) {
-	exe, err := selfExecutable()
+// on PATH when it is this binary, else self, this binary as it was run.
+// Neither is resolved, because a package manager's PATH entry is a symlink
+// into a versioned directory that the next upgrade deletes; os.Executable
+// already gives the resolved path on Linux, so the PATH lookup comes first.
+func helperTarget() (target, self string, err error) {
+	self, err = selfExecutable()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	if exe, err = filepath.Abs(exe); err != nil {
-		return "", err
+	if self, err = filepath.Abs(self); err != nil {
+		return "", "", err
 	}
 	if p, err := exec.LookPath("doneness"); err == nil {
-		if abs, err := filepath.Abs(p); err == nil && linksTo(abs, exe) {
-			return abs, nil
+		if abs, err := filepath.Abs(p); err == nil && linksTo(abs, self) {
+			return abs, self, nil
 		}
 	}
-	return exe, nil
+	return self, self, nil
+}
+
+// passesThrough reports whether following path's symlinks reaches link
+// itself, so that pointing link at path would make a loop.
+func passesThrough(path, link string) bool {
+	li, err := os.Lstat(link)
+	if err != nil {
+		return false
+	}
+	// A path that resolves has fewer links than this; one that does not has
+	// no end to find.
+	for range 255 {
+		pi, err := os.Lstat(path)
+		if err != nil {
+			return false
+		}
+		// The name is compared too, as Linux can hard-link a symlink: another
+		// name of link's inode is not link.
+		if os.SameFile(pi, li) && strings.EqualFold(filepath.Base(path), filepath.Base(link)) {
+			return true
+		}
+		if pi.Mode()&fs.ModeSymlink == 0 {
+			return false
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return false
+		}
+		if !filepath.IsAbs(target) {
+			// Joined as text, not with filepath.Join, which would drop a
+			// ".." before the kernel follows the symlink it comes after.
+			dir, _ := filepath.Split(path)
+			target = dir + target
+		}
+		path = target
+	}
+	return false
 }
 
 // sameDir reports whether a and b are the same directory, however each is
@@ -584,7 +623,7 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 	fl.SetOutput(stderr)
 	apply := fl.Bool("apply", false, "write the git config and the helper link")
 	check := fl.Bool("check", false, "report whether the guard is in place; exit 1 if not")
-	bin := fl.String("bin", "", "directory for the git-remote-doneness link (default: the linked doneness's directory)")
+	bin := fl.String("bin", "", "directory for the git-remote-doneness link (default: the directory of the doneness on PATH when that is this binary, else of this binary)")
 	if err := fl.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -701,7 +740,7 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 	rulesOut, _ := exec.CommandContext(ctx, "git", "config", "--global", "--get-regexp", `^url\..*\.pushinsteadof$`).Output()
 	rules := leak.ParsePushRules(string(rulesOut))
 
-	exe, err := helperTarget()
+	exe, self, err := helperTarget()
 	if err != nil {
 		return failure("%v", hideErr(err))
 	}
@@ -717,6 +756,12 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 		return failure("%v", hideErr(err))
 	}
 	link := filepath.Join(*bin, helperName)
+	// A PATH doneness that reaches this binary through the helper link cannot
+	// be the link's target. *bin stays the PATH doneness's directory.
+	loops := passesThrough(exe, link)
+	if loops && !passesThrough(self, link) {
+		exe, loops = self, false
+	}
 	showLink, showExe, showBin := hide(link, "path"), hide(exe, "path"), hide(*bin, "path")
 
 	for _, r := range remotes {
@@ -757,6 +802,9 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 	}
 
 	switch target, err := os.Readlink(link); {
+	case err == nil && loops:
+		say("CONFLICT  %s reaches doneness through %s, so linking that back to it would make a loop; point %s at the doneness binary itself, then run install again", showExe, showLink, showExe)
+		missing++
 	case err == nil && linkCurrent(link, target, exe):
 		say("OK        %s -> %s", showLink, hide(target, "path"))
 	case err == nil && !linksTo(link, exe) && !staleLink(link, target):
@@ -832,12 +880,14 @@ func leakInstall(args []string, listPath string, stdout, stderr io.Writer, bd le
 // doneness binary. The link itself is followed, so a relative target is
 // resolved as the kernel resolves it: against the link's own directory,
 // with symlinked directories followed before "..". A target that cannot be
-// checked (permission, a loop) is not stale: it may be live.
+// checked (permission, a loop) is not stale: it may be live. Nor is a
+// directory, which the PATH doneness may be reached through.
 func staleLink(link, target string) bool {
-	if _, err := os.Stat(link); err != nil {
+	fi, err := os.Stat(link)
+	if err != nil {
 		return errors.Is(err, fs.ErrNotExist)
 	}
-	return filepath.Base(target) == "doneness"
+	return !fi.IsDir() && filepath.Base(target) == "doneness"
 }
 
 // placeLink makes link a symlink to exe. It writes the new link under a
