@@ -423,6 +423,70 @@ func TestScenariosFolderBelowASubmodule(t *testing.T) {
 	}
 }
 
+// On a disk that ignores letter case, a file in SC is among the scenarios in sc.
+// Only the index gets it, so that the test does not depend on the disk.
+func TestScenariosFolderInAnotherLetterCase(t *testing.T) {
+	for _, tt := range []struct {
+		name, folder, mode, path string
+		refused                  bool
+	}{
+		{"the folder", "sc", "100644", "SC/b", true},
+		{"deeper", "sc", "100644", "SC/x/b", true},
+		{"the parent", "test/sc", "100644", "Test/sc/b", true},
+		{"a submodule", "sc", "160000", "SC", true},
+		{"a longer name", "sc", "100644", "scx/b", false},
+		{"a longer name in another case", "sc", "100644", "SCX/b", false},
+		{"below another folder", "sc", "100644", "x/SC/b", false},
+		{"beside a nested folder", "test/sc", "100644", "Test/b", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			line := strings.Replace(scenariosLine("true", "none"), "`scenarios`", "`"+tt.folder+"`", 1)
+			repo := pinnedRepo(t, "true", pinnedFile(line))
+			commitFiles(t, repo, tt.folder+"/a", "a\n")
+			gitOut(t, repo, "switch", "-q", "-c", "work")
+			start := gitOut(t, repo, "rev-parse", "HEAD")
+			object := start
+			if tt.mode != "160000" {
+				object = gitOut(t, repo, "rev-parse", "HEAD:"+tt.folder+"/a")
+			}
+			check := func(when string) {
+				t.Helper()
+				if !tt.refused {
+					wantScenarios(t, repo, start, 0, "scenarios: passed: `"+tt.folder+"` unchanged since "+start[:12]+", and `true` passed\n")
+					return
+				}
+				want := `git tracks "` + tt.path + `", which a disk that ignores letter case puts in ` + "`" + tt.folder + "`"
+				if code, stdout, stderr := scenarios(t, repo, start); code != 2 || stdout != "" || !strings.Contains(stderr, want) {
+					t.Errorf("%s: exit %d, %q, %q; want exit 2 and %q", when, code, stdout, stderr, want)
+				}
+			}
+			gitOut(t, repo, "update-index", "--add", "--cacheinfo", tt.mode+","+object+","+tt.path)
+			check("staged")
+			gitOut(t, repo, "commit", "-q", "-m", "change")
+			check("committed")
+			gitOut(t, repo, "update-index", "--force-remove", tt.path)
+			check("committed, with its removal staged")
+			if tt.refused { // and not reported as a changed scenario, exit 1
+				gitOut(t, repo, "update-index", "--force-remove", tt.folder+"/a")
+				check("with a scenario removed too")
+			}
+		})
+	}
+}
+
+// Renaming the branch's scenarios by hand would be the wrong advice.
+func TestScenariosFolderChangedLetterCaseOnTheDefaultBranch(t *testing.T) {
+	line := scenariosLine("true", "none")
+	repo, start := scenarioRepo(t, line)
+	gitOut(t, repo, "switch", "-q", "main")
+	commitFiles(t, repo, protocol.File, pinnedFile(strings.Replace(line, "`scenarios`", "`Scenarios`", 1)))
+	gitOut(t, repo, "switch", "-q", "work")
+	want := "main now has the scenarios in `Scenarios`, not `scenarios`; merge main into the branch first"
+	if code, stdout, stderr := scenarios(t, repo, start); code != 2 || stdout != "" || !strings.Contains(stderr, want) {
+		t.Errorf("exit %d, %q, %q; want exit 2 and %q", code, stdout, stderr, want)
+	}
+}
+
 // These change how git reads a path, and git sets them for an alias.
 func TestScenariosIgnoresPathspecVariables(t *testing.T) {
 	for _, name := range []string{"GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS"} {
