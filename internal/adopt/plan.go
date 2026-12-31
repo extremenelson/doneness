@@ -177,7 +177,7 @@ func (p *Plan) addHook(ctx context.Context, opts Options) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	if problem := gate.MatcherProblem(registered); problem != "" { // a replaced hook keeps its group's matcher
+	for _, problem := range gate.MatcherProblems(registered) { // a replaced hook keeps its group's matcher
 		p.Warnings = append(p.Warnings, problem+" in "+path)
 	}
 	for _, r := range registered {

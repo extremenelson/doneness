@@ -127,11 +127,13 @@ when you adopt it again. Upgrade `doneness`, then in the repository run
 flags you used the first time (`--shared` above all: without it the hooks go in your
 personal file as well). A copy of one of these hooks that is already there, even one
 written by hand, is replaced where it is, never doubled, and keeps its group's
-matcher; adopt and `status` warn if that matcher leaves shell commands out. It loses
-the keys that would stop it from working: `async`, `asyncRewake`, `if`, `args` and
-`shell`. If the
-copy's command does more than run doneness, such as `./guard.sh && doneness land hook`,
-adopt leaves it as it is and warns: move the rest to a hook of its own and adopt again.
+matcher; adopt and `status` warn if that matcher leaves out shell commands (land
+hook) or agent types (hand-back hook). A command that only mentions a hook, in a
+message or a comment, is not a copy: it stays, and the hook is added beside it. A
+replaced copy loses the keys that would stop it from working: `async`,
+`asyncRewake`, `if`, `args` and `shell`. If the copy's command does more than run
+doneness, such as `./guard.sh && doneness land hook`, adopt leaves it as it is and
+warns: move the rest to a hook of its own and adopt again.
 A project from `doneness new` is updated the same way, with `--shared`.
 
 **To remove a hook**, delete its entry from the settings file `doneness status` names:

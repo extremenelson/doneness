@@ -218,7 +218,7 @@ type HookStatus struct {
 // hookStatus finds each hook in the settings files Claude Code reads for this
 // repository. It warns when no Stop hook runs the gate, when a hook pinned to an
 // absolute binary path no longer points at an executable, and when a matcher
-// leaves out a tool the hook is for.
+// leaves out a tool or an agent type the hook is for.
 func hookStatus(ctx context.Context, root string) (hooks []HookStatus, problems []string) {
 	files := []string{
 		filepath.Join(root, ".claude", "settings.json"),
@@ -250,7 +250,7 @@ func hookStatus(ctx context.Context, root string) (hooks []HookStatus, problems 
 			warn(fmt.Sprintf("hook settings unreadable: %s: %v", f, err))
 			continue
 		}
-		if p := MatcherProblem(found); p != "" {
+		for _, p := range MatcherProblems(found) {
 			warn(p + " in " + f)
 		}
 		for _, r := range found {

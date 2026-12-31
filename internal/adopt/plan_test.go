@@ -3,6 +3,7 @@ package adopt
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -290,6 +291,63 @@ func TestAdoptAgainAddsTheNewHooks(t *testing.T) {
 	}
 	if again := build(t, Options{Root: root, Binary: bin}); change(again, "settings.local.json") != nil {
 		t.Error("adopting once more changes the settings")
+	}
+}
+
+// A hook that only names doneness in quoted text is someone else's: it stays as
+// it is, without a warning, and the real hook goes beside it.
+func TestAdoptKeepsHooksThatOnlyMentionDoneness(t *testing.T) {
+	for _, cmd := range []string{
+		`./remind.sh "Leave merging to a human; doneness land hook enforces it"`,
+		`echo 'Merging is refused (doneness land hook)' >&2; exit 2`,
+	} {
+		for _, shared := range []bool{false, true} {
+			isolate(t)
+			root := repo(t, map[string]string{"Makefile": "check:\n\ttrue\n"})
+			name := "settings.local.json"
+			if shared {
+				name = "settings.json"
+			}
+			quoted, err := json.Marshal(cmd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files(t, root, map[string]string{".claude/" + name: `{"hooks": {
+				"PreToolUse": [{"hooks": [{"type": "command", "command": ` + string(quoted) + `}]}],
+				"SubagentStop": [{"matcher": "Explore", "hooks": [{"type": "command", "command": "doneness handback"}]}]}}`})
+			p := build(t, Options{Root: root, Shared: shared, Binary: fakeBin(t)})
+			warnings := strings.Join(p.Warnings, "\n")
+			if strings.Contains(warnings, "left the") {
+				t.Errorf("%s: took %s for a hook of its own:\n%s", name, cmd, warnings)
+			}
+			if !strings.Contains(warnings, `hand-back hook matcher "Explore" does not cover every agent type`) {
+				t.Errorf("%s: no warning for the hand-back matcher it kept:\n%s", name, warnings)
+			}
+			if err := p.Apply(); err != nil {
+				t.Fatal(err)
+			}
+			b, err := os.ReadFile(filepath.Join(root, ".claude", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Hooks struct {
+					PreToolUse []struct {
+						Hooks []struct{ Command string }
+					}
+				}
+			}
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatal(err)
+			}
+			groups := got.Hooks.PreToolUse
+			if len(groups) != 2 || groups[0].Hooks[0].Command != cmd {
+				t.Fatalf("%s: want %s kept and the land hook added:\n%s", name, cmd, b)
+			}
+			if _, ok := gate.LandHook.Binary(groups[1].Hooks[0].Command); !ok {
+				t.Errorf("%s: no land hook added:\n%s", name, b)
+			}
+		}
 	}
 }
 
