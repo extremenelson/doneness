@@ -171,6 +171,94 @@ func TestHookKindRecognizesHandWrittenCommands(t *testing.T) {
 	}
 }
 
+// Text in a quoted word or a comment runs nothing, whatever it says. A command
+// substitution in double quotes does run.
+func TestHookKindIgnoresQuotedText(t *testing.T) {
+	tests := []struct {
+		cmd  string
+		want bool
+	}{
+		{`./remind.sh "Leave merging to a human; doneness land hook enforces it"`, false},
+		{`echo 'Merging is refused (doneness land hook)' >&2; exit 2`, false},
+		{"echo 'Refused by:\ndoneness land hook' >&2; exit 2", false},
+		{`r='Refused: doneness land hook says so'; echo "$r"`, false},
+		{`echo "a \"quoted\" word; doneness land hook "`, false},
+		{`echo "$(date); doneness land hook "`, false},
+		{`echo "$(echo "x"; echo ')'); doneness land hook "`, false},
+		{`echo it\'s; echo '; doneness land hook '`, false},
+		{`echo \; doneness land hook`, false},
+		{"./x.sh # not here; doneness land hook", false},
+
+		{`echo 'Merging; is refused'; doneness land hook`, true},
+		{`echo "it's fine"; doneness land hook`, true},
+		{`echo it\'s; doneness land hook`, true},
+		{`r="$(doneness land hook 2>&1)"; echo "$r"`, true},
+		{"r=\"`cd /x; doneness land hook 2>&1`\"", true},
+		{`MSG='a; b' doneness land hook`, true},
+		{"true && \\\n  doneness land hook", true},
+		{"cat <<E\nit's\nE\ndoneness land hook", true},
+		{`[ $# -eq 0 ] || doneness land hook`, true},
+		{`echo a#b; doneness land hook`, true},
+		{`printf $'don\'t\n'; doneness land hook || echo 'red'`, true},
+		{`printf $'don\'t; doneness land hook \n'`, false},
+		{`doneness land hook; echo $'cut off\`, true},
+
+		// The script that sh -c runs is commands, not text.
+		{`bash -lc 'source ~/.zshrc; doneness land hook || exit 2'`, true},
+		{`cd /x && /bin/sh -e -c "cd /y && doneness land hook 2>&1"`, true},
+		{`bash -euo pipefail -c 'doneness land hook'`, true},
+		{`bash --login -o errexit -c 'cd /x && doneness land hook'`, true},
+		{`"$SHELL" -lc 'source ~/.zshrc; doneness land hook'`, true},
+		{`bash -lc "\"$HOME/go/bin/doneness\" land hook"`, true},
+		{`bash -c 'cd '"$DIR"' && doneness land hook || exit 2'`, true},
+		{`bash -c 'cd '\''/my repo'\'' && doneness land hook || exit 2'`, true},
+		{`bash -c "cd $(dirname "$0") && doneness land hook"`, true},
+		{`bash -c 'cd /x # the root'; doneness land hook`, true},
+		{`bash -c "echo \"Refused; doneness land hook says so\"; exit 2"`, false},
+		{`bash -c 'x # no; doneness land hook '`, false},
+		{`bash -c 'echo "no; doneness land hook "'`, false},
+		{`./x.sh -c 'no; doneness land hook '`, false},
+
+		// So is what follows a here-document, but not its lines.
+		{"cat >&2 <<EOF\nthe gate:\ndoneness land hook refused\nEOF\nexit 2", false},
+		{"cat >&2 <<-'EOF'; exit 2\n\tthe gate:\n\tdoneness land hook refused\n\tEOF", false},
+		{"cat >&2 <<EOF\nDon't stop\nEOF\ndoneness land hook || echo \"it's not done\"", true},
+		{"cat >&2 <<EOF && doneness land hook\n5\" of text\nEOF", true},
+		{"cat >&2 <<EOF\n5\" of text\nEOF\ndoneness land hook", true},
+		{"cat <<<EOF\ndoneness land hook", true},
+		{"cat >&2 <<'END OF-IT'\nEND\nEND OF-IT\ndoneness land hook", true},
+		{"cat >&2 <<END-IT; echo\nEND\nEND-IT\ndoneness land hook", true},
+		{"cat <<A; cat <<B\na\nA\nit's\nB\ndoneness land hook", true},
+		{"cat <<A; cat <<B\na\nA\ndoneness land hook\nB", false},
+
+		// Quotes that never close: no command at all.
+		{`echo 'oops; doneness land hook `, false},
+		{`echo "oops; doneness land hook `, false},
+		{`bash -c "oops \`, false},
+		{"echo `date # now`; doneness land hook", true},
+	}
+	for _, tt := range tests {
+		if _, got := LandHook.Binary(tt.cmd); got != tt.want {
+			t.Errorf("Binary(%q) ok = %v, want %v", tt.cmd, got, tt.want)
+		}
+	}
+	for word, bin := range map[string]string{
+		`"/opt/a (b); c/doneness"`: "/opt/a (b); c/doneness",
+		`'/opt/a (b); c/doneness'`: "/opt/a (b); c/doneness",
+		`/opt/my\ tools/doneness`:  "/opt/my tools/doneness",
+		`/opt/a\(b\)/doneness`:     "/opt/a(b)/doneness",
+		`sh -c "\"/a b/doneness\"`: "/a b/doneness",
+	} {
+		cmd := word + " land hook"
+		if strings.HasPrefix(word, "sh ") {
+			cmd += `"`
+		}
+		if got, ok := LandHook.Binary(cmd); !ok || got != bin {
+			t.Errorf("Binary(%s) = %q, %v, want %q", cmd, got, ok, bin)
+		}
+	}
+}
+
 // Replacing a command that also runs something else would drop that.
 func TestRunsOnly(t *testing.T) {
 	tests := []struct {
@@ -197,6 +285,7 @@ func TestRunsOnly(t *testing.T) {
 		{`echo "$(./guard.sh)"; doneness land hook`, false},
 		{"echo `./guard.sh`; doneness land hook", false},
 		{"set -e\ndoneness land hook\n./guard.sh", false},
+		{`bash -c './guard.sh; doneness land hook'`, false},
 	}
 	for _, tt := range tests {
 		if _, ok := LandHook.Binary(tt.cmd); !ok {
@@ -227,9 +316,45 @@ func TestMatcherProblem(t *testing.T) {
 		for _, m := range tt.matchers {
 			hooks = append(hooks, RegisteredHook{Kind: LandHook, Matcher: m})
 		}
-		if got := MatcherProblem(hooks); got != tt.want {
+		if got := strings.Join(MatcherProblems(hooks), "\n"); got != tt.want {
 			t.Errorf("%q: %q, want %q", tt.matchers, got, tt.want)
 		}
+	}
+}
+
+// The hand-back hook is for every agent type, and anyone can define more, so a
+// list of names always leaves some out.
+func TestHandbackMatcherProblem(t *testing.T) {
+	tests := []struct {
+		matchers []string
+		says     string // "" for no problem
+	}{
+		{nil, ""},
+		{[]string{""}, ""},
+		{[]string{"*"}, ""},
+		{[]string{".*"}, ""},
+		{[]string{"^.+$"}, ""},
+		{[]string{"Explore", ""}, ""},
+		{[]string{"^[a-z]", "^[^a-z]"}, ""},
+		{[]string{"general-purpose"}, `hand-back hook matcher "general-purpose" does not cover every agent type; remove the matcher`},
+		{[]string{"general-purpose|Explore|Plan"}, "does not cover"},
+		{[]string{"Explore", "Plan"}, `matcher "Explore", "Plan" does not cover`},
+		{[]string{"^[a-z]"}, "does not cover"},
+		{[]string{"^(?!Explore)"}, "may not cover"},
+	}
+	for _, tt := range tests {
+		hooks := []RegisteredHook{{Kind: StopHook}, {Kind: LandHook, Matcher: "Bash|Monitor"}}
+		for _, m := range tt.matchers {
+			hooks = append(hooks, RegisteredHook{Kind: HandbackHook, Matcher: m})
+		}
+		got := strings.Join(MatcherProblems(hooks), "\n")
+		if (got == "") != (tt.says == "") || !strings.Contains(got, tt.says) {
+			t.Errorf("%q: %q, want %q", tt.matchers, got, tt.says)
+		}
+	}
+	both := []RegisteredHook{{Kind: LandHook, Matcher: "Bash"}, {Kind: HandbackHook, Matcher: "Plan"}}
+	if got := MatcherProblems(both); len(got) != 2 {
+		t.Errorf("problems = %q, want one for each hook", got)
 	}
 }
 
@@ -285,6 +410,26 @@ func TestStatusAgentHooks(t *testing.T) {
 			if got := hasProblem(rep, "land hook matcher"); got != warned {
 				t.Errorf("matcher %s: warned %v, want %v: %q", matcher, got, warned, rep.Problems)
 			}
+		}
+	})
+
+	t.Run("a hook that only names doneness in quoted text", func(t *testing.T) {
+		isolate(t)
+		root := newRepo(t, "true")
+		write(t, filepath.Join(root, ".claude", "settings.json"),
+			`{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"./remind.sh \"Leave merging to a human; doneness land hook enforces it\""}]}]}}`)
+		if got := files(status(t, StatusOptions{Root: root, StateDir: t.TempDir()}), LandHook.Name); len(got) != 0 {
+			t.Errorf("land hook files = %q, want none", got)
+		}
+	})
+
+	t.Run("a matcher that leaves agent types out", func(t *testing.T) {
+		isolate(t)
+		root := newRepo(t, "true")
+		write(t, filepath.Join(root, ".claude", "settings.json"),
+			`{"hooks":{"SubagentStop":[{"matcher":"Explore","hooks":[{"type":"command","command":"doneness handback"}]}]}}`)
+		if rep := status(t, StatusOptions{Root: root, StateDir: t.TempDir()}); !hasProblem(rep, `hand-back hook matcher "Explore"`) {
+			t.Errorf("no warning: %q", rep.Problems)
 		}
 	})
 

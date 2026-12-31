@@ -39,22 +39,179 @@ func newHookKind(name, event, matcher, subcommand string) HookKind {
 }
 
 // Binary returns the binary with which cmd runs this hook: a path, or "" when it
-// looks BinaryName up on PATH. ok is false when cmd does not run this hook.
+// looks BinaryName up on PATH. ok is false when cmd does not run this hook, or
+// only names it in text, such as a message.
 func (k HookKind) Binary(cmd string) (path string, ok bool) {
-	m := k.command.FindStringSubmatch(strings.TrimSpace(cmd))
+	cmd = strings.TrimSpace(cmd)
+	masked, scripts := maskText(cmd)
+	m := k.command.FindStringSubmatchIndex(masked)
 	if m == nil {
+		for _, s := range scripts {
+			if path, ok := k.Binary(s); ok {
+				return path, true
+			}
+		}
 		return "", false
 	}
-	bin := m[1]
+	bin := cmd[m[2]:m[3]]
 	if bin[0] == '\'' {
 		bin = strings.ReplaceAll(bin[1:len(bin)-1], `'\''`, "'")
 	} else {
 		bin = strings.ReplaceAll(bin, `"`, "") // "$HOME"/bin/doneness, or all of it quoted
+		bin = escapedRE.ReplaceAllString(bin, "$1")
 	}
 	if bin == BinaryName {
 		return "", true
 	}
 	return bin, true
+}
+
+var (
+	escapedRE = regexp.MustCompile(`\\(.)`)
+	// scriptRE matches up to the script that `sh -c` runs.
+	scriptRE = regexp.MustCompile(`(?:(?:^|[\s;&|(/])(?:ba|da|k|z)?sh|\$\{?SHELL\}?"?)(?:\s+--?[\w-]+(?:\s+\w+)?)*\s+-\w*c\s+$`)
+	// hereDocRE matches the start of a here-document and captures its last line,
+	// in one of three groups.
+	hereDocRE = regexp.MustCompile(`^<<-?[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_][^\s;&|()<>]*))`)
+)
+
+// shellWord returns the word that s starts with as the shell passes it on,
+// unquoted but with nothing expanded, and its length in s.
+func shellWord(s string) (word string, length int) {
+	var w strings.Builder
+	quote, i := byte(0), 0
+	for ; i < len(s); i++ {
+		switch c := s[i]; {
+		case quote == 0 && strings.IndexByte(" \t\n;&|()<>", c) >= 0:
+			return w.String(), i
+		case c == '\\' && quote != '\'' && i+1 < len(s):
+			i++
+			if quote != 0 && strings.IndexByte("$`\"\\\n", s[i]) < 0 {
+				w.WriteByte(c)
+			}
+			if s[i] != '\n' {
+				w.WriteByte(s[i])
+			}
+		case c == quote:
+			quote = 0
+		case quote == 0 && (c == '\'' || c == '"'):
+			quote = c
+		default:
+			w.WriteByte(c)
+		}
+	}
+	return w.String(), i
+}
+
+// maskText returns cmd, at the same length, with an x for each blank and
+// separator that is only text to the shell: escaped, in quotes, in a comment or
+// in a here-document. What is left of them ends a word or a command. A command
+// substitution runs, so it is read as commands even in double quotes; there the
+// lone ")" of a `case` pattern passes for its end. The quoted scripts that `sh -c`
+// runs are masked too, and returned as that shell reads them.
+func maskText(cmd string) (masked string, scripts []string) {
+	b := []byte(cmd)
+	var hereDocs []string // the last lines of those that start after this line
+	mask := func(from, to int) {
+		for i := from; i < to; i++ {
+			if strings.IndexByte(" \t\r\n;&|(){}", b[i]) >= 0 {
+				b[i] = 'x'
+			}
+		}
+	}
+	// Both read from i to an unquoted end, and return its index or len(cmd).
+	var commands, doubleQuoted func(i int, end byte) int
+	commands = func(i int, end byte) int {
+		for depth := 0; i < len(cmd); i++ {
+			switch c := cmd[i]; {
+			case c == end && depth <= 0:
+				return i
+			case c == '(':
+				depth++
+			case c == ')':
+				depth--
+			case c == '\\' && i+1 < len(cmd):
+				if i++; cmd[i] == '\n' { // the command goes on in the next line
+					b[i-1], b[i] = ' ', ' '
+				} else {
+					mask(i, i+1)
+				}
+			case (c == '\'' || c == '"') && scriptRE.MatchString(cmd[:i]):
+				script, n := shellWord(cmd[i:])
+				scripts = append(scripts, script)
+				mask(i, i+n)
+				i += n - 1
+			case strings.HasPrefix(cmd[i:], "$'"): // a backslash escapes in this one
+				from := i
+				for i += 2; i < len(cmd) && cmd[i] != '\''; i++ {
+					if cmd[i] == '\\' {
+						i++
+					}
+				}
+				mask(from, min(i, len(cmd)))
+			case c == '\'':
+				n := strings.IndexByte(cmd[i+1:], c)
+				if n < 0 { // no command at all
+					n = len(cmd) - i - 1
+				}
+				mask(i+1, i+1+n)
+				i += 1 + n
+			case c == '"':
+				i = doubleQuoted(i+1, c)
+			case c == '`':
+				i = commands(i+1, c)
+			case strings.HasPrefix(cmd[i:], "<<<"): // a word, not a here-document
+				i += 2
+			case c == '<':
+				if m := hereDocRE.FindStringSubmatch(cmd[i:]); m != nil {
+					hereDocs = append(hereDocs, m[1]+m[2]+m[3])
+					i++
+				}
+			case c == '\n' && len(hereDocs) > 0:
+				for _, last := range hereDocs {
+					for line := ""; i < len(cmd) && strings.TrimLeft(line, "\t") != last; {
+						line, _, _ = strings.Cut(cmd[i+1:], "\n")
+						mask(i+1, i+1+len(line))
+						i += 1 + len(line)
+					}
+				}
+				hereDocs = nil
+				i-- // back to before the line break that ends the last one
+			case c == '#' && (i == 0 || strings.IndexByte(" \t\n;&|()", cmd[i-1]) >= 0):
+				stop := "\n"
+				if end == '`' { // ends the substitution in a comment too
+					stop += "`"
+				}
+				n := strings.IndexAny(cmd[i:], stop)
+				if n < 0 {
+					n = len(cmd) - i
+				}
+				mask(i, i+n)
+				i += n - 1
+			}
+		}
+		return i
+	}
+	doubleQuoted = func(i int, end byte) int {
+		for ; i < len(cmd); i++ {
+			switch c := cmd[i]; {
+			case c == end:
+				return i
+			case c == '\\' && i+1 < len(cmd):
+				b[i], b[i+1] = 'x', 'x'
+				i++
+			case c == '`':
+				i = commands(i+1, c)
+			case strings.HasPrefix(cmd[i:], "$("):
+				i = commands(i+2, ')')
+			default:
+				mask(i, i+1)
+			}
+		}
+		return i
+	}
+	commands(0, 0)
+	return string(b), scripts
 }
 
 var (
@@ -228,50 +385,69 @@ func ReadHooks(settings []byte) ([]RegisteredHook, error) {
 
 var plainMatcher = regexp.MustCompile(`^[\w\s,|-]+$`)
 
-// matches reports whether Claude Code runs a hook with this matcher for tool: a
-// matcher of plain characters is a list of exact names, and any other an
-// unanchored regular expression. That is JavaScript's, which can hold what Go's
-// cannot: then err is not nil.
-func matches(matcher, tool string) (bool, error) {
+// matches reports whether Claude Code runs a hook with this matcher for name, a
+// tool or an agent type: a matcher of plain characters is a list of exact names,
+// and any other an unanchored regular expression. That is JavaScript's, which can
+// hold what Go's cannot: then err is not nil.
+func matches(matcher, name string) (bool, error) {
 	if matcher == "" || matcher == "*" {
 		return true, nil
 	}
 	if plainMatcher.MatchString(matcher) {
-		for name := range strings.FieldsFuncSeq(matcher, func(r rune) bool { return r == '|' || r == ',' }) {
-			if strings.TrimSpace(name) == tool {
+		for listed := range strings.FieldsFuncSeq(matcher, func(r rune) bool { return r == '|' || r == ',' }) {
+			if strings.TrimSpace(listed) == name {
 				return true, nil
 			}
 		}
 		return false, nil
 	}
-	return regexp.MatchString(matcher, tool)
+	return regexp.MatchString(matcher, name)
 }
 
-// MatcherProblem says which tools the land hook's matchers in one settings file
-// leave out, taken together, or "".
-func MatcherProblem(hooks []RegisteredHook) string {
-	var matchers []string
+// agentTypes stand for every agent type there is. Anyone can define more, so
+// beside Claude Code's own they hold names of other shapes, which only a matcher
+// that takes any name matches.
+var agentTypes = []string{"general-purpose", "Explore", "Plan", "a", "Z", "0", "my-plugin:reviewer"}
+
+// MatcherProblems says what the land and hand-back hooks' matchers in one
+// settings file leave out, those of one hook taken together.
+func MatcherProblems(hooks []RegisteredHook) (problems []string) {
+	if matchers, says, missing := uncovered(hooks, LandHook, strings.Split(LandHook.Matcher, "|")); len(missing) > 0 {
+		problems = append(problems, fmt.Sprintf("land hook matcher %s %s %s commands; make it %q", matchers, says, strings.Join(missing, " or "), LandHook.Matcher))
+	}
+	if matchers, says, missing := uncovered(hooks, HandbackHook, agentTypes); len(missing) > 0 {
+		problems = append(problems, fmt.Sprintf("hand-back hook matcher %s %s every agent type; remove the matcher", matchers, says))
+	}
+	return problems
+}
+
+// uncovered returns the names that no matcher of the hook k in hooks matches,
+// with those matchers and a verb for the report. A hook that is not there leaves
+// nothing out.
+func uncovered(hooks []RegisteredHook, k HookKind, names []string) (matchers, says string, missing []string) {
+	var list []string
 	covered := map[string]bool{}
-	tools := strings.Split(LandHook.Matcher, "|")
-	unread := false
+	says = "does not cover"
 	for _, h := range hooks {
-		if h.Kind.Name != LandHook.Name {
+		if h.Kind.Name != k.Name {
 			continue
 		}
-		matchers = append(matchers, fmt.Sprintf("%q", h.Matcher))
-		for _, tool := range tools {
-			ok, err := matches(h.Matcher, tool)
-			covered[tool] = covered[tool] || ok
-			unread = unread || err != nil
+		list = append(list, fmt.Sprintf("%q", h.Matcher))
+		for _, name := range names {
+			ok, err := matches(h.Matcher, name)
+			covered[name] = covered[name] || ok
+			if err != nil {
+				says = "may not cover"
+			}
 		}
 	}
-	missing := slices.DeleteFunc(tools, func(tool string) bool { return covered[tool] })
-	if len(matchers) == 0 || len(missing) == 0 {
-		return ""
+	if len(list) == 0 {
+		return "", "", nil
 	}
-	says := "does not cover"
-	if unread {
-		says = "may not cover"
+	for _, name := range names {
+		if !covered[name] {
+			missing = append(missing, name)
+		}
 	}
-	return fmt.Sprintf("land hook matcher %s %s %s commands; make it %q", strings.Join(matchers, ", "), says, strings.Join(missing, " or "), LandHook.Matcher)
+	return strings.Join(list, ", "), says, missing
 }
