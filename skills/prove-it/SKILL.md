@@ -23,8 +23,9 @@ say so. Don't "fix" unrelated failures without asking.
 4. Run it and watch it pass (green).
 5. **Revert check:** the test must fail if the implementation is reverted. A test that passes
    either way proves nothing. Run it on a copy, never in the live tree:
-   - Make a fresh directory of your own under `${TMPDIR:-/tmp}` (`mktemp -d`), so parallel
-     agents cannot collide, and put the copy there. Either copy the working tree into it
+   - Make a fresh directory of your own with `mktemp -d "${TMPDIR:-/tmp}/prove-it.XXXXXX"` (on
+     macOS a bare `mktemp -d` ignores `TMPDIR`), so parallel agents cannot collide, and put the
+     copy there. Use the path it prints; if it fails, stop and say so. Either copy the working tree into it
      without its `.git` entry, which keeps your uncommitted changes and installed
      dependencies, or, where you are allowed to, add a scratch worktree there
      (`git worktree add --detach <dir> HEAD`), copy every changed and untracked file into it,
@@ -62,8 +63,10 @@ solution.
 
 Unit tests aren't enough. Run the thing:
 
-- Functions: `python -c`, a REPL, or a scratch file in `/tmp` that hits edge cases (empty, nil,
-  huge, unicode, concurrent).
+- Functions: `python -c`, a REPL, or a scratch file that hits edge cases (empty, nil, huge,
+  unicode, concurrent). Put the file in a fresh directory of your own, made with
+  `mktemp -d "${TMPDIR:-/tmp}/prove-it.XXXXXX"` as in section 2, and remove that directory
+  afterwards.
 - APIs: start the dev server and hit it with `curl`, covering the happy path plus one error path.
 - UI: take a screenshot and compare it to the design or expectation; list the differences and fix
   them.
