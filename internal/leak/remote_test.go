@@ -425,6 +425,10 @@ func TestSnapshotSkipsVolatileFiles(t *testing.T) {
 		"bd.sock.startlock", ".exclusive-lock", "daemon.log", "daemon.pid",
 		"dolt-server.log", "dolt-server.port", "dolt-server.activity",
 		"dolt.gate.lock.1", "embeddeddolt/dn/.dolt/temptf/tf1",
+		// A dolt sql-server on the ledger: with this file in the copy, the
+		// dolt CLI could query that server instead of the copy. It sits
+		// under the directory the server was started in.
+		"embeddeddolt/dn/.dolt/sql-server.info", "embeddeddolt/.dolt/sql-server.info",
 	)
 	k, err := LedgerKey(root)
 	if err != nil {
