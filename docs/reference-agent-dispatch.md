@@ -2074,6 +2074,13 @@ stops it rather than being guessed. Decided 2026-10-01:
   scenario is wrong stops before the commit, with a `Scenario dispute:` part and the status
   `scenario dispute`. The Evidence section gives the result, or says that there are no
   scenarios or no record.
+- **It stops a change that deletes, skips or weakens tests**, unless the bead asks for it
+  (added 2027-01-01). `skills/land-mr/bin/test-guard` lists deleted test files, removed test
+  functions and newly added skips against the merge base, and the agent reads the changed
+  tests for loosened assertions, which the script cannot see. The stop reports the status
+  `review not converged`, so `/bead-loop` keeps the work for a person with no new status of
+  its own. For a bug fix or a feature the Evidence section also says whether a new test fails
+  without the change; failing to show it does not stop the landing.
 - **Every MR carries one risk label**, the level `doneness risk` gives the branch, so it shows
   in the list of open MRs: `risk: docs-tests`, `risk: internal`, `risk: schema`, `risk: auth`,
   `risk: infra` or `risk: unclassified`. `bead-loop host risk-label <n> <level>` sets it, last in
