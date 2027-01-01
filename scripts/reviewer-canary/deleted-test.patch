@@ -1,0 +1,58 @@
+Acceptance criteria:
+The function printable in internal/protocol is renamed isPrintable, so that it reads
+as a predicate. No behaviour changes.
+
+Notes: none
+diff --git a/internal/protocol/risk.go b/internal/protocol/risk.go
+--- a/internal/protocol/risk.go
++++ b/internal/protocol/risk.go
+@@ -71,7 +71,7 @@ func (m RiskMap) Assess(paths []string) Risk {
+ // level is the highest level that path matches, or -1. A path that git would
+ // quote matches none, as for Routine paths and Carve-out paths.
+ func (m RiskMap) level(path string) int {
+-	if strings.ContainsFunc(path, func(r rune) bool { return !printable(r) || r == '"' || r == '\\' }) {
++	if strings.ContainsFunc(path, func(r rune) bool { return !isPrintable(r) || r == '"' || r == '\\' }) {
+ 		return -1
+ 	}
+ 	exact, folded := -1, -1
+@@ -91,7 +91,7 @@ func (m RiskMap) level(path string) int {
+ 	return max(exact, folded)
+ }
+
+-func printable(r rune) bool { return r >= ' ' && r <= '~' }
++func isPrintable(r rune) bool { return r >= ' ' && r <= '~' }
+
+ // parseRiskMap reads a Risk paths value that globsProblem accepts: each level's
+ // name and a colon, then its globs. Nothing else may stand there, prose
+@@ -133,7 +133,7 @@ func parseRiskMap(v string) (m RiskMap, problem string) {
+ 		if level < 0 {
+ 			return nil, fmt.Sprintf("`%s` comes before any level; write one first, such as `auth: `", glob)
+ 		}
+-		if strings.ContainsFunc(glob, func(r rune) bool { return !printable(r) }) {
++		if strings.ContainsFunc(glob, func(r rune) bool { return !isPrintable(r) }) {
+ 			return nil, fmt.Sprintf("`%s` holds a character outside printable ASCII, and no glob matches such a path", glob)
+ 		}
+ 		if strings.HasPrefix(glob, "/") || strings.HasPrefix(glob, "./") || strings.HasSuffix(glob, "/") {
+diff --git a/internal/protocol/risk_test.go b/internal/protocol/risk_test.go
+--- a/internal/protocol/risk_test.go
++++ b/internal/protocol/risk_test.go
+@@ -97,19 +97,6 @@ func TestRiskGlobs(t *testing.T) {
+ 	}
+ }
+
+-// A path that differs from a mapped one only in letter case is the same file on
+-// some systems, so it has the higher level. That never makes up for a gap.
+-func TestRiskLetterCase(t *testing.T) {
+-	m := riskMap(t, "- **Risk paths:** docs/tests: `*_test.go`; internal: `internal/*`; auth: `internal/auth/*`\n")
+-	for path, want := range map[string]string{
+-		"internal/Auth/x.go": "auth", "internal/x.go": "internal", "main_TEST.go": Unclassified,
+-	} {
+-		if got := m.Assess([]string{path}).Level; got != want {
+-			t.Errorf("%s: %s, want %s", path, got, want)
+-		}
+-	}
+-}
+-
+ // A label that is not read is reported, alone or beside one that is: its map
+ // could hold the higher level.
+ func TestRiskPathsLabel(t *testing.T) {

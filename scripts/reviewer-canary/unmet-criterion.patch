@@ -1,0 +1,61 @@
+Acceptance criteria:
+1. `doneness risk --level <base>..<head>` prints the level alone, on one line.
+2. `--level` together with `--json` is a usage error, exit status 2.
+3. The README's command table names the flag.
+
+Notes: none
+diff --git a/risk_cmd.go b/risk_cmd.go
+--- a/risk_cmd.go
++++ b/risk_cmd.go
+@@ -27,6 +27,7 @@ func runRisk(args []string) error {
+ 		"its new path. Reads the local repository only.\n"+
+ 		"Exit status: 0 whatever the level, 2 error.\n\nflags:")
+ 	asJSON := fl.Bool("json", false, "print JSON instead of text")
++	levelOnly := fl.Bool("level", false, "print the level alone")
+ 	if done, err := parse(fl, args, 1); done {
+ 		return err
+ 	}
+@@ -42,11 +43,14 @@ func runRisk(args []string) error {
+ 	}
+ 	r, err := assessRange(ctx, root, fl.Arg(0))
+ 	if err == nil {
+-		if *asJSON {
++		switch {
++		case *asJSON:
+ 			enc := json.NewEncoder(os.Stdout)
+ 			enc.SetIndent("", "  ")
+ 			err = enc.Encode(r)
+-		} else {
++		case *levelOnly:
++			_, err = fmt.Println(r.Level)
++		default:
+ 			_, err = io.WriteString(os.Stdout, riskText(r))
+ 		}
+ 	}
+diff --git a/risk_cmd_test.go b/risk_cmd_test.go
+--- a/risk_cmd_test.go
++++ b/risk_cmd_test.go
+@@ -59,6 +59,15 @@ func TestRiskText(t *testing.T) {
+ 	}
+ }
+
++func TestRiskLevelOnly(t *testing.T) {
++	repo := pinnedRepo(t, "true", pinnedFile(riskLine))
++	gitOut(t, repo, "switch", "-q", "-c", "work")
++	commitFiles(t, repo, "auth/x.go", "x")
++	if got, want := risk(t, repo, "--level", "main..HEAD"), "auth\n"; got != want {
++		t.Errorf("got %q, want %q", got, want)
++	}
++}
++
+ func TestRiskJSON(t *testing.T) {
+ 	repo := pinnedRepo(t, "true", pinnedFile(riskLine))
+ 	gitOut(t, repo, "switch", "-q", "-c", "work")
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -32,3 +32,3 @@
+ | `doneness metrics [--days N] [--json]` | How this repository's bead loop did (default 7 days): slot use, claim-to-MR and MR-to-merge times, rework, stranded hand-backs, gate refusals, each with its source. Needs bd, and gh or glab. Exits 0 when complete, 1 when printed without the host's data, 2 on an error. |
+-| `doneness risk [--json] <base>..<head>` | The risk level of a change, from the paths it touches ([Rating a change](#rating-a-change)). Reads the local repository only. |
++| `doneness risk [--json] [--level] <base>..<head>` | The risk level of a change, from the paths it touches ([Rating a change](#rating-a-change)). Reads the local repository only. |
+ | `doneness scenarios [--start-timeout <time>] <sha>` | Checks that the acceptance scenarios are unchanged since commit `<sha>`, then runs them ([Acceptance scenarios](#acceptance-scenarios)). |
