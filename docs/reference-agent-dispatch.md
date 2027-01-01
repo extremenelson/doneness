@@ -527,6 +527,19 @@ standard (`reference-bead-standard.md`, "Claim, work, release, close").
   `--unassigned` then hides it from every later pick (read 2026-10-01). Without the label
   the next claim hands it to a fresh agent, which hits the same cap. Anything adjacent
   becomes its own `bd create`.
+- **The line limit: over 400 changed lines means a split** (added 2027-01-01). Changed lines
+  are added plus deleted, not counting generated files (a lockfile, a file headed
+  `Code generated ... DO NOT EDIT`, or one `.gitattributes` marks `linguist-generated`) or
+  the acceptance scenarios, which the agent did not write. The agent counts once, when the
+  work is done and before it lands, so review fixes are not counted again. It runs
+  `git add --intent-to-add` on the new files its work made, by name, then
+  `git diff --numstat --merge-base 'origin/<default branch>'`. Over 400, it does not land:
+  it leaves the work uncommitted in its worktree, puts the proposed split on the bead as a
+  comment and in the hand-back, and releases the bead as at the scope cap with
+  `spec-blocked`. The comment says the worktree holds the only copy. The owner files the
+  split. Why: 80 merged PRs of loop changes, checked that day, had a
+  median of 410 changed lines and 18 over 1,000, and the file cap sets no line limit
+  (source: Osmani, Agentic Engineering, early release, pp. 96 and 267).
 - **Run gstack skills as spawned.** Prefix every `gstack-skill-start` preamble call with
   `GSTACK_SESSION_KIND=spawned`, on the same command line. An `export` in an earlier shell
   call does not reach it, because shell state does not persist between calls. The reason
