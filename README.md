@@ -743,6 +743,10 @@ Run `make skills-test` after a change under `skills/bead-loop/` or
 and push to `main`. Each suite's output appears when that suite ends. A group it
 could not run is reported as `SKIPPED`, with the reason, and was not tested.
 
+Each week a person reads the digest of what was merged and reviews 1 pull
+request in 10 in depth: run `sh scripts/weekly-digest.sh`
+([`docs/merge-review.md`](docs/merge-review.md)).
+
 Design and review notes: [`docs/designs/agent-ready-gate.md`](docs/designs/agent-ready-gate.md).
 
 ### After a tool upgrade
