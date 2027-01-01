@@ -207,7 +207,8 @@ EOF
 # /land-mr calls, and the agent's rule for a refused one; 40: correction; 41: scenario-line and
 # scenario-check, stale's --local, runstate's scenario tags, a bead dispatched again after a
 # hand-back running in runstate and other-runs, and the agent's rules for scenarios; 42: no
-# output changed, only the agent's rules, for the line limit).
+# output changed, only the agent's rules, for the line limit; 43: no output changed, only the
+# agent's rules, for the oversize-ok label and test files in the line limit).
 # Not raised for
 # runstate printing `-` for an assignee bd answers as an empty string: that column
 # printed blank before, and `-` is the form SKILL.md already reads. Nor for branch-matches
@@ -220,7 +221,7 @@ EOF
 # assignee that is only white space, for the empty string's reason. Nor for host's GitLab calls
 # naming origin's project with -R and auth naming gitlab.com: every line is as before,
 # and an origin path that is not <group>/<project> is a did-NOT-run line, never a verdict.
-CONTRACT=42
+CONTRACT=43
 
 # The labels that keep a bead from dispatch before any protocol adds its own: step 2's
 # candidate list excludes them and the read-back reports `label` for them. One list, so the two
