@@ -4,10 +4,14 @@ OUT     := build
 SCRIPTS := $(wildcard bin/*)
 SCRIPT_DIR ?= $(HOME)/bin
 SKILL_SUITES := skills/bead-loop/tests/bead-loop-tests skills/bead-prep/tests/bead-prep-tests
+# What `make check` compares skills/ with, and SKILLS_SKIP=1 to leave the
+# suites to another job. A plain environment variable overrides neither.
+SKILLS_BASE := origin/main
+SKILLS_SKIP :=
 
 .DEFAULT_GOAL := help
 .PHONY: $(SKILL_SUITES)
-.PHONY: help build run test guard-test contract-test skills-test cover lint fmt tidy fix check install install-scripts clean
+.PHONY: help build run test guard-test contract-test skills-test skills-check cover lint fmt tidy fix check install install-scripts clean
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -62,6 +66,17 @@ check: ## Everything that must pass before a commit (read-only)
 	go mod tidy -diff
 	golangci-lint run
 	DONENESS_CONTRACT= go test -race ./...
+	@$(MAKE) --no-print-directory skills-check
+
+# The base is where the branch left SKILLS_BASE, so what lands there later does
+# not count. Where git cannot answer, the suites run.
+skills-check: ## Run the skill suites if the branch changes skills/ (part of check)
+	@if [ '$(SKILLS_SKIP)' = 1 ]; then echo 'skill suites not run: SKILLS_SKIP is 1'; exit 0; fi; \
+	if base=$$(git merge-base $(SKILLS_BASE) HEAD) && \
+		changed=$$(git diff --name-only $$base -- skills && git ls-files --others --exclude-standard -- skills) && \
+		[ -z "$$changed" ]; then \
+		echo 'skill suites not run: skills/ is unchanged since $(SKILLS_BASE)'; \
+	else $(MAKE) --no-print-directory skills-test; fi
 
 install: ## Install doneness into $(go env GOBIN) or ~/go/bin
 	go install .
