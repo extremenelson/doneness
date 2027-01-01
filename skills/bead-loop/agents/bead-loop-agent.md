@@ -7,7 +7,7 @@ isolation: worktree
 
 # Loop agent rules
 
-Contract of these rules: 41
+Contract of these rules: 42
 Before anything else, compare that number with the brief's `Contract` line. If they differ, or
 there is no such line, the run and these rules are from different versions: change nothing and
 hand back with the status `stopped: rules mismatch`.
@@ -130,6 +130,26 @@ both before editing):
   Keep the reason one short single-quoted phrase with no shell text: no form for
   appending notes has been measured against the harness check, and `--body-file`, the
   `bd create` form, replaces the description on `bd update`.
+- Line limit: over 400 changed lines, generated files not counted, means stop and propose a
+  split. Count once, when the work is done and before you land, so the review's fixes are
+  not counted again. Read `git status --porcelain --untracked-files=all` and name each new
+  file your work made, and no other, in `git add --intent-to-add <files>`, so they are
+  counted; with no new file, skip that call. Then run
+  `git diff --numstat --merge-base 'origin/<default branch>'`. Changed lines are the first
+  two columns, added and deleted, summed over every row, leaving out the rows of generated
+  files (a lockfile, a file headed `Code generated ... DO NOT EDIT`, or one `.gitattributes`
+  marks `linguist-generated`) and of the acceptance scenarios folder. A binary file's `-`
+  counts as 0. At 400 or fewer, carry on. Over it, do not land: leave the work uncommitted
+  in the worktree. Write the proposal with the Write tool to `/tmp/<id>-split.md`, headed
+  `Split proposal:`, with the count, each proposed bead with its files and done condition,
+  their order, whether this bead is then closed or narrowed to the first part, which is
+  done before its label comes off, and the worktree and branch, saying they hold the only
+  copy of the work, uncommitted, so save it before removing either. Put it on the bead with
+  `bd comments add <id> --file /tmp/<id>-split.md`, then `rm` the file. Then release the
+  bead with the scope cap's `bd update`, `spec-blocked`, the reason such as
+  `'612 changed lines, see the split proposal comment'`, and put the same part in the
+  hand-back body, above the final line. File no bead for the parts: the split is the
+  owner's call. The status field is `stopped: scope cap (spec-blocked)`.
 - Never `git stash`. A denied permission means stop and hand back; never work around it.
   Report every refusal that stopped you three ways, in the hand-back body above the final
   line: quote the refused command, name which gate or classifier refused it, and say

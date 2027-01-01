@@ -2186,7 +2186,7 @@ if grep -q "^Contract: $want_contract\$" "$skill" &&
 else fail "the brief and the agent definition do not both name contract $want_contract"; fi
 # That works only if the number moves with the rules, so their checksum is kept beside it. When
 # this fails, raise CONTRACT for a change to rules that have landed, then write the new pair.
-ad_pin='41 3067303018'
+ad_pin='42 2863729878'
 ad_now="$want_contract $(cksum <"$agentdef" | cut -d ' ' -f 1)"
 if [ "$ad_now" = "$ad_pin" ]; then pass
 else fail "the agent definition changed: want contract and checksum $ad_pin, got $ad_now"; fi
@@ -2233,6 +2233,8 @@ for want in 'You are spawned: no human reads' 'you are in the main checkout. Nev
             'with a `## Done when` section' 'compare the major version in `node -v`' \
             'never put that name, in any letter case' 'A failing test first' \
             'more than about 5 files' 'Never `git stash`' \
+            'Line limit: over 400 changed lines, generated files not counted, means stop and propose a split.' \
+            "git diff --numstat --merge-base 'origin/<default branch>'" '`Split proposal:`' \
             'A denied permission means stop and hand back; never work around it.' \
             'Report every refusal that stopped you three ways' 'Four exceptions.' \
             'gstack-learnings-log' '`stopped: learnings-log refused`' \
