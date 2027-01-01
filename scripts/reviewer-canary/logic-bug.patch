@@ -1,0 +1,25 @@
+Acceptance criteria:
+The test for a path that git would quote has its own function, quotedByGit, which
+RiskMap.level calls. The risk level of every path is the same as before.
+
+Notes: none
+diff --git a/internal/protocol/risk.go b/internal/protocol/risk.go
+--- a/internal/protocol/risk.go
++++ b/internal/protocol/risk.go
+@@ -68,10 +68,15 @@ func (m RiskMap) Assess(paths []string) Risk {
+ 	return r
+ }
+
++// quotedByGit reports whether git would quote path in its listings.
++func quotedByGit(path string) bool {
++	return strings.ContainsFunc(path, func(r rune) bool { return r < ' ' || r >= '~' || r == '"' || r == '\\' })
++}
++
+ // level is the highest level that path matches, or -1. A path that git would
+ // quote matches none, as for Routine paths and Carve-out paths.
+ func (m RiskMap) level(path string) int {
+-	if strings.ContainsFunc(path, func(r rune) bool { return !printable(r) || r == '"' || r == '\\' }) {
++	if quotedByGit(path) {
+ 		return -1
+ 	}
+ 	exact, folded := -1, -1
