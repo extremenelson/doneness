@@ -1,0 +1,166 @@
+#!/bin/sh
+# test-guard <base-ref>: list what this branch does to weaken its tests, compared
+# with its merge base with <base-ref>: deleted test files, removed test functions
+# and newly added skips. The work tree counts, untracked files included.
+#
+# Exit 0: nothing found. Exit 1: findings. Exit 2: it did not run, which is never
+# a pass. It reads names and lines, so a loosened assertion is not seen, nor is a
+# framework whose skip or test form is not listed below.
+set -u
+
+die() {
+	echo "test-guard did NOT run: $*" >&2
+	exit 2
+}
+
+[ $# -eq 1 ] || die "usage: test-guard <base-ref>"
+top=$(git rev-parse --show-toplevel) || die "not in a work tree"
+cd "$top" || die "cannot enter $top"
+base=$(git merge-base "$1" HEAD) || die "no merge base of $1 and HEAD"
+tmp=$(mktemp -d) || die "no temporary directory"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 2' HUP INT TERM
+
+# The work tree as a tree object, through a copy of the index.
+index=$(git rev-parse --git-path index) || die "no index path"
+cp -p "$index" "$tmp/index" || die "cannot copy the index"
+GIT_INDEX_FILE="$tmp/index" git add -A || die "cannot read the work tree"
+tree=$(GIT_INDEX_FILE="$tmp/index" git write-tree) || die "cannot write the work tree"
+
+diff_tree() {
+	git -c core.quotePath=false diff --no-color --no-ext-diff --no-textconv -M "$@" "$base" "$tree"
+}
+diff_tree --name-status >"$tmp/status" || die "git diff failed"
+# --text: the branch's own .gitattributes must not hide a test's lines.
+diff_tree -U0 --text --src-prefix=a/ --dst-prefix=b/ >"$tmp/patch" || die "git diff failed"
+
+cat >"$tmp/guard.awk" <<'AWK'
+# git quotes a path that holds a quote or a control character.
+function unq(p) { return p ~ /^".*"$/ ? substr(p, 2, length(p) - 2) : p }
+# Whether a runner still picks a test file up under this name.
+function runs(p,    b) {
+	b = p
+	sub(/.*\//, "", b)
+	return istest(p) && b !~ /^[_.]/ && p !~ /(^|\/)testdata\//
+}
+function istest(p,    b) {
+	b = p
+	sub(/.*\//, "", b)
+	if (b ~ /\.(md|mdx|txt|rst|adoc)$/) return 0
+	if (b ~ /_test\.(go|py|rb|exs|c|cc|cpp|dart)$/) return 1
+	if (b ~ /^test_.*\.(py|sh)$/) return 1
+	if (b ~ /\.(test|spec)\.[cm]?[jt]sx?$/) return 1
+	if (b ~ /_spec\.rb$/ || b ~ /\.bats$/ || b ~ /[-_]tests?(\.sh)?$/) return 1
+	if (b ~ /(Test|Tests|IT)\.(java|kt|cs|swift|scala|php)$/) return 1
+	return p ~ /(^|\/)(tests?|__tests__)\//
+}
+# Rust keeps its tests beside the code.
+function scanned(p) { return istest(p) || p ~ /\.rs$/ }
+
+# The test a line declares, or "" for a line that declares none.
+function testname(s,    q) {
+	if (s ~ /^[ \t]*func[ \t]+(\([^)]*\)[ \t]*)?(Test|Benchmark|Fuzz|Example)[A-Za-z0-9_]*[ \t]*[[(]/) {
+		sub(/^[ \t]*func[ \t]+(\([^)]*\)[ \t]*)?/, "", s)
+		sub(/[ \t]*[[(].*/, "", s)
+		return s
+	}
+	if (s ~ /^[ \t]*(async[ \t]+)?def[ \t]+test[A-Za-z0-9_]*[ \t]*\(/) {
+		sub(/^[ \t]*(async[ \t]+)?def[ \t]+/, "", s)
+		sub(/[ \t]*\(.*/, "", s)
+		return s
+	}
+	if (s ~ /^[ \t]*(function[ \t]+)?test_[A-Za-z0-9_]*[ \t]*\(\)/) {
+		sub(/^[ \t]*(function[ \t]+)?/, "", s)
+		sub(/[ \t]*\(.*/, "", s)
+		return s
+	}
+	if (match(s, /^[ \t]*(it|test|specify|xit|xtest|fit|@test)(\.[A-Za-z]+)*[ \t]*\(?[ \t]*["'`]/)) {
+		q = substr(s, RLENGTH, 1)
+		s = substr(s, RLENGTH + 1)
+		if (index(s, q)) s = substr(s, 1, index(s, q) - 1)
+		return s
+	}
+	# An annotation names no test, so these are only counted.
+	if (match(s, /^[ \t]*(#\[([A-Za-z_]+::)*test|@(Test|ParameterizedTest)|\[(Test|Fact|Theory|TestMethod))/)) {
+		s = substr(s, 1, RLENGTH)
+		sub(/^[ \t]*/, "", s)
+		if (s ~ /^[#[]/) s = s "]"
+		return s
+	}
+	return ""
+}
+
+function isskip(s) {
+	# A comment that only mentions a skip is none; a Go build tag is one.
+	if (s ~ /^[ \t]*(\/\/|\*|\/\*|#([^[]|$))/ && s !~ /^\/\/(go:build| \+build)/) return 0
+	# A skip quoted in a string is data, such as a fixture.
+	gsub(/"(\\.|[^"\\])*"|'(\\.|[^'\\])*'|`[^`]*`/, "\"\"", s)
+	return s ~ /(^|[^A-Za-z0-9_])(t|tt|b|f|tb|c|T\(\))\.[Ss]kip(f|Now)?\(/ ||
+		s ~ /(^|[^A-Za-z0-9_])skip:[ \t]*true|@mark\.(skip|xfail)/ ||
+		s ~ /pytest\.(skip|xfail|importorskip)\(|pytest\.mark\.(skip|skipif|xfail)/ ||
+		s ~ /unittest\.(skip|skipIf|skipUnless|expectedFailure)|\.skipTest\(|SkipTest\(|this\.skip\(/ ||
+		s ~ /(^|[^A-Za-z0-9_])(it|test|describe|context|suite)(\.[A-Za-z]+)*\.(skip|only|todo|skipIf|fixme)[ \t]*[.(`"]/ ||
+		s ~ /(^|[^A-Za-z0-9_.])(xit|xtest|xdescribe|xcontext|fit|fdescribe)[ \t]*[( ]["'`]/ ||
+		s ~ /^[ \t]*(skip|pending)([ \t]+["']|[ \t]*\(["']|[ \t]*$)/ ||
+		s ~ /@(Disabled|Ignore)([^A-Za-z0-9_]|$)|#\[ignore|\[Ignore[](]|XCTSkip/ ||
+		s ~ /\[(Fact|Theory)\([^]]*Skip[ \t]*=/ ||
+		s ~ /^\/\/(go:build| \+build)[ \t].*(ignore|never)/
+}
+
+function finding(s) {
+	print "test-guard: " s
+	found++
+}
+
+part == "status" {
+	n = split($0, f, "\t")
+	was = unq(f[2])
+	# T is a file swapped for another kind, such as a symlink.
+	if (f[1] ~ /^[DT]$/ && istest(was)) finding("deleted-test-file " was)
+	if (f[1] ~ /^R/ && runs(was) && !runs(unq(f[3]))) {
+		finding("deleted-test-file " was)
+		gone[was] = 1
+	}
+	next
+}
+
+/^diff --git / { hunk = 0; old = ""; new = ""; next }
+!hunk && /^--- / { old = substr($0, 5); sub(/\t$/, "", old); old = unq(old); sub(/^a\//, "", old); next }
+!hunk && /^\+\+\+ / { new = substr($0, 5); sub(/\t$/, "", new); new = unq(new); sub(/^b\//, "", new); next }
+/^@@ / { hunk = 1; next }
+hunk && /^-/ && scanned(old) {
+	s = substr($0, 2)
+	sub(/\r$/, "", s)
+	# A deleted test file is reported once, not test by test.
+	name = testname(s)
+	if (name != "" && !(new == "/dev/null" && istest(old)) && !(old in gone)) {
+		if (!(name in removed)) { names[++nn] = name; from[name] = old }
+		removed[name]++
+	}
+	if (isskip(s)) { sub(/^[ \t]+/, "", s); hadskip[s]++ }
+}
+hunk && /^\+/ && scanned(new) {
+	s = substr($0, 2)
+	sub(/\r$/, "", s)
+	name = testname(s)
+	if (name != "") added[name]++
+	if (isskip(s)) { sub(/^[ \t]+/, "", s); skip[++ns] = s; at[ns] = new }
+}
+
+END {
+	# Counted over all test files, so that a moved test or skip is not a finding.
+	for (i = 1; i <= nn; i++)
+		if (removed[names[i]] > added[names[i]]) finding("removed-test " from[names[i]] ": " names[i])
+	for (i = 1; i <= ns; i++) {
+		if (hadskip[skip[i]] > 0) { hadskip[skip[i]]--; continue }
+		finding("added-skip " at[i] ": " skip[i])
+	}
+	print "test-guard: findings=" found + 0
+	exit (found > 0)
+}
+AWK
+
+LC_ALL=C awk -f "$tmp/guard.awk" part=status "$tmp/status" part=patch "$tmp/patch"
+rc=$?
+[ "$rc" -le 1 ] || die "awk failed with status $rc"
+exit "$rc"
