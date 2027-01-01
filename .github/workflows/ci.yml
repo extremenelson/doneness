@@ -34,9 +34,10 @@ jobs:
           install-only: true
       # The scaffold tests use `git worktree add --orphan` (git 2.42+).
       - run: git --version
-      - run: make check
+      # The skills job runs the suites, so this one leaves them out.
+      - run: make check SKILLS_SKIP=1
 
-  # A job of its own, so that `make check`, the commit gate, stays fast.
+  # A job of its own, which runs the suites on every change.
   skills:
     runs-on: ubuntu-latest
     timeout-minutes: 15
