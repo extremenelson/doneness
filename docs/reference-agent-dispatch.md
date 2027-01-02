@@ -561,6 +561,17 @@ standard (`reference-bead-standard.md`, "Claim, work, release, close").
   `GSTACK_SESSION_KIND=spawned`, on the same command line. An `export` in an earlier shell
   call does not reach it, because shell state does not persist between calls. The reason
   and the reading are in [gstack skills in the loop](#gstack-skills-in-the-loop).
+- **A scratch subdirectory per bead** (added 2027-01-01). Parallel agents and their reviewers
+  shared one scratch directory and overwrote each other's files, a reviewers' brief among
+  them. Each agent keeps its scratch files in `<scratch>/<id>/`, under the scratchpad its
+  system prompt names or `/tmp`, and gives its helpers that path. The `/tmp` file names below
+  carry the bead's ID already and stay.
+- **End the turn while helpers run** (added 2027-01-01). A helper's report that arrives while
+  the agent works stops its next tool call from running ("a message for you came first"),
+  which costs a turn. After launching reviewers or other helper agents in the background, the agent ends
+  its turn and makes no call until all have reported. The harness resumes it on each report.
+  The wait is not a hand-back, and a `doneness handback` refusal of it is not a reason to
+  commit, land or label.
 - **Use the forms the harness can check.** Claude Code checks each shell command a
   worktree-isolated subagent runs, and refuses one it finds "too complex to verify that it
   stays inside the worktree". That is the harness, not a repo hook, so no repo can change

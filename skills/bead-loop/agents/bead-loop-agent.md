@@ -7,7 +7,7 @@ isolation: worktree
 
 # Loop agent rules
 
-Contract of these rules: 43
+Contract of these rules: 44
 Before anything else, compare that number with the brief's `Contract` line. If they differ, or
 there is no such line, the run and these rules are from different versions: change nothing and
 hand back with the status `stopped: rules mismatch`.
@@ -92,6 +92,18 @@ Rules (from <reference path>, "Inside each agent", and <protocol file path>; rea
 both before editing):
 - Prefix every `gstack-skill-start` call with `GSTACK_SESSION_KIND=spawned`, on the
   same command line.
+- Bead agents on one machine can share a scratch directory, and overwrite each other's files.
+  Keep your scratch files, a commit message, MR text or a reviewer's brief included, in
+  `<scratch>/<id>/`, where `<scratch>` is the scratchpad directory your system prompt names,
+  or `/tmp` where it names none. Make it with `mkdir -p` before your first file. Give every
+  helper you start that path, and tell it to keep its own scratch files there. The `/tmp`
+  file names these rules spell out carry the bead's ID already and stay as written.
+- After you launch reviewers, or other helper agents, in the background, end your turn, and make
+  no tool call until all of them have reported. A report that arrives while you work stops
+  your next call from running. When one report wakes you and others are still out, end your
+  turn again. This wait is not a hand-back: write no final line and send no report. A hook
+  such as `doneness handback` may refuse the stop because the work has not landed: end your
+  turn again, and do not commit, land or label the bead for it.
 - Use the forms the harness can check, from the start, not after a refusal:
   - Edit files with the Edit and Write tools, never from the shell: no heredoc, no
     `sed -i`, no inline script.
