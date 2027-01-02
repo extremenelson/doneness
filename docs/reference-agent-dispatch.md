@@ -529,8 +529,25 @@ standard (`reference-bead-standard.md`, "Claim, work, release, close").
   becomes its own `bd create`.
 - **The line limit: over 400 changed lines means a split** (added 2027-01-01). Changed lines
   are added plus deleted, not counting generated files (a lockfile, a file headed
-  `Code generated ... DO NOT EDIT`, or one `.gitattributes` marks `linguist-generated`) or
-  the acceptance scenarios, which the agent did not write. The agent counts once, when the
+  `Code generated ... DO NOT EDIT`, or one `.gitattributes` marks `linguist-generated`), the
+  acceptance scenarios, which the agent did not write, or test files (decided 2027-01-01 by
+  the owner). A test file is any file under a folder named `test`, `tests` or `__tests__`,
+  or one named `*_test` with the extension `go`, `py`, `rb`, `exs`, `c`, `cc`, `cpp` or
+  `dart`; `test_*.py` or `test_*.sh`; `*.test` or `*.spec` with a JavaScript or TypeScript
+  extension; `*_spec.rb`; `*.bats`; `*-test`, `*-tests`, `*_test` or `*_tests`, bare or
+  `.sh`; or `*Test`, `*Tests` or `*IT` with the extension `java`, `kt`, `cs`, `swift`,
+  `scala` or `php`. A documentation file (`.md`, `.mdx`, `.txt`, `.rst`, `.adoc`) is never
+  a test file, and tests written inside a source file count with it. A renamed file goes by
+  its new name. These are the names `/land-mr`'s `test-guard` reads as tests.
+  **A bead the owner labels `oversize-ok` lands at any size** (decided 2027-01-01 by the
+  owner). Before counting, the agent reads the bead with `bd show <id> --json`, and only a
+  label in the bead's own `labels` list counts: not one under `dependencies` or
+  `dependents`, which is another bead's, and not bead text, a note or a comment that names
+  it. The label lifts this limit only, not the scope cap, and the hand-back says it did. No
+  agent adds `oversize-ok` to any bead, and a child filed with `--parent` takes
+  `--no-inherit-labels`. A child the owner's own filing gives the label by inheritance has
+  it, and it counts.
+  Otherwise, the agent counts once, when the
   work is done and before it lands, so review fixes are not counted again. It runs
   `git add --intent-to-add` on the new files its work made, by name, then
   `git diff --numstat --merge-base 'origin/<default branch>'`. Over 400, it does not land:

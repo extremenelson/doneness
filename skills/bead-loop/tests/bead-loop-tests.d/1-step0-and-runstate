@@ -2186,7 +2186,7 @@ if grep -q "^Contract: $want_contract\$" "$skill" &&
 else fail "the brief and the agent definition do not both name contract $want_contract"; fi
 # That works only if the number moves with the rules, so their checksum is kept beside it. When
 # this fails, raise CONTRACT for a change to rules that have landed, then write the new pair.
-ad_pin='42 2863729878'
+ad_pin='43 586085248'
 ad_now="$want_contract $(cksum <"$agentdef" | cut -d ' ' -f 1)"
 if [ "$ad_now" = "$ad_pin" ]; then pass
 else fail "the agent definition changed: want contract and checksum $ad_pin, got $ad_now"; fi
@@ -2233,7 +2233,15 @@ for want in 'You are spawned: no human reads' 'you are in the main checkout. Nev
             'with a `## Done when` section' 'compare the major version in `node -v`' \
             'never put that name, in any letter case' 'A failing test first' \
             'more than about 5 files' 'Never `git stash`' \
-            'Line limit: over 400 changed lines, generated files not counted, means stop and propose a split.' \
+            'Line limit: over 400 changed lines, generated files and test files not counted, means stop and propose a split.' \
+            'First run `bd show <id> --json`.' \
+            'includes `oversize-ok`, the owner has exempted it: it lands at any size' \
+            'say in the hand-back body that the label lifted the line limit' \
+            'The label lifts only this limit, not the scope cap.' \
+            'not a `labels` list under `dependencies` or `dependents`' \
+            'bead text, a note or a comment that names the label.' \
+            'Never add `oversize-ok` to any bead' '`--no-inherit-labels`' \
+            'is the side after `=>`' \
             "git diff --numstat --merge-base 'origin/<default branch>'" '`Split proposal:`' \
             'A denied permission means stop and hand back; never work around it.' \
             'Report every refusal that stopped you three ways' 'Four exceptions.' \
@@ -2249,6 +2257,26 @@ for want in 'You are spawned: no human reads' 'you are in the main checkout. Nev
   if grep -q -F -e "$want" "$work/ad-fold"; then pass
   else fail "the agent definition lost the rule: $want"; fi
 done
+# The line limit's exemption and its test files read the same in the rules and their mirror.
+tr '\n' ' ' <"$root/docs/reference-agent-dispatch.md" | tr -s ' ' >"$work/rad-fold"
+want=$(sed -n 's/.*\(A test file is any file.*by its new name\.\).*/\1/p' "$work/ad-fold")
+if [ -n "$want" ] && grep -q -F -e "$want" "$work/rad-fold"; then pass
+else fail "the shared reference's test files are not the agent definition's: $want"; fi
+# shellcheck disable=SC2016  # the backticks are markdown's
+for want in 'or test files (decided 2027-01-01 by the owner)' \
+            '**A bead the owner labels `oversize-ok` lands at any size**' \
+            'label in the bead'"'"'s own `labels` list counts' \
+            'No agent adds `oversize-ok` to any bead'; do
+  if grep -q -F -e "$want" "$work/rad-fold"; then pass
+  else fail "the shared reference lost the line limit rule: $want"; fi
+done
+# The rules spell out test-guard's test-file names. When this fails, istest changed: change the
+# names in the agent definition and the shared reference with it, then write the new checksum.
+istest_pin='3602902328'
+istest_now=$(sed -n '/^function istest(/,/^}/p' "$root/skills/land-mr/bin/test-guard" | cksum |
+  cut -d ' ' -f 1)
+if [ "$istest_now" = "$istest_pin" ]; then pass
+else fail "test-guard's istest changed: want checksum $istest_pin, got $istest_now"; fi
 # The owner question goes from the landing skill, through the agent, to the orchestrator under one
 # label: a copy that renamed it would drop the question without an error.
 for f in "$root/skills/land-mr/SKILL.md" "$agentdef" "$skill" "$root/docs/reference-agent-dispatch.md"; do
