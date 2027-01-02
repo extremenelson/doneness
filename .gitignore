@@ -2,3 +2,5 @@
 /dist/
 coverage.out
 .DS_Store
+# Agent worktrees: full copies of the repo, never part of the tree the done-gate checks.
+/.claude/worktrees/
