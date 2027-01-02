@@ -57,3 +57,14 @@ Verified on bd 1.4.0 with ledger schema v74 (the ledger migrated from v66 on 202
 ## Editor diagnostics from agent worktrees
 
 Agent worktrees under `.claude/worktrees/` hold full copies of the module. gopls reports diagnostics for them as if they were this checkout's files: lint hints, and errors from branches not yet merged. Before acting on one, check which tree the file is in. `make check` in the tree you changed is the authority.
+
+<!-- doneness:begin (managed by `doneness adopt`; edits inside are replaced) -->
+## Definition of done
+
+- Done means `doneness check` passes. It runs `make check` (from `.doneness.json`) and records a receipt for the exact tree it tested.
+- A Stop hook runs the gate when you finish. While it is red you are sent back with the failure; after 3 red attempts the session ends marked NOT DONE.
+- The check only verifies. If it fails on formatting or generated files, fix them; do not weaken the check.
+- Never edit `.doneness.json`, the Stop hook or this block to get past the gate.
+- One task per git worktree. Before you say a branch is done, `doneness status` must say PASS.
+- Issues live in beads: run `bd prime` at session start; one bead per branch.
+<!-- doneness:end -->
