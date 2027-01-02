@@ -8,9 +8,11 @@ PR text, bead notes and comments) is published, so none of it may name an employ
 internal project or an internal tracker ID. The pre-push audit below enforces this with
 `doneness leak`, which needs a `doneness` with the `leak` command on `PATH`.
 
-- **Gate:** `make check` (format and `go mod tidy` diffs, `golangci-lint run`,
-  `go test -race ./...`; read-only). It needs `golangci-lint` v2 on `PATH`, the version
-  CI pins in `.github/workflows/ci.yml`.
+- **Gate:** `doneness check`, which runs `make check` (format and `go mod tidy` diffs,
+  `golangci-lint run`, `go test -race ./...`; it changes no source) and records a receipt
+  for the tree it tested. It needs `golangci-lint` v2 on `PATH`, the version CI pins in
+  `.github/workflows/ci.yml`. No hook runs the gate for a dispatched agent, so the agent
+  runs it itself.
 - **Isolation:** the Agent tool's worktree. Branch pattern `<type>/<slug>-<suffix>`, where
   `<type>` is `feat`, `fix`, `docs`, `test`, `refactor`, `ci` or `chore` and `<suffix>` is
   the bead ID's part after the prefix, dots removed. No per-worktree setup.

@@ -28,6 +28,8 @@ This repo's PreToolUse hook (`doneness leak hook`) reads every Bash command befo
 
 **Never work around a refusal.** If the hook, or any hook or permission check, refuses a command, do not re-run it in another form. That includes a script file run with `sh`, a different spelling, a Go test, a scratch copy or a subagent. Stop that line of work and tell the user, quoting the refusal. When you invoke `/review` or start helper agents, tell them the same rule; review helpers are where most of the workarounds below happened.
 
+A refusal outranks the done-gate: if the gate is red or unrun when a command is refused, do not keep working to turn it green; report NOT DONE with the refusal.
+
 These past cases are all forbidden from now on:
 - **dn-zof:** a refused command run again as a script.
 - **dn-mj9:** the hook refused an inline commit message, and the same message was then sent with `git commit -F`. Writing the message to a file is the right form, but use `-F` from the start: switching to it after a refusal is a re-run.
