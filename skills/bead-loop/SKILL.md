@@ -169,7 +169,7 @@ stop if one fails:
   point both links at the same main checkout.
 - **The script's contract**, second, before any other script call, the ledger pull below
   included: run `'<skill dir>/bin/bead-loop' version` on its own. It must
-  print `contract=43`, the output this file reads. Anything else: stop before any claim, and say
+  print `contract=44`, the output this file reads. Anything else: stop before any claim, and say
   the skill's checkout and this text disagree, so the skill must be reloaded.
 - **The skill's checkout**, third: run
   `'<skill dir>/bin/bead-loop' source '<skill dir>'` on its own. Every repo's loop runs the
@@ -1508,7 +1508,7 @@ changes arms mid-run.
 Follow the text headed "Loop agent rules". It is your system prompt, or stands above this
 brief. If you have no such text, change nothing and hand back saying so.
 
-Contract: 43
+Contract: 44
 Repo: <repo>
 Main checkout: <main checkout>
 Default branch: <default branch>
@@ -1589,7 +1589,9 @@ preview ([the conflict screen](#the-conflict-screen)), the entry was not read: s
 
 ## 5. Refill on hand-back
 
-Refill when an agent's **report arrives**, not when its status first reads completed.
+Refill when an agent's **report arrives**, not when its status first reads completed. A notification that
+says the agent has not reported yet, as when it ended its turn to wait for its helpers, is no
+hand-back: record nothing and wait for the report.
 
 **Run the hand-back in one call**. Write the whole
 hand-back, exactly as it arrived, with the Write tool to `<scratch>/handback-<id>.txt`, then
@@ -2741,7 +2743,7 @@ a ledger pull, which does not move the script; what does is a `git pull` in the 
 checkout, made outside the run, by a human, another session or a `--cleanup` sweep run in
 that checkout. Nothing in the run sees that pull, and the ledger pull is only the
 checkpoint: it comes before every pick, so the script is re-checked at least once a pick.
-Anything but `contract=43` is machine-level: say the skill's checkout moved under the run
+Anything but `contract=44` is machine-level: say the skill's checkout moved under the run
 and must be reloaded. At step 6 it means step 6's merge read is not run, and is
 reported as not run. Steps 3 and 4 call it, and so do
 every Run state entry and read, the lost-label
@@ -3181,7 +3183,7 @@ or GitHub on a GitHub repo, reports `merged`, only as the close contract allows,
 comments name one of this repo's MRs. For an MR closed without merging it only files a
 correction bead (step 5). In steps 1 and 3, stop if a check fails, except where
 step 3 says to report a bead or row and go on; in step 2, stop on a failed ledger pull or a
-contract other than `contract=43`. From step 4 on, report a
+contract other than `contract=44`. From step 4 on, report a
 refusal and go to the next row; once any `bd close`, release or correction has run, step 5's push runs on every way out, a stop included.
 
 1. **Preconditions.** From the main checkout, first resolve `<skill dir>` and check the
@@ -3202,7 +3204,7 @@ refusal and go to the next row; once any `bd close`, release or correction has r
    call, without its after-pull steps, and report each `Notice: auto-merged` line. A
    failure after its one retry stops the sweep, before any close. Then run
    `'<skill dir>/bin/bead-loop' version` once more on its own, since the sync can move the
-   skill's checkout: anything but `contract=43` stops the sweep, before any close.
+   skill's checkout: anything but `contract=44` stops the sweep, before any close.
 3. **Read** with [the merge read](#the-merge-read). The whole read did not run: stop. One
    lookup did not run or parse: report that bead, go on. Skip `opened` rows. Report a
    `closed` row and leave its bead claimed (the user decides). Re-read the `merged` rows:
